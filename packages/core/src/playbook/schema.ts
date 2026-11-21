@@ -225,12 +225,25 @@ export const RawProvidersSchema = z.strictObject({
 });
 export type RawProviders = z.infer<typeof RawProvidersSchema>;
 
+/**
+ * Argos-only session archive policy: archive the agent session of a finished agent step unless it
+ * failed or ended on an outcome a person must look at. Unlike upstream `archive_agents` /
+ * `workspace.archive` (accepted and ignored, compat row 19), this one is part of the IR.
+ */
+export const RawArchiveSchema = z.strictObject({
+  agents: z.enum(["never", "on_success"]).optional(),
+  keep_outcomes: z.array(z.string().min(1)).optional(),
+});
+export type RawArchive = z.infer<typeof RawArchiveSchema>;
+
 export const RawDefaultsSchema = z.strictObject({
   agent: RawAgentSchema.optional(),
   tiers: z
     .record(z.string(), z.union([RawAgentTargetSchema, z.array(RawAgentTargetSchema).min(1)]))
     .optional(),
   providers: RawProvidersSchema.optional(),
+  /** Argos-only: the repository default session archive policy (see `RawArchiveSchema`). */
+  archive: RawArchiveSchema.optional(),
   manager: RawAgentSchema.extend({ compact: z.unknown().optional() }).optional(),
   workspace: z.object({ archive: z.enum(["never", "on_end"]).optional(), keep_failed: z.boolean().optional() }).optional(),
   isolation: RawIsolationSchema.optional(),
@@ -259,6 +272,8 @@ export type RawRoleFile = z.infer<typeof RawRoleFileSchema>;
 export const RawPlaybookDefaultsSchema = z.strictObject({
   agent: RawAgentSchema.optional(),
   providers: RawProvidersSchema.optional(),
+  /** Session archive policy of this playbook; wins over `defaults/main.yaml` (whole object). */
+  archive: RawArchiveSchema.optional(),
   isolation: RawIsolationSchema.optional(),
   /** FR4: this playbook's own default substrate; a top-level `executor:` still wins. */
   executor: z.string().min(1).optional(),

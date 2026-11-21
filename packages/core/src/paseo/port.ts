@@ -126,6 +126,11 @@ export interface PaseoPort {
   create(input: CreateAgentInput): Promise<AgentRef>;
   refresh(agentId: string): Promise<AgentInfo | null>;
   waitForFinish(agentId: string, timeoutMs: number): Promise<FinishResult>;
+  /**
+   * Archive the agent. The production port also archives the agent's workspace (its Paseo sidebar
+   * row) when the agent is that workspace's only live agent and the workspace is not a Paseo-owned
+   * worktree; otherwise only the agent. Idempotent.
+   */
   archive(agentId: string): Promise<void>;
   providersSnapshot(): Promise<ProviderCatalog>;
 }

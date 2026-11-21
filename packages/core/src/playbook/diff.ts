@@ -11,8 +11,8 @@ import type { InputDefIR, PlaybookIR, StepIR } from "./ir.js";
  * rule the loader already hashes with, means a reformatted or re-serialized YAML file is "no
  * change": running a formatter over a playbook must not refuse a fork.
  *
- * Not compared here, deliberately: `title`, `description`, `defaults`, `providers`, `roles`,
- * `blocks`, `outcomes`, `concurrency`, and `hash`. Each either resolves into a `StepIR` (so the
+ * Not compared here, deliberately: `title`, `description`, `defaults`, `providers`, `archive`,
+ * `roles`, `blocks`, `outcomes`, `concurrency`, and `hash`. Each either resolves into a `StepIR` (so the
  * step diff reports it where it matters) or cannot affect a run that starts at the fork point.
  * `labels` is **not** on that list: playbook labels are merged into every `StepIR.labels`, so a
  * label edit is a real dispatch change and is reported as a step diff.

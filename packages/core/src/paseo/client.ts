@@ -53,6 +53,8 @@ interface ClientAgentSnapshot {
   readonly model?: string | null;
   readonly status?: string;
   readonly archivedAt?: string | null;
+  /** The Paseo workspace the agent lives in (the sidebar row); `archive` may archive it too. */
+  readonly workspaceId?: string | null;
   readonly labels?: Readonly<Record<string, string>>;
   readonly pendingPermissions?: readonly unknown[];
   readonly lastError?: string | null;
@@ -67,6 +69,26 @@ interface ClientAgentSnapshot {
 
 interface ClientAgentEntry {
   readonly agent?: ClientAgentSnapshot;
+}
+
+/** What `archive` reads from `agents.ref(id).refresh()`: the agent and its project placement. */
+interface ClientAgentRefetch {
+  readonly agent?: ClientAgentSnapshot;
+  readonly project?: {
+    readonly projectKey?: string;
+    readonly checkout?: { readonly isPaseoOwnedWorktree?: boolean };
+  } | null;
+}
+
+/**
+ * How many project pages `archive` reads to prove that a workspace holds no other live agent. A
+ * project with more live agents than this is left alone (only the agent is archived).
+ */
+const ARCHIVE_SCAN_PAGES = 10;
+const ARCHIVE_SCAN_LIMIT = 200;
+
+function isArchived(snapshot: ClientAgentSnapshot): boolean {
+  return snapshot.archivedAt !== null && snapshot.archivedAt !== undefined;
 }
 
 interface ClientProviderModel {
@@ -159,7 +181,7 @@ function toAgentRef(snapshot: ClientAgentSnapshot): AgentRef {
     agentId: snapshot.id,
     ...(target === undefined ? {} : { target }),
     status: mapStatus(snapshot),
-    archived: snapshot.archivedAt !== null && snapshot.archivedAt !== undefined,
+    archived: isArchived(snapshot),
     ...(snapshot.labels === undefined ? {} : { labels: snapshot.labels }),
   };
 }
@@ -171,11 +193,54 @@ function toAgentInfo(snapshot: ClientAgentSnapshot): AgentInfo {
     agentId: snapshot.id,
     status: mapStatus(snapshot),
     ...(target === undefined ? {} : { target }),
-    archived: snapshot.archivedAt !== null && snapshot.archivedAt !== undefined,
+    archived: isArchived(snapshot),
     lastMessage: null,
     error: snapshot.lastError ?? null,
     ...(usage === undefined ? {} : { usage }),
   };
+}
+
+/**
+ * The workspace `archive` may archive together with `agentId`, or `undefined` for "archive the
+ * agent alone". Paseo gives every agent Argos creates its own workspace (the sidebar row), and
+ * archiving only the agent leaves that row behind as "done". Archiving a workspace archives every
+ * agent in it, though, so it is only safe when this agent is the workspace's only live agent (a
+ * person may have opened another chat there), and never for a Paseo-owned worktree, whose archive
+ * can remove the checkout. Any read failure falls back to the agent alone.
+ */
+async function soleWorkspace(api: PaseoClient, agentId: string): Promise<string | undefined> {
+  try {
+    const refetch = (await api.agents.ref(agentId).refresh()) as ClientAgentRefetch | null;
+    const workspaceId = refetch?.agent?.workspaceId ?? undefined;
+    const projectKey = refetch?.project?.projectKey;
+    if (workspaceId === undefined || projectKey === undefined) return undefined;
+    if (refetch?.project?.checkout?.isPaseoOwnedWorktree === true) return undefined;
+    let cursor: string | undefined;
+    for (let page = 0; page < ARCHIVE_SCAN_PAGES; page += 1) {
+      const listed = await api.agents.list({
+        filter: { projectKeys: [projectKey], includeBackground: true },
+        page: { limit: ARCHIVE_SCAN_LIMIT, ...(cursor === undefined ? {} : { cursor }) },
+      });
+      const entries = (listed.entries ?? []) as readonly (ClientAgentEntry | ClientAgentSnapshot)[];
+      for (const entry of entries) {
+        const other = "agent" in entry ? entry.agent : (entry as ClientAgentSnapshot);
+        if (
+          other !== undefined &&
+          other.id !== agentId &&
+          other.workspaceId === workspaceId &&
+          !isArchived(other)
+        ) {
+          return undefined;
+        }
+      }
+      const next = listed.pageInfo?.hasMore === true ? listed.pageInfo.nextCursor : undefined;
+      if (next === undefined || next === null || next.length === 0) return workspaceId;
+      cursor = next;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -312,7 +377,18 @@ export function createPaseoPort(options: PaseoClientPortOptions = {}): PaseoClie
     },
 
     async archive(agentId: string): Promise<void> {
-      await call((api) => api.agents.ref(agentId).archive().then(() => undefined));
+      await call(async (api) => {
+        const workspaceId = await soleWorkspace(api, agentId);
+        if (workspaceId !== undefined) {
+          const result = await api.workspaces.archive(workspaceId);
+          if (result.error === null || result.error === undefined) {
+            // Archiving a workspace archives its agents; archive ours by hand only if it did not.
+            const after = (await api.agents.ref(agentId).refresh()) as ClientAgentRefetch | null;
+            if (after?.agent === undefined || isArchived(after.agent)) return;
+          }
+        }
+        await api.agents.ref(agentId).archive();
+      });
     },
 
     async providersSnapshot(): Promise<ProviderCatalog> {

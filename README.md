@@ -202,6 +202,26 @@ The wake time is computed once and stored durably, so restarting `argos serve` n
 nor shortens the pause (a `sleep` script is killed by a restart and starts over). A delay step
 has no step timeout and takes no `timeout`, `retries`, `prompt`, `script`, or `outputs`.
 
+### Archiving finished sessions
+
+By default every agent session stays in Paseo after its step ends, so an unattended schedule fills
+the sidebar with "done" rows. Ask Argos to archive the routine ones and keep only those a person
+has to read:
+
+```yaml
+defaults:
+  archive:
+    agents: on_success                       # never (default) | on_success
+    keep_outcomes: [needs_human, blocked]    # these stay in the sidebar
+```
+
+A session is archived when its step attempt produced a valid result whose outcome is not in
+`keep_outcomes`; a failed attempt (timeout, invalid output, read-only violation, …) is always
+kept. On Paseo the agent's workspace row goes too, unless another live agent shares it. Put the
+same block in `.argos/defaults/main.yaml` to apply it to every playbook of the repository (a
+playbook's own `defaults.archive` wins as a whole). [docs/compat.md](docs/compat.md) row 37 has
+the exact rules.
+
 ## Executors: herdr-core or Paseo
 
 A run executes on exactly one **executor**. herdr-core (`hc`) is the default whenever a core is

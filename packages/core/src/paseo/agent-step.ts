@@ -15,6 +15,9 @@
  *    deadline owns retries). A finished agent's result is validated against the compiled schema.
  * 3. **collect** — re-validates the raw provider result from the checkpoint, so a restarted step
  *    that never re-enters `launch` still reports `invalid_output` rather than silently passing.
+ * 4. **archive** — when the playbook's archive policy releases the finished attempt, archive the
+ *    agent (and its workspace when it is alone there) so the Paseo sidebar keeps only sessions a
+ *    person still has to look at.
  *
  * No LLM ever decides control flow: outcomes are validated against the step's declared enum and
  * the engine routes them.
@@ -458,6 +461,15 @@ export function createAgentStepExecutor(options: AgentStepExecutorOptions): Step
       const validated = validateFinish(input, finish, info);
       if (validated !== null) return validated;
       return quotaRelaunch(input, (finish.lastMessage ?? info.lastMessage ?? "").trim() || undefined);
+    },
+
+    /**
+     * Release a finished session (the playbook's archive policy, `ArchiveIR`). The port archives
+     * the agent and, when it is alone there, its workspace, so the Paseo sidebar row goes too.
+     * Idempotent: archiving an archived agent or workspace again is harmless.
+     */
+    async archive(input: AgentStatusInput): Promise<void> {
+      await port.archive(input.agentId);
     },
 
     /**
