@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 
 /**
- * The theme write (spec FR7): the colour mode is the `dark` class on `<html>`, never a `data-theme`
- * attribute — `data-theme="vintage"` selects the Skeleton theme and is only ever written in
- * `app.html`. `preferredTheme` is already covered by `../state.test.ts`, so it is not repeated here.
+ * The theme write (spec FR7): the colour mode is the `dark` class on `<html>`, and nothing else —
+ * there is no theme attribute any more, so `applyTheme` must not write a `data-theme` one.
+ * `preferredTheme` is already covered by `../state.test.ts`, so it is not repeated here.
  */
 
 import { afterEach, describe, expect, it } from "vitest";

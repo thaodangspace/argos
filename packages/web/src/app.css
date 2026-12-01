@@ -1,13 +1,11 @@
-/* The only stylesheet in packages/web (spec FR3): Tailwind + shadcn-svelte's token blocks, with
-   Skeleton's three imports still here because the class strings that need them are migrated one
-   cluster at a time (spec FR12); the tokens arrive now because every later phase references them. */
+/* The only stylesheet in packages/web (spec FR3/FR4): Tailwind's utilities, `tw-animate-css` for the
+   transitions the vendored dialog and toaster name, and the shadcn-svelte token blocks — nothing
+   else. There is no third-party component CSS: the components under `lib/components/ui/` are
+   vendored source and paint with utilities over the variables declared below. */
 @import "tailwindcss";
 @import "tw-animate-css";
-@import "@skeletonlabs/skeleton";
-@import "@skeletonlabs/skeleton-svelte";
-@import "@skeletonlabs/skeleton/themes/vintage";
 
-/* The colour mode is the `.dark` class on <html>, never `data-theme` (spec FR5). `:where(.dark,
+/* The colour mode is the `.dark` class on <html> (spec FR5). `:where(.dark,
    .dark *)` also matches the element itself, which is what `theme.svelte.ts` toggles — the docs'
    `(&:is(.dark *))` matches descendants only and would leave <html> light. */
 @custom-variant dark (&:where(.dark, .dark *));
@@ -84,7 +82,8 @@
 }
 
 /* `inline` is what makes a utility like `bg-card` emit `var(--card)` instead of a copied value, so
-   `.dark` reaches every utility. Tailwind merges this with Skeleton's own `@theme` block. */
+   `.dark` reaches every utility: the tokens are the only palette, and the class names never change
+   with the mode. */
 @theme inline {
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);

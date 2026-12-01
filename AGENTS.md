@@ -96,25 +96,41 @@ flat, `packages/web/src/lib/components/RunList.svelte`).
 it typechecks with `svelte-kit sync && svelte-check` and builds with Vite/`adapter-static` under
 base `/ui`. It pins its own `typescript@6.0.3` because SvelteKit/svelte-check peer on TS 6 while the
 repository compiles with TS 7.0.2; its only core subpaths are `/rpc/contracts` and `/view`
-(`test import graph in src/lib/import-graph.test.ts`). **The styling is one CSS entry and no
-hand-written CSS.** `tailwindcss` arrives through `@tailwindcss/vite` (the plugin runs before
-`sveltekit()`), and Skeleton 5.0.6 supplies the component classes plus the Vintage theme;
-`src/app.css` is the whole stylesheet and holds the four `@import`s (`tailwindcss`,
-`@skeletonlabs/skeleton`, `@skeletonlabs/skeleton-svelte`,
-`@skeletonlabs/skeleton/themes/vintage`) and then one
-`@custom-variant dark (&:where(.dark, .dark *))` — no `@theme`, no `@utility`, no `@layer`, no
-selector, no declaration. Skeleton paints through `light-dark()` pairs, so that variant is what
-makes the in-app toggle work instead of the operating system. `src/app.html` carries the **two
-attributes**: `class="dark"` is the colour mode and the only thing `applyTheme` writes (the store
-is `lib/state/theme.svelte.ts`), while `data-theme="vintage"` selects the theme and is never
-written at runtime. A tone becomes a class only through the literal records in `lib/ui/tone.ts`
-(`TONE_TEXT`/`TONE_BG`/`TONE_BG_SOFT`/`TONE_BORDER`/`TONE_FILL` plus `toneClass`, all Skeleton
-colour pairings, so one class serves both modes): a `tone-{tone}` interpolation reaches the DOM in
-jsdom and is invisible to Tailwind's scanner, so the class would be missing only in the production
-build. `lib/style-guard.test.ts` keeps that closed — it fails on a `<style>` block or `style=`
-attribute in any `src/**.svelte`, on an interpolated class, on any `app.css` statement outside the
-four imports and the one variant, on a stale `STYLE_ALLOWLIST` entry (the list is empty), and on
-`{@html}`. **The list's filter state lives in the URL**
+(`test import graph in src/lib/import-graph.test.ts`). **The styling is shadcn-svelte, vendored, over
+one CSS entry and no hand-written CSS.** The components under `src/lib/components/ui/` (`button`,
+`badge`, `card`, `input`, `label`, `dialog`, `sonner`) are committed source Argos owns, fetched from
+the shadcn-svelte 1.8.2 registry and adapted by exactly four substitutions: `$UTILS$.js` →
+`#lib/utils`, no `@lucide/*` import (the dialog's close affordance is a `×` text button),
+`mode-watcher`'s `mode` → an explicit `theme` prop, and no inline `style=`. Nothing else is rewritten
+— `data-slot`, `cn()` calls, and class strings stay byte-identical, so a re-fetch is a diff — and
+each `index.ts` header carries the one provenance line (`shadcn-svelte registry 1.8.2, fetched
+2026-12-01`). `components.json` records the setup for a future `shadcn-svelte add` (`#lib` aliases,
+`src/app.css`, base colour `stone`, CSS variables on); the CLI itself is never a dependency or part
+of the build. `src/lib/utils.ts` exports the one `cn()` (`clsx` + `tailwind-merge`) the components
+compose through. `tailwindcss` arrives through `@tailwindcss/vite` (the plugin runs before
+`sveltekit()`), and `src/app.css` is the whole stylesheet: exactly two `@import`s (`tailwindcss`,
+then `tw-animate-css`, whose `animate-in`/`zoom-in-95` the dialog names), one
+`@custom-variant dark (&:where(.dark, .dark *))`, and exactly one each of `:root` (shadcn's `stone`
+light block plus `--success`/`--warning` and sonner's three `--normal-*` surfaces), `.dark` (the
+dark block that swaps them), `@theme inline` (the `--color-*`/`--radius-*` aliases that turn the
+variables into utilities), and `@layer base` (the border/outline reset and the body paint). The
+tokens are the only palette and `.dark` swaps the variables, so a class name never changes with the
+mode and `@theme inline` is what makes `.dark` reach every utility. `src/app.html` carries the one
+attribute: `class="dark"` is the colour mode and the only thing `applyTheme` writes (the store is
+`lib/state/theme.svelte.ts`). A tone becomes a class only through the
+literal records in `lib/ui/tone.ts` (`TONE_TEXT`/`TONE_BG`/`TONE_BG_SOFT`/`TONE_BORDER`/`TONE_FILL`
+plus `toneClass`, all semantic tokens — `text-muted-foreground`, `bg-primary/15`, `bg-success`,
+`border-destructive/40`, `fill-warning` — so one class serves both modes), and `data-tone` is the
+test-facing contract: a `tone-{tone}` interpolation reaches the DOM in jsdom and is invisible to
+Tailwind's scanner, so the class would be missing only in the production build. `lib/style-guard.test.ts`
+keeps that closed — it fails on a `<style>` block, `style=`, or `style:` in any `src/**.svelte`, on
+an interpolated class, on any `app.css` statement outside the two imports and the one variant, on a
+fifth top-level block or a second `:root`/`.dark`/`@theme inline`/`@layer base` (the block set is
+counted, not just listed), on a stale `STYLE_ALLOWLIST` entry, and on `{@html}`. Only two behaviour
+escalations survive: `ui/dialog` is Bits UI (focus trap, Escape, scroll lock) and `ui/sonner` is
+`svelte-sonner` behind `state/toasts.svelte.ts`. Native controls stay native (a `<select>`, an
+`<input type="checkbox">`, `aria-current="step"`, `aria-pressed`); no Bits UI `Select`/`Checkbox`/
+`Tabs`/`SegmentedControl`/`Table` is vendored. **The list's filter state lives in the URL**
 (`?status=&project=&workflow=&trigger=&executor=&sort=`, parsed and serialized by
 `src/lib/list-query.ts`), so a scope is shareable and the back button works; the page writes it with
 `history.replaceState` and re-reads it on `popstate`. The scope rail
@@ -1414,7 +1430,7 @@ the SSE client (frames, malformed payloads, capped backoff), the run/detail redu
 form, the list query round trip in the URL (`lib/list-query.test.ts`), the timeline list (day sections,
 `Load more`, the scope rail, the facet selects, the order toggle), and component rendering of the run
 page, gate card, and start dialog in jsdom (`test/setup.ts`, wired by `setupFiles`, carries the
-jsdom polyfills Zag needs and does nothing under the default `node` environment); the web
+jsdom polyfills Bits UI and sonner need and does nothing under the default `node` environment); the web
 import-graph test pins its core subpaths. The CLI suite covers validate exit codes, golden JSON shapes (including
 `ls-schedule`, every `schedule-*` command, and `db-stats`/`db-purge`/`db-purge-dry`/`db-vacuum`),
 the no-storage import graph, the fire-line
@@ -1498,8 +1514,13 @@ suite green.
 | `zod` | `4.6.7` | core, cli | schema, RPC contract, pack/manifest schemas |
 | `tailwindcss` | `4.3.5` | web dev | utilities for every component; nothing is hand-written |
 | `@tailwindcss/vite` | `4.3.5` | web dev | the Vite plugin that compiles the one CSS entry |
-| `@skeletonlabs/skeleton` | `5.0.6` | web dev | component/utility CSS and the Vintage theme |
-| `@skeletonlabs/skeleton-svelte` | `5.0.6` | web dev | the two Zag escalations (`Dialog`, `Toast`) and their state machines |
+| `tailwind-variants` | `3.3.1` | web dev | `tv()` behind the vendored `button`/`badge` variants |
+| `bits-ui` | `2.22.0` | web dev | the one behaviour escalation: the vendored `ui/dialog` primitive |
+| `@internationalized/date` | `3.12.4` | web dev | non-optional peer of `bits-ui`; pinned so npm cannot hoist a range |
+| `clsx` | `2.1.1` | web dev | `cn()` half one: conditional class joining |
+| `tailwind-merge` | `3.7.2` | web dev | `cn()` half two, so a caller's class beats a variant's conflicting utility |
+| `tw-animate-css` | `1.4.0` | web dev | `animate-in`/`fade-in-0`/`zoom-in-95`, which the vendored dialog names |
+| `svelte-sonner` | `1.2.3` | web dev | the second escalation: `ui/sonner` behind `state/toasts.svelte.ts` |
 
 ## Known limitations and deviations
 

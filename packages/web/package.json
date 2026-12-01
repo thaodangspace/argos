@@ -19,8 +19,6 @@
   },
   "devDependencies": {
     "@internationalized/date": "3.12.4",
-    "@skeletonlabs/skeleton": "5.0.6",
-    "@skeletonlabs/skeleton-svelte": "5.0.6",
     "@sveltejs/adapter-static": "4.0.1",
     "@sveltejs/kit": "3.3.1",
     "@sveltejs/vite-plugin-svelte": "7.3.1",

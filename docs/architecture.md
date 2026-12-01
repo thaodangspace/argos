@@ -537,23 +537,38 @@ answers `404`.
   `GET /playbooks?issues=1` adds per-issue detail (`PLAYBOOK_ISSUE_LIMIT` = 20) on request only, so
   the default body stays byte-identical and `ARGOS_RPC_VERSION` stays `1`.
 - **Styling.** Every screen is markup plus utilities: Tailwind 4 (through `@tailwindcss/vite`, ahead
-  of `sveltekit()` in the Vite plugin list) and Skeleton 5.0.6 with the Vintage theme.
-  `packages/web/src/app.css` is the only stylesheet and holds exactly the four `@import`s
-  (`tailwindcss`, `@skeletonlabs/skeleton`, `@skeletonlabs/skeleton-svelte`,
-  `@skeletonlabs/skeleton/themes/vintage`) and one
-  `@custom-variant dark (&:where(.dark, .dark *))` — no `@theme`, no `@utility`, no selector, no
-  declaration. That variant is load-bearing: Skeleton paints through `light-dark()` pairs, so the
-  class is what makes the toggle win over the operating system. `src/app.html` carries the two
-  attributes: `class="dark"` is the colour mode and the only thing `applyTheme` writes,
-  `data-theme="vintage"` selects the theme and is never written at runtime. A tone becomes a
-  class only through the literal records in `lib/ui/tone.ts` (Skeleton colour pairings, so one class
-  serves both modes) — an interpolated `tone-{tone}` is invisible to Tailwind's scanner and would be
-  missing only in the production build. `lib/style-guard.test.ts` keeps it that way (no `<style>`, no
-  `style=`, no interpolated class, the `app.css` shape, no stale allowlist entry, no `{@html}`), and
-  `test/setup.ts` supplies the jsdom polyfills Zag's `Dialog`/`Toast` need while the default test
-  environment stays `node`. The palette is Vintage, which deliberately replaces the old
-  GitHub-Actions colours; it ships system font stacks and zero `@font-face`, so the UI downloads no
-  font and requests no new origin.
+  of `sveltekit()` in the Vite plugin list) over **semantic tokens**, with **shadcn-svelte
+  vendored**. The components live in `packages/web/src/lib/components/ui/` (`button`, `badge`,
+  `card`, `input`, `label`, `dialog`, `sonner`) as committed source rather than a dependency: they
+  are fetched from the shadcn-svelte 1.8.2 registry and adapted by exactly four substitutions
+  (`$UTILS$.js` → `#lib/utils`, no `@lucide/*` import, `mode-watcher`'s `mode` → an explicit `theme`
+  prop, no inline `style=`), with `data-slot`, `cn()` calls, and class strings otherwise byte-identical
+  so a future re-fetch is a diff. Each `index.ts` header carries the provenance line
+  (`shadcn-svelte registry 1.8.2, fetched 2026-12-01`); a vendored file that drifts is a normal
+  review, because no lockfile covers source. `packages/web/components.json` records the setup for a
+  future `shadcn-svelte add` (`#lib` aliases, `src/app.css`, base colour `stone`, CSS variables on);
+  the CLI is never a dependency and never runs in the build. `src/lib/utils.ts` exports the one
+  `cn()` (`clsx` + `tailwind-merge`). `packages/web/src/app.css` is the only stylesheet and holds
+  exactly two `@import`s (`tailwindcss`, then `tw-animate-css` for the transitions the dialog names),
+  one `@custom-variant dark (&:where(.dark, .dark *))`, and exactly one each of `:root` (shadcn's
+  `stone` light block, `--success`/`--warning`, and sonner's three `--normal-*` surfaces), `.dark`
+  (the block that swaps those variables), `@theme inline` (the `--color-*`/`--radius-*` aliases that
+  make the variables utilities), and `@layer base` (the border/outline reset and the body paint) —
+  counted, not merely listed, so a fifth block or a second `:root` is an offence. The tokens are the
+  only palette: `.dark` swaps the variables, so a class name never changes with the mode, and that
+  variant is what makes the in-app toggle win over the operating system. `src/app.html` carries one
+  attribute, `class="dark"`, which is the colour mode and the only thing `applyTheme` writes. A
+  tone becomes a class only through the literal records in `lib/ui/tone.ts` (semantic tokens —
+  `text-muted-foreground`, `bg-primary/15`, `bg-success`, `border-destructive/40`, `fill-warning` —
+  so one class serves both modes), and `data-tone` is the test-facing contract: an interpolated
+  `tone-{tone}` is invisible to Tailwind's scanner and would be missing only in the production
+  build. `lib/style-guard.test.ts` keeps all of that closed (no `<style>`, no `style=`/`style:`, no
+  interpolated class, the `app.css` shape, no stale allowlist entry, no `{@html}`), and
+  `test/setup.ts` supplies the jsdom polyfills Bits UI's `Dialog` and `svelte-sonner` need while the
+  default test environment stays `node`. Only those two primitives are escalated to a library;
+  native controls stay native (`<select>`, `<input type="checkbox">`, `aria-current="step"`,
+  `aria-pressed`), and no icon package is installed — the dialog's close affordance is a `×` text
+  button. Nothing ships an `@font-face`, so the UI downloads no font and requests no new origin.
 - **Shared view model.** Labels, tones, glyphs, filters, grouping, the step log and history text live
   in `@thaodangspace/argos-core/view`; the web UI imports them, so a new status or history event is
   one edit for every client (`core/test/view/purity.test.ts` keeps that module free of Node,

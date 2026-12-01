@@ -13,7 +13,11 @@ export function preferredTheme(stored: string | null, prefersDark: boolean): The
   return prefersDark ? "dark" : "light";
 }
 
-/** Write the mode onto the document: the `dark` class is what drives Skeleton's `light-dark()`. */
+/**
+ * Write the mode onto the document: the `dark` class is the whole colour-mode switch. Every token
+ * block in `src/app.css` (`.dark`) and every `dark:` utility follows that one class, so nothing else
+ * has to be written and no second attribute exists.
+ */
 export function applyTheme(theme: Theme, root?: HTMLElement | null): void {
   const target = root ?? (typeof document === "undefined" ? null : document.documentElement);
   if (target === null) return;

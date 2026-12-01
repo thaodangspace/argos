@@ -1,5 +1,5 @@
 /**
- * Style guard for the web app (spec FR17, FR18): hand-written CSS must not come back.
+ * Style guard for the web app (spec FR13): hand-written CSS must not come back.
  *
  * Five rules; rule 4 is the stale-exemption check that keeps the allowlist honest:
  *   1. no `<style>` block, `style=` attribute, or `style:` directive in any `.svelte` under `src/`,
@@ -8,18 +8,19 @@
  *      one is a new stylesheet already. The list is empty, and its stale rule below keeps it honest;
  *   2. no class built by interpolation (`tone-{tone}`) — Tailwind's scanner cannot see it, so the
  *      class would be missing only in the production build (spec FR4). A file that still carries its
- *      own `<style>` keeps its interpolation until its phase migrates it, which is exactly the same
- *      set: `STYLE_ALLOWLIST`, monotonic, checked for staleness below;
+ *      own `<style>` keeps its interpolation until it is fixed, which is exactly the same set:
+ *      `STYLE_ALLOWLIST`, monotonic, checked for staleness below;
  *   3. `src/app.css` is a brace-depth scan, not a per-line regex: the `@import`s listed by
  *      `APP_CSS_IMPORTS` in that order, exactly one `@custom-variant`, exactly one each of the
  *      token blocks named by `APP_CSS_BLOCKS`, and anything named in `APP_CSS_ALLOWLIST` — nothing
  *      else, so no stray selector, declaration, or `@utility`. A second `:root` is a new
  *      stylesheet in the same file, and the same offence as a fifth block (spec FR13);
  *   4. `STYLE_ALLOWLIST` fails when it lists a file that no longer offends, so no exemption outlives
- *      its phase;
- *   5. no `{@html}` anywhere under `src/` (spec FR18).
+ *      its reason;
+ *   5. no `{@html}` anywhere under `src/` (spec FR15).
  *
- * A tone becomes a class only through the literal records in `src/lib/ui/tone.ts` (spec FR10).
+ * The `@theme inline` block is where the tokens become utilities, and `.dark` is what swaps them;
+ * a tone still becomes a class only through the literal records in `src/lib/ui/tone.ts` (spec FR7).
  *
  * This guard and `import-graph.test.ts` read the tree with Node's filesystem; neither is part of the
  * browser bundle, so the import graph exempts those two files by name and nothing else.
@@ -44,23 +45,19 @@ const webDir = fileURLToPath(new URL("../..", import.meta.url));
 const APP_CSS_ALLOWLIST: readonly string[] = [];
 
 /**
- * The `.svelte` files that still carry a `<style>` block (Phase 6 census: 0, Phase 7: 0).
- * Monotonic: a phase removes exactly its own files and adds none, and this test fails when an entry
+ * The `.svelte` files that still carry a `<style>` block (0 since the shadcn migration landed).
+ * Monotonic: a change removes exactly its own files and adds none, and this test fails when an entry
  * goes stale. Empty is the goal state and where the migration left it.
  */
 const STYLE_ALLOWLIST: readonly string[] = [];
 
 /**
- * Spec FR3, in order and complete: `tw-animate-css` **after** `tailwindcss`, or `animate-in`/
- * `zoom-in-95` resolve to nothing and the dialog silently loses its transition. The three Skeleton
- * imports stay until the last phase deletes them with the dependency pair (spec FR12).
+ * Spec FR4/FR13, in order and complete: `tw-animate-css` **after** `tailwindcss`, or `animate-in`/
+ * `zoom-in-95` resolve to nothing and the dialog silently loses its transition.
  */
 const APP_CSS_IMPORTS: readonly string[] = [
   '@import "tailwindcss";',
   '@import "tw-animate-css";',
-  '@import "@skeletonlabs/skeleton";',
-  '@import "@skeletonlabs/skeleton-svelte";',
-  '@import "@skeletonlabs/skeleton/themes/vintage";',
 ];
 
 /**
@@ -75,8 +72,8 @@ const APP_CSS_BLOCKS: Readonly<Record<string, number>> = {
   "@layer base": 1,
 };
 
-/** Spec FR5: the `.dark` class is the colour mode, so this variant is what makes Skeleton's
- * `light-dark()` pairs and the token blocks below both follow the toggle (deleted in Phase 7). */
+/** Spec FR5: the `.dark` class is the colour mode, so this variant is what makes the token blocks
+ * below — and every `dark:` utility — follow the toggle instead of the operating system. */
 const APP_CSS_CUSTOM_VARIANT = "@custom-variant dark (&:where(.dark, .dark *));";
 
 interface SourceFile {
