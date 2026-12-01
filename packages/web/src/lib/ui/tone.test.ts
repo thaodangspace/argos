@@ -1,7 +1,8 @@
 /**
- * The tone → class map (spec FR21). Every map must cover exactly the `StatusTone` union, and every
- * value must be a real Skeleton colour-pairing utility: only `50-950, 100-900, 200-800, 300-700,
- * 400-600, 600-400, 700-300, 800-200, 900-100, 950-50` exist, so `-500-400` is not a colour.
+ * The tone → class map (spec FR14). Every map must cover exactly the `StatusTone` union, and every
+ * value must be a semantic-token utility from `src/app.css`: one of the seven semantic colour
+ * families, optionally at a Tailwind opacity step (`bg-success/15`). A palette step such as
+ * `text-surface-700-300` compiles to nothing now, so it must not come back.
  */
 
 import { describe, expect, it } from "vitest";
@@ -22,7 +23,8 @@ import {
 const TONES = ["neutral", "accent", "success", "warning", "danger"] as const satisfies
   readonly StatusTone[];
 
-const CLASS_SHAPE = /^(text|bg|border|fill)-(surface|primary|success|warning|error)-[a-z0-9/-]+$/;
+const CLASS_SHAPE =
+  /^(text|bg|border|fill)-(muted-foreground|muted|primary|success|warning|destructive|border)(\/\d+)?$/;
 
 describe("tone maps", () => {
   const maps = {
@@ -38,11 +40,9 @@ describe("tone maps", () => {
       expect(Object.keys(map).sort()).toEqual([...TONES].sort());
     });
 
-    it(`${name} holds only Skeleton colour-class names`, () => {
+    it(`${name} holds only semantic-token class names`, () => {
       for (const value of Object.values(map)) {
         expect(value).toMatch(CLASS_SHAPE);
-        // `-500-400` is not a pairing Skeleton defines; it would compile to nothing.
-        expect(value).not.toContain("-500-400");
       }
     });
   }

@@ -27,18 +27,27 @@
   --secondary: oklch(0.97 0.001 106.424);
   --secondary-foreground: oklch(0.216 0.006 56.043);
   --muted: oklch(0.97 0.001 106.424);
-  --muted-foreground: oklch(0.553 0.013 58.071);
+  /* shadcn's published light `--muted-foreground` measures 4.41:1 on `--muted`, which is below AA for
+     the quiet labels and the neutral tone that sit on it; darkened one step (same hue/chroma) to
+     4.66:1, and 5.08:1 on the page. */
+  --muted-foreground: oklch(0.54 0.013 58.071);
   --accent: oklch(0.97 0.001 106.424);
   --accent-foreground: oklch(0.216 0.006 56.043);
-  --destructive: oklch(0.577 0.245 27.325);
+  /* shadcn ships red-600 here, which is 3.64:1 as `text-destructive` on its own `bg-destructive/15`
+     tint — and `tone.ts` pairs exactly that (danger badge, gate card). Darkened within the hue and
+     brought inside the sRGB gamut (chroma 0.245 clips at this lightness): 4.96:1 on the tint,
+     6.20:1 on the page. Dark mode's published value already measures 5.89 on its tint. */
+  --destructive: oklch(0.518 0.211 27.325);
   --border: oklch(0.923 0.003 48.717);
   --input: oklch(0.923 0.003 48.717);
   --ring: oklch(0.709 0.01 56.259);
-  /* The two families shadcn does not ship (spec FR6). `--warning` is published as amber-600, which
-     measures 3.19:1 as `text-warning` on `--background`; same hue, darkened to reach 4.75:1. */
-  --success: oklch(0.527 0.154 150.069);
+  /* The two families shadcn does not ship (spec FR6). Both are darkened within their published hue
+     and chroma so `TONE_TEXT` (this value) stays ≥ 4.5:1 on `--background`, on `--card`, **and** on
+     its own `bg-<family>/15` tint — the badge pairing, `color-mix(in oklab, <family> 15%, transparent)`
+     composited over the page. Measured: success 5.73 / 5.73 / 4.60, warning 5.74 / 5.74 / 4.63. */
+  --success: oklch(0.49 0.154 150.069);
   --success-foreground: oklch(0.982 0.018 155.826);
-  --warning: oklch(0.565 0.132 58.318);
+  --warning: oklch(0.52 0.132 58.318);
   --warning-foreground: oklch(0.286 0.066 53.813);
   /* svelte-sonner's three surface variables, inherited by its toaster element, so the vendored
      component needs no inline `style=` (spec FR10). */
