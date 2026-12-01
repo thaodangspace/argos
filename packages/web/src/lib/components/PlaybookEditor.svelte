@@ -8,14 +8,16 @@
    * server (spec "State"). The decisions an operator can argue with (dirty? can Save?) come from
    * `lib/playbook-editor.ts`; this component renders them.
    *
-   * No hand-written CSS: the textarea and the panels are Skeleton utilities plus the literal tone
-   * records, so `lib/style-guard.test.ts` stays green.
+   * No hand-written CSS: the textarea and the panels are Tailwind utilities over the semantic
+   * tokens plus the literal tone records, so `lib/style-guard.test.ts` stays green.
    */
   import { onMount } from "svelte";
 
   import type { PlaybookIssue, PlaybookVerdict } from "@thaodangspace/argos-core/rpc/contracts";
 
   import { createApi, toApiError, type PlaybookApi } from "#lib/api";
+  import { Badge } from "#lib/components/ui/badge";
+  import { Button } from "#lib/components/ui/button";
   import {
     conflictText,
     DEBOUNCE_MS,
@@ -45,8 +47,9 @@
     onSaved?: () => void;
   } = $props();
 
-  /** Skeleton's `card` is a radius only; the border and padding are utilities (see StartRunDialog). */
-  const PANEL = "card border border-surface-200-800 bg-surface-100-900";
+  // The root is a `<section>` landmark, so it keeps its element and borrows the card surface as a
+  // class constant (the same one a `<Card>` would paint); the padding belongs to the inner rows.
+  const PANEL = "rounded-xl border border-border bg-card text-card-foreground shadow-sm";
   const CODE = "font-mono text-[12px]";
 
   let buffer = $state("");
@@ -77,6 +80,8 @@
   const issues = $derived(verdict === null ? { issues: [], hidden: 0 } : issueList(verdict.errors));
   const warnings = $derived(verdict?.warnings ?? []);
   const baseName = $derived(file.split(/[/\\]/).pop() ?? file);
+  const verdictTone = $derived(verdict?.valid === true ? "success" : "danger");
+  const VERDICT_CLASS = $derived(`text-[11px] ${toneClass(TONE_TEXT, verdictTone)}`);
 
   function failure(error: unknown): { code: string; message: string } {
     const api = toApiError(error);
@@ -253,36 +258,32 @@
 </script>
 
 <section class={PANEL} aria-label="Playbook editor">
-  <header class="flex flex-wrap items-center gap-2 border-b border-surface-200-800 px-4 py-2.5">
-    <h2 class="m-0 min-w-0 flex-1 truncate font-mono text-[13px] text-surface-950-50" title={file}>
+  <header class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
+    <h2 class="m-0 min-w-0 flex-1 truncate font-mono text-[13px] text-foreground" title={file}>
       {baseName}
     </h2>
     {#if verdict !== null}
-      <span
-        class={[
-          "badge preset-tonal text-[11px]",
-          verdict.valid ? toneClass(TONE_TEXT, "success") : toneClass(TONE_TEXT, "danger"),
-        ]}
-        data-tone={verdict.valid ? "success" : "danger"}
-      >
+      <Badge variant="outline" class={VERDICT_CLASS} data-tone={verdictTone}>
         {verdict.valid ? "valid" : "invalid"}
-      </span>
+      </Badge>
     {/if}
     {#if dirty}
-      <span class="badge preset-tonal text-[11px]" data-tone="warning">unsaved</span>
+      <Badge variant="secondary" class="text-[11px]" data-tone="warning">unsaved</Badge>
     {/if}
     {#if validating}
-      <span class="text-[11px] text-surface-600-400" aria-live="polite">validating…</span>
+      <span class="text-[11px] text-muted-foreground" aria-live="polite">validating…</span>
     {/if}
   </header>
 
   {#if loading}
-    <p class="m-0 px-4 py-6 text-[13px] text-surface-600-400" aria-busy="true">Loading playbook…</p>
+    <p class="m-0 px-4 py-6 text-[13px] text-muted-foreground" aria-busy="true">
+      Loading playbook…
+    </p>
   {:else if loadError !== null}
     <!-- A refused read is never an empty editor: the operator sees the code and the message. -->
     <p
       class={[
-        "m-0 m-4 border border-error-500/40 bg-error-500/15 p-2.5 text-[13px]",
+        "m-0 m-4 rounded-md border border-destructive/40 bg-destructive/15 p-2.5 text-[13px]",
         toneClass(TONE_TEXT, "danger"),
       ]}
       data-tone="danger"
@@ -294,7 +295,7 @@
     <div class="px-4 pt-3">
       <textarea
         bind:this={textarea}
-        class="textarea h-[52vh] min-h-[280px] w-full resize-y font-mono text-[12px] leading-relaxed"
+        class="h-[52vh] min-h-[280px] w-full resize-y rounded-md border border-input bg-background px-3 py-2 font-mono text-[12px] leading-relaxed text-foreground disabled:opacity-50"
         spellcheck="false"
         autocapitalize="off"
         autocomplete="off"
@@ -307,32 +308,28 @@
 
     <div class="flex flex-wrap items-center gap-2 px-4 pt-2 pb-3">
       {#if writable}
-        <button
+        <Button
           type="button"
-          class="btn preset-filled-primary-500 disabled:cursor-not-allowed disabled:opacity-50"
           title={eligibility.hint}
           disabled={!eligibility.canSave || saving}
           onclick={save}
         >
           {saving ? "Saving…" : "Save"}
-        </button>
+        </Button>
       {:else}
-        <span class="badge preset-tonal text-[11px]" data-tone="neutral">read-only</span>
+        <Badge variant="secondary" class="text-[11px]" data-tone="neutral">read-only</Badge>
       {/if}
-      <button
-        type="button"
-        class="btn preset-tonal disabled:cursor-not-allowed disabled:opacity-50"
-        disabled={saving}
-        onclick={reload}>Reload from disk</button
+      <Button type="button" variant="secondary" disabled={saving} onclick={reload}
+        >Reload from disk</Button
       >
       <span class="flex-1"></span>
-      <span class="text-[11px] text-surface-600-400">{eligibility.hint}</span>
+      <span class="text-[11px] text-muted-foreground">{eligibility.hint}</span>
     </div>
 
     {#if saveError !== null}
       <p
         class={[
-          "m-0 mx-4 mb-3 border border-error-500/40 bg-error-500/15 p-2.5 text-[13px]",
+          "m-0 mx-4 mb-3 rounded-md border border-destructive/40 bg-destructive/15 p-2.5 text-[13px]",
           toneClass(TONE_TEXT, "danger"),
         ]}
         data-tone="danger"
@@ -344,27 +341,25 @@
 
     {#if conflict !== null}
       <div
-        class="mx-4 mb-3 border border-warning-500/40 bg-warning-500/15 p-3 text-[13px]"
+        class="mx-4 mb-3 rounded-md border border-warning/40 bg-warning/15 p-3 text-[13px]"
         role="alert"
         aria-label="Save conflict"
       >
         <p class="m-0">
           <strong class="font-mono text-[12px]">409 playbook_conflict</strong>
-          {#if conflict !== ""}<span class="text-[12px] text-surface-600-400">· {conflict}</span>{/if}
+          {#if conflict !== ""}<span class="text-[12px] text-muted-foreground">· {conflict}</span>{/if}
         </p>
         <p class="mt-1 mb-2">{conflictText(conflict === "" ? undefined : conflict)}</p>
         <div class="flex flex-wrap gap-2">
-          <button type="button" class="btn preset-filled-primary-500" onclick={reload}
-            >Reload from disk</button
-          >
-          <button type="button" class="btn preset-tonal" onclick={overwrite}>Overwrite</button>
+          <Button type="button" onclick={reload}>Reload from disk</Button>
+          <Button type="button" variant="secondary" onclick={overwrite}>Overwrite</Button>
         </div>
       </div>
     {/if}
 
     {#if issues.issues.length > 0 || issues.hidden > 0}
-      <section class="border-t border-surface-200-800 px-4 py-3" aria-label="Issues">
-        <h3 class="m-0 text-[11px] font-semibold uppercase tracking-[0.04em] text-surface-600-400">
+      <section class="border-t border-border px-4 py-3" aria-label="Issues">
+        <h3 class="m-0 text-[11px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
           Issues
           {#if issues.hidden > 0}<span class="ml-1 normal-case">(+{issues.hidden} more)</span>{/if}
         </h3>
@@ -374,10 +369,10 @@
               <button
                 type="button"
                 class={[
-                  "w-full rounded-md px-2 py-1 text-left text-[12px] hover:bg-surface-200-800/60",
+                  "w-full rounded-md px-2 py-1 text-left text-[12px] hover:bg-accent hover:text-accent-foreground",
                   highlighted === issueKey(issue)
-                    ? "bg-surface-200-800/60 text-surface-950-50"
-                    : "text-surface-700-300",
+                    ? "bg-accent text-accent-foreground"
+                    : "text-muted-foreground",
                 ]}
                 onclick={() => jumpTo(issue)}
               >
@@ -385,7 +380,7 @@
                   >{index + 1}. {issue.path}</span
                 >
                 {#if issue.stepId !== undefined}
-                  <span class="ml-1 text-[11px] text-surface-600-400">step {issue.stepId}</span>
+                  <span class="ml-1 text-[11px] text-muted-foreground">step {issue.stepId}</span>
                 {/if}
                 <span class="block">{issue.message}</span>
               </button>
@@ -396,15 +391,15 @@
     {/if}
 
     {#if warnings.length > 0}
-      <section class="border-t border-surface-200-800 px-4 py-3" aria-label="Warnings">
-        <h3 class="m-0 text-[11px] font-semibold uppercase tracking-[0.04em] text-surface-600-400">
+      <section class="border-t border-border px-4 py-3" aria-label="Warnings">
+        <h3 class="m-0 text-[11px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
           Warnings
         </h3>
-        <ul class="mt-1.5 flex flex-col gap-1 p-0 text-[12px] text-surface-700-300" role="list">
+        <ul class="mt-1.5 flex flex-col gap-1 p-0 text-[12px] text-muted-foreground" role="list">
           {#each warnings as warning, index (`${warning.file}:${String(index)}:${warning.code}`)}
             <li>
               <code class={CODE}>{warning.code}</code>
-              {#if warning.stepId !== null}<span class="ml-1 text-surface-600-400"
+              {#if warning.stepId !== null}<span class="ml-1 text-muted-foreground"
                   >step {warning.stepId}</span
                 >{/if}
               <span class="block">{warning.message}</span>

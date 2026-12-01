@@ -17,6 +17,7 @@
   import type { PlaybookListResponse } from "@thaodangspace/argos-core/rpc/contracts";
 
   import { createApi, toApiError } from "#lib/api";
+  import { Button } from "#lib/components/ui/button";
   import EmptyState from "#lib/components/EmptyState.svelte";
   import PlaybookEditor from "#lib/components/PlaybookEditor.svelte";
   import PlaybookRail from "#lib/components/PlaybookRail.svelte";
@@ -163,19 +164,19 @@
 <header class="mb-3.5 flex flex-wrap items-end justify-between gap-3">
   <div>
     <h1 class="m-0 text-xl font-semibold">Playbooks</h1>
-    <p class="mt-0.5 mb-0 text-[13px] text-surface-600-400">
+    <p class="mt-0.5 mb-0 text-[13px] text-muted-foreground">
       Edit a repository playbook and save it through <code class="font-mono text-[12px]"
         >argos serve</code
       >. The loader judges every save; nothing invalid reaches the disk.
     </p>
   </div>
   <form class="flex items-end gap-1.5" onsubmit={submitScope}>
-    <label class="label text-[11px] text-surface-700-300">
+    <label class="flex flex-col gap-1 text-[11px] text-muted-foreground">
       <span>Repository</span>
       <input
         bind:value={cwdInput}
         list="argos-playbook-cwds"
-        class="input w-[min(52vw,360px)]"
+        class="h-9 w-[min(52vw,360px)] rounded-md border border-input bg-background px-3 text-sm text-foreground"
         placeholder="/absolute/path/to/repo"
         spellcheck="false"
         autocomplete="off"
@@ -186,10 +187,8 @@
         <option value={suggestion}></option>
       {/each}
     </datalist>
-    <button
-      type="submit"
-      class="btn preset-tonal shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
-      disabled={cwdInput.trim() === ""}>Load</button
+    <Button type="submit" variant="secondary" class="shrink-0" disabled={cwdInput.trim() === ""}
+      >Load</Button
     >
   </form>
 </header>
@@ -214,8 +213,8 @@
 
     <div class="min-w-0">
       {#if selection.file !== null && effectiveCwd !== null}
-        <div class="mb-2.5 flex flex-wrap items-center gap-2 text-[12px] text-surface-600-400">
-          <button type="button" class="text-primary-700-300 hover:underline" onclick={closeFile}
+        <div class="mb-2.5 flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+          <button type="button" class="text-primary hover:underline" onclick={closeFile}
             >All playbooks</button
           >
           <span aria-hidden="true">·</span>
@@ -231,7 +230,7 @@
       {:else if listingError !== null}
         <p
           class={[
-            "card m-0 border border-error-500/40 bg-error-500/15 p-3 text-[13px]",
+            "m-0 rounded-xl border border-destructive/40 bg-destructive/15 p-3 text-[13px]",
             toneClass(TONE_TEXT, "danger"),
           ]}
           data-tone="danger"
@@ -240,7 +239,7 @@
           <code class="font-mono text-[12px]">{listingError.code}</code> {listingError.message}
         </p>
       {:else if listingLoading && listing === null}
-        <p class="p-8 text-center text-surface-600-400" aria-busy="true">Loading playbooks…</p>
+        <p class="p-8 text-center text-muted-foreground" aria-busy="true">Loading playbooks…</p>
       {:else if empty}
         <EmptyState
           title="No playbook in this repository"
