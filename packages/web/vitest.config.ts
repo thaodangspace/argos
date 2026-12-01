@@ -7,12 +7,13 @@ import { defineConfig } from "vitest/config";
  * few component tests opt into jsdom with a `@vitest-environment jsdom` docblock, so the default
  * environment stays fast and honest about what needs a DOM (impl Phase 1).
  *
- * `test/setup.ts` carries the jsdom polyfills Zag.js needs (spec FR19); it guards on `window`, so a
- * Node-environment file imports it and does nothing.
+ * `test/setup.ts` carries the jsdom polyfills Bits UI and sonner need (spec FR14); it guards on
+ * `window`, so a Node-environment file imports it and does nothing.
  *
- * `@skeletonlabs/skeleton-svelte` ships **Svelte source**, so it must be inlined into the test
- * module graph: an externalized package is handed to Node's loader, which has no `.svelte` handler
- * (`Unknown file extension ".svelte"`). The production build already compiles it through Vite.
+ * `bits-ui` ships **Svelte source**, so it must be inlined into the test module graph: an
+ * externalized package is handed to Node's loader, which has no `.svelte` handler (`Unknown file
+ * extension ".svelte"`). The production build already compiles it through Vite. `svelte-sonner`
+ * ships compiled `.js` but is inlined too, so the same run never falls back to Node's loader for it.
  */
 export default defineConfig({
   plugins: [svelte({ configFile: false }), svelteTesting()],
@@ -21,6 +22,10 @@ export default defineConfig({
     environment: "node",
     include: ["src/**/*.test.ts"],
     setupFiles: ["./test/setup.ts"],
-    server: { deps: { inline: [/@skeletonlabs\/skeleton-svelte/, /@zag-js\/svelte/] } },
+    server: {
+      deps: {
+        inline: [/bits-ui/, /runed/, /svelte-toolbelt/, /svelte-sonner/],
+      },
+    },
   },
 });

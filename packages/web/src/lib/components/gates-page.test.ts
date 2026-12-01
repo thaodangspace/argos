@@ -16,10 +16,28 @@ import type { GateSummary, RunSummary } from "@thaodangspace/argos-core/rpc/cont
 import { ArgosApiError, type ArgosApi } from "#lib/api";
 import { runHref } from "#lib/paths";
 import { RunActions } from "#lib/run-actions.svelte";
-import { toaster, ToastStore } from "#lib/state/toasts.svelte";
+import { TOAST_TTL_MS, ToastStore } from "#lib/state/toasts.svelte";
 
 import GateBadge from "./GateBadge.svelte";
 import GateInbox from "./GateInbox.svelte";
+
+/**
+ * `svelte-sonner` is module-level state (one toaster for the document, rendered by the layout), so the
+ * store's forward is what these tests read: the call log of `toast.*`, not a rendered toast. Mocking
+ * the module keeps the component test free of sonner's DOM/layout machinery and pins the exact
+ * contract — the message, the id, and the stable code as `description` (spec FR10).
+ */
+const sonner = vi.hoisted(() => {
+  const toast = Object.assign(vi.fn(), {
+    info: vi.fn(),
+    success: vi.fn(),
+    error: vi.fn(),
+    dismiss: vi.fn(),
+  });
+  return { toast };
+});
+
+vi.mock("svelte-sonner", () => ({ toast: sonner.toast }));
 
 const NOW = 1_700_000_100_000;
 const RUN_A = "01J0000000000000000000000A";
@@ -177,11 +195,10 @@ function questions(): (string | null | undefined)[] {
 }
 
 describe("GateInbox", () => {
-  // The toaster is module-level (the layout renders one `Toast.Group` for the whole app), so a
-  // leftover toast from one case would be visible in the next. `remove()` is Zag's immediate clear:
-  // `dismiss()` animates out and keeps the entry until the machine's remove delay elapses.
+  // The toaster is module-level (the layout renders one `Toaster` for the whole app), so its call log
+  // outlives a case. Clearing it is what keeps "exactly one toast" mean one toast.
   afterEach(() => {
-    toaster.remove();
+    vi.clearAllMocks();
   });
 
   it("lists three pending gates over two runs, oldest first", () => {
@@ -280,28 +297,32 @@ describe("GateInbox", () => {
 
     expect(test.toasts.items).toHaveLength(1);
     expect(test.toasts.items[0]).toMatchObject({ code: "gate_already_decided", tone: "info" });
-    // The page's own store is what recorded it; the rendered toast is the shared toaster's. The
-    // title is the message and the description is the stable code — never prose in the description.
-    expect(toaster.getVisibleToasts()[0]).toMatchObject({
-      title: "This gate was already decided; refreshing.",
+    // The page's own store is what recorded it; the rendered toast is the shared toaster's, fed by
+    // sonner. The message is the title and the stable code is the description — never prose there.
+    expect(sonner.toast.info).toHaveBeenCalledTimes(1);
+    expect(sonner.toast.info).toHaveBeenCalledWith("This gate was already decided; refreshing.", {
+      id: String(test.toasts.items[0]?.id),
       description: "gate_already_decided",
-      type: "info",
+      duration: TOAST_TTL_MS,
     });
     // Refreshing is the response; a retry would be a second POST for a gate someone else won.
     expect(decide).toHaveBeenCalledTimes(1);
     expect(test.refresh).toHaveBeenCalledTimes(1);
   });
 
-  it("forwards a pushed toast to the shared toaster (title = message, description = code)", () => {
+  it("forwards a pushed toast to sonner (message = title, code = description)", () => {
     const toasts = new ToastStore();
-    toasts.push("x", { code: "y", tone: "error" });
-    expect(toaster.getVisibleToasts()[0]).toMatchObject({
-      title: "x",
+    const id = toasts.push("x", { code: "y", tone: "error" });
+    expect(sonner.toast.error).toHaveBeenCalledWith("x", {
+      id: String(id),
       description: "y",
-      type: "error",
+      duration: TOAST_TTL_MS,
     });
+    expect(toasts.items).toHaveLength(1);
+
     toasts.clear();
-    expect(toaster.getVisibleToasts()).toEqual([]);
+    expect(sonner.toast.dismiss).toHaveBeenCalledWith();
+    expect(toasts.items).toEqual([]);
   });
 
   it("names `argos gates` in the empty state (inbox FR10)", () => {
