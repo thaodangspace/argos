@@ -71,8 +71,9 @@ version is not there yet it re-runs the version guard, the unit suite, the typec
 and the end-to-end suite, then publishes core first and the CLI second with npm provenance
 (`NPM_TOKEN` repository secret, or npm trusted publishing). Pushing a `v*` tag is the same publish
 path. The job sits behind the `npm-publish` environment, so a reviewer approves between merge and
-publish; a merge that does not bump the version is a no-op. To publish by hand, use
-`npm run release:publish`.
+publish; a merge that does not bump the version is a no-op. A version that is on npm but has no tag
+or GitHub release is repaired by re-running the job: nothing is republished, only the tag and the
+release are created. To publish by hand, use `npm run release:publish`.
 
 ## Run the server
 
