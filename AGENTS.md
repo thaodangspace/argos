@@ -204,6 +204,7 @@ npm ci            # reproducible install from package-lock.json
 npm test          # builds workspaces (tsc -b) then vitest over all projects; excludes e2e
 npm run typecheck # tsc -b for src, then tsc --noEmit for every test/entry graph
 npm run test:e2e  # builds, then the real-process SIGKILL/restart suite
+npm run test:package # packs both tarballs, installs them in a temp fixture, runs the installed CLI
 npm run test:perf # the wall-clock budget guard (ceilings + scaling ratios)
 npm run bench     # perf benches for the engine, the loader, and the read model
 npm run bench:report # the same run as one standalone HTML page (bench-report.html, gitignored)
@@ -297,15 +298,31 @@ packages live under the `@thaodangspace` scope. `argos` remains the command name
   to `main` (or a `v*` tag, or a `workflow_dispatch` with `dry_run`) first runs the `resolve` job:
   it rejects a tag that disagrees with `package.json`, rejects a commit outside `origin/main`, and
   probes npm (`npm view --prefer-online`) for **both** packages. Nothing on npm → the `publish` job
-  runs everything (install, version guard with the tag, `npm test`, `npm run typecheck`, `npm run
-  build:ui`, the `copy-ui.mjs` staging + `ui/index.html` check, `npm run test:e2e`) and then
+  runs everything (install, version guard with the tag, `npm test`, `npm run typecheck`, `npm
+  audit --audit-level=high`, `npm run build:ui`, the `copy-ui.mjs` staging + `ui/index.html` check,
+  `npm run test:package`, `npm run test:e2e`, an `id-token` availability preflight) and then
   publishes core before the CLI (`--provenance`; a `NPM_TOKEN` secret is used when one exists,
   otherwise npm 11 OIDC trusted publishing, and `--dry-run` when dispatched as one). Both versions are re-read from the registry, then the tag and the GitHub
   release are created with the tarballs npm actually published (integrity checked against
   `dist.integrity`). A version already on npm is a no-op, and a **half-published** release (core live,
-  CLI missing) publishes only the missing side. `publish` sits behind the `npm-publish` environment,
-  so a human approval sits between merge and publish; the no-op path never asks. `npm run
-  release:publish` is the same two publishes by hand.
+  CLI missing) publishes only the missing side. A publish that fails prints the tail of npm's own
+  debug log plus the trusted-publisher hint instead of only the bare exit code. `publish` sits
+  behind the `npm-publish` environment, so a human approval sits between merge and publish; the
+  no-op path never asks, because the probe is in `resolve` and `publish` is skipped outright.
+  `npm run release:publish` is the same two publishes by hand.
+- **A dry run cannot fail on an already-live version.** `npm publish --dry-run` still preflights
+  the registry and answers `You cannot publish over the previously published versions`, so `resolve`
+  publishes `core_published`/`cli_published` beside `publish_core`/`publish_cli`; a dispatched
+  `dry_run` rehearses every gate and reports the live version as a no-op notice instead of failing
+  the run. Verified against `@thaodangspace/argos@0.1.2`.
+- **`npm run test:package` is the tarball smoke test** (`packages/cli/scripts/package-smoke.mjs`),
+  run on every PR and before either publish. It packs both workspaces, asserts the file list and the
+  absence of `src`/`test`/`node_modules`, installs the two tarballs into a throwaway fixture, and
+  runs the installed CLI (`--help`, plus `chart --format json` through the installed core). It is
+  what catches a tarball that packs but cannot run — a missing `ui/`, a bin without its exec bit, a
+  `ui/build.json` built for another version — which the manifest assertions in `publish.test.ts`
+  cannot. The CLI's exact core pin is satisfied from the local core tarball, so it needs no registry
+  state for the version being released (verified with a version absent from npm).
 - **The release switch is the version bump.** Merging an ordinary PR changes nothing on npm; merge a
   `npm run version:bump -- patch` commit (and the lockfile it rewrites) and CI publishes. `main` is
   protected, so the bump arrives through a PR.

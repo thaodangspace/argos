@@ -19,7 +19,14 @@ jobs:
       - run: node scripts/check-version.mjs
       - run: npm test
       - run: npm run typecheck
+      # A critical or high advisory blocks a release, so it has to fail here rather than at publish
+      # time (where it would block a merge that already landed).
+      - run: npm audit --audit-level=high
       # The CLI tarball ships the built SPA and the release workflow copies it, so a UI that no
       # longer builds must fail here (on the PR) instead of at publish time.
       - run: npm run build:ui
+      - run: node packages/cli/scripts/copy-ui.mjs
+      # Packs the two tarballs, installs them into a throwaway fixture, and runs the installed CLI,
+      # so a tarball that packs but does not run fails on the PR rather than after core is on npm.
+      - run: npm run test:package
       - run: npm run test:e2e

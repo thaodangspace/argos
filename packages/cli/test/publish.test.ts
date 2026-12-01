@@ -155,6 +155,38 @@ describe("npm package manifests", () => {
     expect(workflow.indexOf("copy-ui.mjs")).toBeLessThan(cliPublish);
   });
 
+  it("runs the packed tarballs before either publish", () => {
+    const workflow = readFileSync(join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+    // `publish.test.ts` asserts metadata; the smoke test installs the tarballs and runs the CLI, so
+    // a tarball that packs but cannot run is caught before core is already live on npm.
+    const smoke = workflow.indexOf("npm run test:package");
+    const corePublish = workflow.indexOf("npm publish -w @thaodangspace/argos-core");
+    expect(smoke).toBeGreaterThan(-1);
+    expect(smoke).toBeLessThan(corePublish);
+    // The tarball must carry the staged UI before it is packed, so the smoke test sees it.
+    expect(workflow.indexOf("copy-ui.mjs")).toBeLessThan(smoke);
+  });
+
+  it("refuses a critical or high advisory before publishing", () => {
+    for (const file of ["release.yml", "test.yml"]) {
+      const workflow = readFileSync(join(repoRoot, ".github", "workflows", file), "utf8");
+      expect(workflow, file).toContain("npm audit --audit-level=high");
+    }
+  });
+
+  it("does not fail a dry run for a version that is already live", () => {
+    const workflow = readFileSync(join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+    // `npm publish --dry-run` still preflights the registry and fails with "cannot publish over the
+    // previously published versions", so a rehearsal of an already-live version must skip the call
+    // instead of reporting a false failure. Both packages read their own probe result.
+    expect(workflow).toContain("core_published: ${{ steps.release.outputs.core_published }}");
+    expect(workflow).toContain("cli_published: ${{ steps.release.outputs.cli_published }}");
+    expect(workflow).toContain('if [ "$ALREADY_PUBLISHED" = "true" ]; then');
+    // The probe results must reach the publish steps, not just the resolve job's output map.
+    const alreadyPublishedEnv = workflow.split("ALREADY_PUBLISHED: ${{ needs.resolve.outputs").length - 1;
+    expect(alreadyPublishedEnv).toBe(2);
+  });
+
   it("gates a publish, skips a no-op push, and verifies what landed on npm", () => {
     const workflow = readFileSync(join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
     // Human gate between merge and publish, and the writes a publish and a release need.

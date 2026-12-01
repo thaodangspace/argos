@@ -47,6 +47,8 @@ jobs:
       enabled: ${{ steps.release.outputs.enabled }}
       publish_core: ${{ steps.release.outputs.publish_core }}
       publish_cli: ${{ steps.release.outputs.publish_cli }}
+      core_published: ${{ steps.release.outputs.core_published }}
+      cli_published: ${{ steps.release.outputs.cli_published }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -118,6 +120,11 @@ jobs:
           echo "enabled=${enabled}" >> "$GITHUB_OUTPUT"
           echo "publish_core=${publish_core}" >> "$GITHUB_OUTPUT"
           echo "publish_cli=${publish_cli}" >> "$GITHUB_OUTPUT"
+          # A dry run exercises the publish paths, but `npm publish --dry-run` still preflights the
+          # registry, so it cannot run for a version that is already live. The publish steps read
+          # these to report that case instead of failing the dispatch.
+          echo "core_published=${core_published}" >> "$GITHUB_OUTPUT"
+          echo "cli_published=${cli_published}" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Release ${cli}@${version}"
@@ -186,6 +193,11 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      # A critical or high advisory blocks a release instead of shipping silently. The repository
+      # pins exact versions, so an upgrade is already an explicit PR; this is what makes it one.
+      - name: Dependency audit
+        run: npm audit --audit-level=high
+
       # The CLI tarball carries the built SPA (`files: ["dist", "ui"]`). Building it here is what
       # lets `prepublishOnly` copy it; without this step the CLI publish failed after core was
       # already live, leaving a half-finished release.
@@ -198,14 +210,42 @@ jobs:
           node packages/cli/scripts/copy-ui.mjs
           test -f packages/cli/ui/index.html
 
+      # Packs both tarballs, installs them into a throwaway fixture, and runs the installed CLI. It
+      # catches the one failure the metadata assertions in `packages/cli/test/publish.test.ts` cannot:
+      # a tarball that packs but does not run. Without it that failure is only discovered after
+      # `@thaodangspace/argos-core` is already live.
+      - name: Package smoke test
+        run: npm run test:package
+
       - name: End-to-end crash/restart suite
         run: npm run test:e2e
+
+      # Fail fast with an actionable message instead of a 403 from npm at publish time. The job
+      # declares `id-token: write`, so the runner must have minted the request variables; only the
+      # OIDC-only path (no NPM_TOKEN secret) is refused, because a token publish does not need them.
+      - name: OIDC availability
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "node $(node -v), npm $(npm -v)"
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "id-token: available (id-token: write is in effect)"
+            exit 0
+          fi
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "::warning::id-token: NOT available, but NPM_TOKEN is set, so publishing still works"
+            exit 0
+          fi
+          echo "::error::id-token: NOT available and no NPM_TOKEN secret, so npm has no credential; the job needs id-token: write"
+          exit 1
 
       - name: Publish @thaodangspace/argos-core
         if: needs.resolve.outputs.publish_core == 'true'
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          ALREADY_PUBLISHED: ${{ needs.resolve.outputs.core_published }}
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
@@ -221,16 +261,29 @@ jobs:
           fi
           args=(--provenance)
           if [ "$DRY_RUN" = "true" ]; then
+            # `npm publish --dry-run` still preflights against the registry, so it fails with
+            # "cannot publish over the previously published versions" for a version that is already
+            # live, even without credentials. Report the rehearsal instead of failing the dispatch.
+            if [ "$ALREADY_PUBLISHED" = "true" ]; then
+              echo "::notice::dry run: @thaodangspace/argos-core@${VERSION} is already on npm; this publish would be a no-op"
+              exit 0
+            fi
             args+=(--dry-run)
             echo "::notice::dry run: @thaodangspace/argos-core@${VERSION}"
           fi
-          npm publish -w @thaodangspace/argos-core "${args[@]}"
+          if ! npm publish -w @thaodangspace/argos-core "${args[@]}"; then
+            echo "--- npm debug log ---"
+            tail -n 40 "$HOME"/.npm/_logs/*debug-0.log || true
+            echo "::error::publishing @thaodangspace/argos-core@${VERSION} failed. Configure a trusted publisher for this repository on npmjs.com (organization, repository, workflow filename, and environment must all match this job), or add the NPM_TOKEN secret, then re-run this job."
+            exit 1
+          fi
 
       - name: Publish @thaodangspace/argos
         if: needs.resolve.outputs.publish_cli == 'true'
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          ALREADY_PUBLISHED: ${{ needs.resolve.outputs.cli_published }}
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
@@ -242,10 +295,19 @@ jobs:
           # run just published it, or the resolve job found it live (the half-release repair path).
           args=(--provenance)
           if [ "$DRY_RUN" = "true" ]; then
+            if [ "$ALREADY_PUBLISHED" = "true" ]; then
+              echo "::notice::dry run: @thaodangspace/argos@${VERSION} is already on npm; this publish would be a no-op"
+              exit 0
+            fi
             args+=(--dry-run)
             echo "::notice::dry run: @thaodangspace/argos@${VERSION}"
           fi
-          npm publish -w @thaodangspace/argos "${args[@]}"
+          if ! npm publish -w @thaodangspace/argos "${args[@]}"; then
+            echo "--- npm debug log ---"
+            tail -n 40 "$HOME"/.npm/_logs/*debug-0.log || true
+            echo "::error::publishing @thaodangspace/argos@${VERSION} failed. Configure a trusted publisher for this repository on npmjs.com (organization, repository, workflow filename, and environment must all match this job), or add the NPM_TOKEN secret, then re-run this job."
+            exit 1
+          fi
 
       - name: Verify the published versions
         if: needs.resolve.outputs.dry_run != 'true'
