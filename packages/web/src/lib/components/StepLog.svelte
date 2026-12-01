@@ -8,15 +8,16 @@
 
   let { step }: { step: StepView } = $props();
 
-  const LINE = "grid grid-cols-[72px_minmax(0,1fr)] gap-2.5 px-3 py-px hover:bg-surface-200-800/60 max-sm:grid-cols-1 max-sm:gap-0";
-  const MUTED = "text-[12px] text-surface-600-400";
+  const LINE =
+    "grid grid-cols-[72px_minmax(0,1fr)] gap-2.5 px-3 py-px hover:bg-accent hover:text-accent-foreground max-sm:grid-cols-1 max-sm:gap-0";
+  const MUTED = "text-[12px] text-muted-foreground";
+  const OUTPUT_NAME = "mb-1 text-[11px] tracking-[0.04em] text-muted-foreground uppercase";
+  /** The card surface as a class string, because this block is a `<section>` landmark, not a div. */
+  const PANEL = "rounded-lg border border-border bg-card text-card-foreground shadow-none flex flex-col gap-0 overflow-hidden py-0";
 </script>
 
-<section
-  class="card overflow-hidden border border-surface-200-800 bg-surface-100-900"
-  aria-labelledby="step-log-title"
->
-  <header class="flex flex-wrap items-center gap-2.5 border-b border-surface-200-800 px-3 py-2">
+<section class={PANEL} aria-labelledby="step-log-title">
+  <header class="flex flex-wrap items-center gap-2.5 border-b border-border px-3 py-2">
     <h2 id="step-log-title" class="m-0 text-sm font-semibold">{step.title}</h2>
     <span
       class={["inline-flex items-center gap-1 text-[12px] font-semibold", toneClass(TONE_TEXT, step.tone)]}
@@ -32,12 +33,10 @@
   </header>
 
   {#if step.attempts.length > 0}
-    <div
-      class="flex flex-col gap-0.5 border-b border-surface-200-800 px-3 py-2 text-[12px]"
-    >
+    <div class="flex flex-col gap-0.5 border-b border-border px-3 py-2 text-[12px]">
       {#each step.attempts as attempt (attempt.n)}
         <div class="flex flex-wrap items-center gap-2">
-          <span class="font-mono text-surface-600-400">#{attempt.n}</span>
+          <span class="font-mono text-muted-foreground">#{attempt.n}</span>
           {#if attempt.target}<span class="font-mono">{attempt.target}</span>{/if}
           <span class={MUTED}>{attempt.durationLabel}</span>
           {#if attempt.outcome}
@@ -57,14 +56,12 @@
   {/if}
 
   {#if step.outputs.length > 0}
-    <div class="border-b border-surface-200-800">
+    <div class="border-b border-border">
       {#each step.outputs as output (output.name)}
-        <div class="border-b border-surface-200-800 px-3 py-2 last:border-b-0">
-          <div class="mb-1 text-[11px] tracking-[0.04em] text-surface-600-400 uppercase">
-            {output.name}
-          </div>
+        <div class="border-b border-border px-3 py-2 last:border-b-0">
+          <div class={OUTPUT_NAME}>{output.name}</div>
           <pre
-            class="m-0 overflow-x-auto rounded-md border border-surface-200-800 bg-surface-200-800/40 p-2 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">{output.value}</pre>
+            class="m-0 overflow-x-auto rounded-md border border-border bg-muted p-2 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">{output.value}</pre>
         </div>
       {/each}
     </div>
@@ -74,12 +71,12 @@
     <ol class="m-0 max-h-[46vh] list-none overflow-y-auto py-1.5 font-mono text-xs">
       {#each step.log as line, index (index)}
         <li class={[LINE, toneClass(TONE_TEXT, line.tone)]} data-tone={line.tone}>
-          <span class="tabular-nums text-surface-600-400 max-sm:text-[10px]">{line.timeLabel}</span>
+          <span class="tabular-nums text-muted-foreground max-sm:text-[10px]">{line.timeLabel}</span>
           <span class="break-words whitespace-pre-wrap">{line.text}</span>
         </li>
       {/each}
     </ol>
   {:else}
-    <p class="m-0 px-3 py-4 text-[12px] text-surface-600-400">No log for this step yet.</p>
+    <p class="m-0 px-3 py-4 text-[12px] text-muted-foreground">No log for this step yet.</p>
   {/if}
 </section>

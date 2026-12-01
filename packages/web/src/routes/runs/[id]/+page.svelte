@@ -19,6 +19,7 @@
   import StepLog from "#lib/components/StepLog.svelte";
   import StepRail from "#lib/components/StepRail.svelte";
   import StartRunDialog from "#lib/components/StartRunDialog.svelte";
+  import { Button } from "#lib/components/ui/button";
   import ViewToggle from "#lib/components/ViewToggle.svelte";
   import { href, runHref, workflowHref } from "#lib/paths";
   import { TONE_TEXT, toneClass } from "#lib/ui/tone";
@@ -180,35 +181,31 @@
 
 {#snippet headerActions()}
   {#if run !== null}
-    <button
-      type="button"
-      class={actions.confirmingCancel
-        ? "btn btn-sm preset-filled-error-500 disabled:cursor-not-allowed disabled:opacity-50"
-        : "btn btn-sm preset-tonal disabled:cursor-not-allowed disabled:opacity-50"}
+    <Button
+      variant={actions.confirmingCancel ? "destructive" : "secondary"}
+      size="sm"
       disabled={!run.active || actions.busy}
       onclick={() => actions.cancel(data.runId)}
     >
       {actions.confirmingCancel ? "Confirm cancel" : "Cancel run"}
-    </button>
+    </Button>
     {#if !run.active && currentStep !== null}
       {#if currentStep.retryable}
-        <button
-          type="button"
-          class="btn btn-sm preset-tonal disabled:cursor-not-allowed disabled:opacity-50"
+        <Button
+          variant="secondary"
+          size="sm"
           disabled={actions.busy}
-          onclick={() => actions.retry(data.runId, currentStep)}>Retry step</button
+          onclick={() => actions.retry(data.runId, currentStep)}>Retry step</Button
         >
       {/if}
-      <button
-        type="button"
-        class="btn btn-sm preset-tonal disabled:cursor-not-allowed disabled:opacity-50"
+      <Button
+        variant="secondary"
+        size="sm"
         disabled={actions.busy}
-        onclick={() => actions.fork(data.runId, currentStep)}>Fork from step</button
+        onclick={() => actions.fork(data.runId, currentStep)}>Fork from step</Button
       >
     {/if}
-    <button type="button" class="btn btn-sm preset-tonal" onclick={() => (startOpen = true)}
-      >Start similar</button
-    >
+    <Button variant="secondary" size="sm" onclick={() => (startOpen = true)}>Start similar</Button>
   {/if}
 {/snippet}
 
@@ -218,12 +215,12 @@
       title="Run not found"
       hint="It may have been removed from Argos. Go back to the workflow list to pick another run."
     />
-    <p class="mb-3 flex flex-wrap items-center gap-1.5 text-[12px] text-surface-600-400">
-      <a class="hover:text-surface-950-50" href={href("/")}>← All workflows</a>
+    <p class="mb-3 flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
+      <a class="hover:text-foreground" href={href("/")}>← All workflows</a>
     </p>
   {:else if detail.error !== null}
     <div
-      class="mb-3.5 flex flex-wrap items-center gap-2 rounded-lg border border-error-500/40 bg-error-500/15 p-3 text-[13px]"
+      class="mb-3.5 flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/15 p-3 text-[13px]"
       role="alert"
     >
       <strong class={["font-mono", toneClass(TONE_TEXT, "danger")]} data-tone="danger"
@@ -231,17 +228,17 @@
       >
       <span>{detail.error.message}</span>
     </div>
-    <p class="mb-3 flex flex-wrap items-center gap-1.5 text-[12px] text-surface-600-400">
-      <a class="hover:text-surface-950-50" href={href("/")}>← All workflows</a>
+    <p class="mb-3 flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
+      <a class="hover:text-foreground" href={href("/")}>← All workflows</a>
     </p>
   {:else}
-    <div class="p-8 text-center text-surface-600-400" aria-busy="true">Loading run…</div>
+    <div class="p-8 text-center text-muted-foreground" aria-busy="true">Loading run…</div>
   {/if}
 {:else}
-  <p class="mb-3 flex flex-wrap items-center gap-1.5 text-[12px] text-surface-600-400">
-    <a class="hover:text-surface-950-50" href={workflowHref(run.playbookId)}>← {run.playbookId}</a>
+  <p class="mb-3 flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
+    <a class="hover:text-foreground" href={workflowHref(run.playbookId)}>← {run.playbookId}</a>
     <span class="opacity-50" aria-hidden="true">·</span>
-    <a class="hover:text-surface-950-50" href={href("/")}>All workflows</a>
+    <a class="hover:text-foreground" href={href("/")}>All workflows</a>
   </p>
 
   <RunHeader {run} actions={headerActions} />

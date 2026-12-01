@@ -1,8 +1,125 @@
-/* The only stylesheet in packages/web (spec FR3): Tailwind + Skeleton + the Vintage theme. */
+/* The only stylesheet in packages/web (spec FR3/FR4): Tailwind's utilities, `tw-animate-css` for the
+   transitions the vendored dialog and toaster name, and the shadcn-svelte token blocks — nothing
+   else. There is no third-party component CSS: the components under `lib/components/ui/` are
+   vendored source and paint with utilities over the variables declared below. */
 @import "tailwindcss";
-@import "@skeletonlabs/skeleton";
-@import "@skeletonlabs/skeleton-svelte";
-@import "@skeletonlabs/skeleton/themes/vintage";
+@import "tw-animate-css";
 
-/* The colour mode is a class on <html>, never `data-theme` (spec FR5); Skeleton paints with light-dark() pairs, so this variant is what makes the whole theme follow the toggle instead of the operating system (spec FR6). */
+/* The colour mode is the `.dark` class on <html> (spec FR5). `:where(.dark,
+   .dark *)` also matches the element itself, which is what `theme.svelte.ts` toggles — the docs'
+   `(&:is(.dark *))` matches descendants only and would leave <html> light. */
 @custom-variant dark (&:where(.dark, .dark *));
+
+/* The published shadcn-svelte "stone" palette (theming docs, `### Stone`), verbatim, minus
+   `--chart-*`/`--sidebar*`: nothing in Argos draws a chart or a sidebar. */
+:root {
+  --radius: 0.625rem;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.147 0.004 49.25);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.147 0.004 49.25);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.147 0.004 49.25);
+  --primary: oklch(0.216 0.006 56.043);
+  --primary-foreground: oklch(0.985 0.001 106.423);
+  --secondary: oklch(0.97 0.001 106.424);
+  --secondary-foreground: oklch(0.216 0.006 56.043);
+  --muted: oklch(0.97 0.001 106.424);
+  /* shadcn's published light `--muted-foreground` measures 4.41:1 on `--muted`, which is below AA for
+     the quiet labels and the neutral tone that sit on it; darkened one step (same hue/chroma) to
+     4.66:1, and 5.08:1 on the page. */
+  --muted-foreground: oklch(0.54 0.013 58.071);
+  --accent: oklch(0.97 0.001 106.424);
+  --accent-foreground: oklch(0.216 0.006 56.043);
+  /* shadcn ships red-600 here, which is 3.64:1 as `text-destructive` on its own `bg-destructive/15`
+     tint — and `tone.ts` pairs exactly that (danger badge, gate card). Darkened within the hue and
+     brought inside the sRGB gamut (chroma 0.245 clips at this lightness): 4.96:1 on the tint,
+     6.20:1 on the page. Dark mode's published value already measures 5.89 on its tint. */
+  --destructive: oklch(0.518 0.211 27.325);
+  --border: oklch(0.923 0.003 48.717);
+  --input: oklch(0.923 0.003 48.717);
+  --ring: oklch(0.709 0.01 56.259);
+  /* The two families shadcn does not ship (spec FR6). Both are darkened within their published hue
+     and chroma so `TONE_TEXT` (this value) stays ≥ 4.5:1 on `--background`, on `--card`, **and** on
+     its own `bg-<family>/15` tint — the badge pairing, `color-mix(in oklab, <family> 15%, transparent)`
+     composited over the page. Measured: success 5.73 / 5.73 / 4.60, warning 5.74 / 5.74 / 4.63. */
+  --success: oklch(0.49 0.154 150.069);
+  --success-foreground: oklch(0.982 0.018 155.826);
+  --warning: oklch(0.52 0.132 58.318);
+  --warning-foreground: oklch(0.286 0.066 53.813);
+  /* svelte-sonner's three surface variables, inherited by its toaster element, so the vendored
+     component needs no inline `style=` (spec FR10). */
+  --normal-bg: var(--card);
+  --normal-text: var(--card-foreground);
+  --normal-border: var(--border);
+}
+
+/* `.dark` is the only other colour-mode surface: it swaps the variables the tokens alias, so one
+   class serves both modes (spec FR5/FR6). */
+.dark {
+  --background: oklch(0.147 0.004 49.25);
+  --foreground: oklch(0.985 0.001 106.423);
+  --card: oklch(0.216 0.006 56.043);
+  --card-foreground: oklch(0.985 0.001 106.423);
+  --popover: oklch(0.216 0.006 56.043);
+  --popover-foreground: oklch(0.985 0.001 106.423);
+  --primary: oklch(0.923 0.003 48.717);
+  --primary-foreground: oklch(0.216 0.006 56.043);
+  --secondary: oklch(0.268 0.007 34.298);
+  --secondary-foreground: oklch(0.985 0.001 106.423);
+  --muted: oklch(0.268 0.007 34.298);
+  --muted-foreground: oklch(0.709 0.01 56.259);
+  --accent: oklch(0.268 0.007 34.298);
+  --accent-foreground: oklch(0.985 0.001 106.423);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.553 0.013 58.071);
+  --success: oklch(0.792 0.209 151.711);
+  --success-foreground: oklch(0.266 0.065 152.934);
+  --warning: oklch(0.828 0.189 84.429);
+  --warning-foreground: oklch(0.279 0.077 45.635);
+}
+
+/* `inline` is what makes a utility like `bg-card` emit `var(--card)` instead of a copied value, so
+   `.dark` reaches every utility: the tokens are the only palette, and the class names never change
+   with the mode. */
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+}
+
+/* The two resets every shadcn component assumes (spec FR4): a border colour so `border` alone
+   paints `--border`, and the page paint that `bg-background`/`text-foreground` expect on <body>. */
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}

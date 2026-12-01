@@ -23,10 +23,10 @@
   } = $props();
 </script>
 
-<label class="inline-flex items-center gap-1.5 text-[12px] text-surface-600-400">
+<label class="inline-flex items-center gap-1.5 text-[12px] text-muted-foreground">
   <span class="whitespace-nowrap max-sm:sr-only">Time zone</span>
   <select
-    class="select w-auto max-w-60 text-[12px] max-sm:max-w-36"
+    class="h-9 w-auto max-w-60 rounded-md border border-input bg-background px-3 text-sm text-foreground max-sm:max-w-36"
     value={value ?? ""}
     title="Timestamps are shown in this zone"
     onchange={(event) => onSelect((event.currentTarget as HTMLSelectElement).value)}

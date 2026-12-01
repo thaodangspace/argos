@@ -1,23 +1,26 @@
 /**
- * Style guard for the web app (spec FR17, FR18): hand-written CSS must not come back.
+ * Style guard for the web app (spec FR13): hand-written CSS must not come back.
  *
  * Five rules; rule 4 is the stale-exemption check that keeps the allowlist honest:
  *   1. no `<style>` block, `style=` attribute, or `style:` directive in any `.svelte` under `src/`,
  *      and `src/app.css` is the only `.css` file there. A path in
  *      `STYLE_ALLOWLIST` would keep exactly **one** `<style>` block — the one it has today; a second
  *      one is a new stylesheet already. The list is empty, and its stale rule below keeps it honest;
- *   2. no class built by interpolation (`tone-{tone}`) — Tailwind's scanner cannot see it, so the
- *      class would be missing only in the production build (spec FR4). A file that still carries its
- *      own `<style>` keeps its interpolation until its phase migrates it, which is exactly the same
- *      set: `STYLE_ALLOWLIST`, monotonic, checked for staleness below;
- *   3. `src/app.css` is a brace-depth scan, not a per-line regex: the four `@import`s in spec FR3's
- *      order, exactly one `@custom-variant`, and anything named in `APP_CSS_ALLOWLIST` — nothing
- *      else, so no selector, no declaration, no `@theme`/`@utility`/`@layer`;
+ *   2. no class built by interpolation (`tone-{tone}`, or a `class={`…${…}`}` template) — Tailwind's
+ *      scanner cannot see it, so the class would be missing only in the production build (spec FR4). A file that still carries its
+ *      own `<style>` keeps its interpolation until it is fixed, which is exactly the same set:
+ *      `STYLE_ALLOWLIST`, monotonic, checked for staleness below;
+ *   3. `src/app.css` is a brace-depth scan, not a per-line regex: the `@import`s listed by
+ *      `APP_CSS_IMPORTS` in that order, exactly one `@custom-variant`, exactly one each of the
+ *      token blocks named by `APP_CSS_BLOCKS`, and anything named in `APP_CSS_ALLOWLIST` — nothing
+ *      else, so no stray selector, declaration, or `@utility`. A second `:root` is a new
+ *      stylesheet in the same file, and the same offence as a fifth block (spec FR13);
  *   4. `STYLE_ALLOWLIST` fails when it lists a file that no longer offends, so no exemption outlives
- *      its phase;
- *   5. no `{@html}` anywhere under `src/` (spec FR18).
+ *      its reason;
+ *   5. no `{@html}` anywhere under `src/` (spec FR15).
  *
- * A tone becomes a class only through the literal records in `src/lib/ui/tone.ts` (spec FR10).
+ * The `@theme inline` block is where the tokens become utilities, and `.dark` is what swaps them;
+ * a tone still becomes a class only through the literal records in `src/lib/ui/tone.ts` (spec FR7).
  *
  * This guard and `import-graph.test.ts` read the tree with Node's filesystem; neither is part of the
  * browser bundle, so the import graph exempts those two files by name and nothing else.
@@ -34,29 +37,43 @@ const srcDir = fileURLToPath(new URL("..", import.meta.url));
 const webDir = fileURLToPath(new URL("../..", import.meta.url));
 
 /**
- * Blocks `src/app.css` may hold besides the four imports and the one `@custom-variant`, named by
- * their head (the text before the opening brace). Empty on purpose: a utility that genuinely cannot
- * express something goes here **with a comment naming the utility that failed** and an entry below —
- * the guard is never loosened to fit markup.
+ * Blocks `src/app.css` may hold besides the imports, the one `@custom-variant`, and the counted
+ * token blocks below, named by their head (the text before the opening brace). Empty on purpose: a
+ * utility that genuinely cannot express something goes here **with a comment naming the utility
+ * that failed** and an entry below — the guard is never loosened to fit markup.
  */
 const APP_CSS_ALLOWLIST: readonly string[] = [];
 
 /**
- * The `.svelte` files that still carry a `<style>` block (Phase 6 census: 0, Phase 7: 0).
- * Monotonic: a phase removes exactly its own files and adds none, and this test fails when an entry
+ * The `.svelte` files that still carry a `<style>` block (0 since the shadcn migration landed).
+ * Monotonic: a change removes exactly its own files and adds none, and this test fails when an entry
  * goes stale. Empty is the goal state and where the migration left it.
  */
 const STYLE_ALLOWLIST: readonly string[] = [];
 
-/** Spec FR3, in order and complete. */
+/**
+ * Spec FR4/FR13, in order and complete: `tw-animate-css` **after** `tailwindcss`, or `animate-in`/
+ * `zoom-in-95` resolve to nothing and the dialog silently loses its transition.
+ */
 const APP_CSS_IMPORTS: readonly string[] = [
   '@import "tailwindcss";',
-  '@import "@skeletonlabs/skeleton";',
-  '@import "@skeletonlabs/skeleton-svelte";',
-  '@import "@skeletonlabs/skeleton/themes/vintage";',
+  '@import "tw-animate-css";',
 ];
 
-/** Spec FR6: this variant is what makes Skeleton's `light-dark()` pairs follow the `.dark` class. */
+/**
+ * The token blocks shadcn-svelte's theming mechanism *is* (spec FR4), by head, each allowed exactly
+ * `count` times at the top level of `src/app.css`. Nested content is not inspected: the brace-depth
+ * scan reports only top-level chunks, so `@layer base { * { @apply … } }` is what the head covers.
+ */
+const APP_CSS_BLOCKS: Readonly<Record<string, number>> = {
+  ":root": 1,
+  ".dark": 1,
+  "@theme inline": 1,
+  "@layer base": 1,
+};
+
+/** Spec FR5: the `.dark` class is the colour mode, so this variant is what makes the token blocks
+ * below — and every `dark:` utility — follow the toggle instead of the operating system. */
 const APP_CSS_CUSTOM_VARIANT = "@custom-variant dark (&:where(.dark, .dark *));";
 
 interface SourceFile {
@@ -200,6 +217,14 @@ describe("web style guard", () => {
         if (!isInterpolatedClass(value)) continue;
         offenders.push(message(file.path, lineOf(file.text, match.index), "interpolated class name"));
       }
+      // A template-literal class binding hides the same failure from the rule above: `class={`text-${
+      // tone}`}` and a whole-class `class={`${TONE_TEXT[tone]}`}` are indistinguishable by text, so
+      // both are banned. The sanctioned route — a quoted attribute plus `{toneClass(MAP, tone)}` —
+      // needs no template and is what every migrated component uses.
+      for (const match of file.text.matchAll(/class=\{`([^`]*)`\}/g)) {
+        if (!(match[1] ?? "").includes("${")) continue;
+        offenders.push(message(file.path, lineOf(file.text, match.index), "interpolated class name"));
+      }
     }
     expect(offenders).toEqual([]);
   });
@@ -212,20 +237,31 @@ describe("web style guard", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("keeps src/app.css to the four imports and the one dark variant", () => {
+  it("keeps src/app.css to the allowed imports, one dark variant, and one of each token block", () => {
     const path = "src/app.css";
     const appCss = FILES.find((file) => file.path === path);
     expect(appCss).toBeDefined();
     const css = appCss?.text ?? "";
     const offenders: string[] = [];
     const imports: { head: string; index: number }[] = [];
+    const blocks = new Map<string, number>();
     let customVariants = 0;
 
     for (const chunk of cssChunks(css)) {
       if (chunk.kind === "block") {
-        // No selector, no declaration, no `@theme`/`@utility`/`@layer`: there is no block at all.
+        // One allowance list, two kinds of block: named outright, or counted by `APP_CSS_BLOCKS`.
         if (APP_CSS_ALLOWLIST.includes(chunk.head)) continue;
-        offenders.push(message(path, lineOf(css, chunk.index), "app.css statement"));
+        const allowed = APP_CSS_BLOCKS[chunk.head];
+        if (allowed === undefined) {
+          offenders.push(message(path, lineOf(css, chunk.index), "app.css statement"));
+          continue;
+        }
+        const seen = (blocks.get(chunk.head) ?? 0) + 1;
+        blocks.set(chunk.head, seen);
+        // A second `:root` / `.dark` / `@theme inline` / `@layer base` is a second stylesheet.
+        if (seen > allowed) {
+          offenders.push(message(path, lineOf(css, chunk.index), "app.css statement"));
+        }
         continue;
       }
       if (APP_CSS_IMPORTS.includes(chunk.head)) {
@@ -242,7 +278,14 @@ describe("web style guard", () => {
       offenders.push(message(path, lineOf(css, chunk.index), "app.css statement"));
     }
 
-    // Exactly the four imports, in spec FR3's order.
+    // Every listed block, exactly as often as `APP_CSS_BLOCKS` says (a duplicate is reported above).
+    for (const [head, allowed] of Object.entries(APP_CSS_BLOCKS)) {
+      if ((blocks.get(head) ?? 0) < allowed) {
+        offenders.push(message(path, 1, "app.css statement"));
+      }
+    }
+
+    // Exactly the listed imports, in spec FR3's order.
     if (imports.map((entry) => entry.head).join("\n") !== APP_CSS_IMPORTS.join("\n")) {
       const firstWrong = imports.findIndex((entry, index) => entry.head !== APP_CSS_IMPORTS[index]);
       const index = firstWrong === -1 ? 0 : (imports[firstWrong]?.index ?? 0);

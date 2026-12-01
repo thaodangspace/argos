@@ -53,47 +53,47 @@
   const ARROW_KINDS: readonly GraphEdgeKind[] = ["needs", "goto", "ask", "branch", "end", "fail"];
 
   // Literal class strings only (spec FR4, FR16): Tailwind's scanner reads this file's text, so every
-  // colour is written out here and referenced as `class={CONST}` — a `tone-{tone}` fragment would be
-  // dropped in the production build, where no jsdom test looks. Geometry stays in the attributes
-  // `layerGraph()` hands us; these constants only paint.
-  const GRAPH =
-    "flex min-w-0 flex-col gap-1.5 rounded-lg border border-surface-200-800 bg-surface-100-900 p-1.5";
+  // colour is written out here and referenced as `class={CONST}` — an interpolated tone class would be
+  // dropped in the production build, where no jsdom test looks. Every colour is a semantic token
+  // (`fill-*`/`stroke-*`/`text-*`), so one class serves both colour modes. Geometry stays in the
+  // attributes `layerGraph()` hands us; these constants only paint.
+  const GRAPH = "flex min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-muted p-1.5";
   const SCROLLER = "overflow-x-auto overflow-y-hidden";
   const CANVAS = "block max-w-none cursor-grab touch-none active:cursor-grabbing";
-  const NOTE = "m-0 px-1.5 py-0.5 text-[11px] text-surface-600-400";
+  const NOTE = "m-0 px-1.5 py-0.5 text-[11px] text-muted-foreground";
   const DASHED = "[stroke-dasharray:5_4]";
-  const EDGE_LABEL = "fill-surface-600-400 text-[10px]";
+  const EDGE_LABEL = "fill-muted-foreground text-[10px]";
   const NODE = "group cursor-pointer outline-none";
   const NODE_BOX =
-    "fill-surface-50-950 stroke-surface-300-700 transition-colors duration-[120ms] ease-out group-hover:stroke-surface-600-400 group-focus-visible:stroke-surface-600-400 [stroke-width:1] motion-reduce:transition-none";
+    "fill-background stroke-border transition-colors duration-[120ms] ease-out group-hover:stroke-muted-foreground group-focus-visible:stroke-muted-foreground [stroke-width:1] motion-reduce:transition-none";
   // The selection stroke replaces the resting one rather than overriding it: two `stroke-*` classes on
   // one element would be resolved by stylesheet order, not by class order (spec FR16).
   const NODE_BOX_SELECTED =
-    "fill-surface-50-950 stroke-primary-500 transition-colors duration-[120ms] ease-out [stroke-width:2] motion-reduce:transition-none";
+    "fill-background stroke-primary transition-colors duration-[120ms] ease-out [stroke-width:2] motion-reduce:transition-none";
   const NODE_SKIPPED = "opacity-40";
-  const LABEL = "fill-surface-950-50 text-[12px] font-medium";
-  const GATE_RING = "fill-none stroke-warning-500 [stroke-width:1.5] [stroke-dasharray:3_3]";
-  const GATE_BADGE = "fill-warning-500/15 stroke-warning-500 [stroke-width:1]";
-  const GATE_COUNT = "fill-warning-500 text-[9px]";
+  const LABEL = "fill-foreground text-[12px] font-medium";
+  const GATE_RING = "fill-none stroke-warning [stroke-width:1.5] [stroke-dasharray:3_3]";
+  const GATE_BADGE = "fill-warning/15 stroke-warning [stroke-width:1]";
+  const GATE_COUNT = "fill-warning text-[9px]";
 
   /** Edge strokes: `needs` is the muted relation, `ask` is heavier, `fail` is the danger one. */
   const EDGE: Readonly<Record<GraphEdgeKind, string>> = {
-    needs: "fill-none stroke-surface-600-400 [stroke-width:1.5]",
-    goto: "fill-none stroke-surface-300-700 [stroke-width:1.5]",
-    ask: "fill-none stroke-surface-300-700 [stroke-width:2.5]",
-    branch: "fill-none stroke-surface-300-700 [stroke-width:1.5]",
-    end: "fill-none stroke-surface-300-700 [stroke-width:1.5]",
-    fail: "fill-none stroke-error-500 [stroke-width:1.5]",
+    needs: "fill-none stroke-muted-foreground [stroke-width:1.5]",
+    goto: "fill-none stroke-muted-foreground/50 [stroke-width:1.5]",
+    ask: "fill-none stroke-muted-foreground/50 [stroke-width:2.5]",
+    branch: "fill-none stroke-muted-foreground/50 [stroke-width:1.5]",
+    end: "fill-none stroke-muted-foreground/50 [stroke-width:1.5]",
+    fail: "fill-none stroke-destructive [stroke-width:1.5]",
   };
 
   // A `<marker>`'s inner path never inherits `fill` (spec FR16), so every arrowhead names its own.
   const ARROW: Readonly<Record<GraphEdgeKind, string>> = {
-    needs: "fill-surface-600-400",
-    goto: "fill-surface-300-700",
-    ask: "fill-surface-300-700",
-    branch: "fill-surface-300-700",
-    end: "fill-surface-300-700",
-    fail: "fill-error-500",
+    needs: "fill-muted-foreground",
+    goto: "fill-muted-foreground/50",
+    ask: "fill-muted-foreground/50",
+    branch: "fill-muted-foreground/50",
+    end: "fill-muted-foreground/50",
+    fail: "fill-destructive",
   };
 
   const MIN_SCALE = 0.5;
