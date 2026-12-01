@@ -187,6 +187,26 @@ describe("npm package manifests", () => {
     expect(alreadyPublishedEnv).toBe(2);
   });
 
+  it("repairs a release whose packages are live but whose tag and GitHub release never landed", () => {
+    const workflow = readFileSync(join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+    // 0.1.3 published both packages, the registry read lagged past the verify window, and the tag
+    // step saw "nothing on npm" — a red job with nothing to re-run into. A missing release is now
+    // work on its own, so a re-run skips both publishes and only mints the tag.
+    expect(workflow).toContain("release_missing: ${{ steps.release.outputs.release_missing }}");
+    expect(workflow).toContain('gh release view "$tag"');
+    expect(workflow).toContain('if [ "$release_missing" = "true" ]; then enabled=true; fi');
+
+    // npm made 0.1.3 readable only six minutes after the publish, so a three-minute window fails a
+    // release that did ship: the wait is ten minutes per package, in both steps that need it.
+    const verify = workflow.slice(
+      workflow.indexOf("Verify the published versions"),
+      workflow.indexOf("Create tag and GitHub release"),
+    );
+    expect(verify).toContain("for attempt in $(seq 1 40)");
+    const release = workflow.slice(workflow.indexOf("Create tag and GitHub release"));
+    expect(release).toContain("readable()");
+  });
+
   it("gates a publish, skips a no-op push, and verifies what landed on npm", () => {
     const workflow = readFileSync(join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
     // Human gate between merge and publish, and the writes a publish and a release need.

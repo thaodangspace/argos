@@ -305,11 +305,20 @@ packages live under the `@thaodangspace` scope. `argos` remains the command name
   otherwise npm 11 OIDC trusted publishing, and `--dry-run` when dispatched as one). Both versions are re-read from the registry, then the tag and the GitHub
   release are created with the tarballs npm actually published (integrity checked against
   `dist.integrity`). A version already on npm is a no-op, and a **half-published** release (core live,
-  CLI missing) publishes only the missing side. A publish that fails prints the tail of npm's own
+  CLI missing) publishes only the missing side. `resolve` also probes `gh release view <tag>`: a
+  missing tag/release is work even when both packages are already live, so a re-run (or a `v*` tag
+  push) skips both publishes and only mints the tag and release — the repair path for a publish that
+  landed while npm's read side lagged. A publish that fails prints the tail of npm's own
   debug log plus the trusted-publisher hint instead of only the bare exit code. `publish` sits
   behind the `npm-publish` environment, so a human approval sits between merge and publish; the
   no-op path never asks, because the probe is in `resolve` and `publish` is skipped outright.
   `npm run release:publish` is the same two publishes by hand.
+- **A registry read lags behind a publish.** `0.1.3` published at 06:13 and only became readable at
+  06:19, while the verify step's 12 × 15 s (3 min) window gave up at 06:16 and failed a release that
+  had shipped — and the tag step, running seconds later, could not see the packages either, so no tag
+  and no GitHub release were created. The window is now 10 minutes per package, the release step
+  waits the same way for the asset it must attach (`readable()`), and the release is repairable by
+  re-running the job because of the `release_missing` probe above.
 - **A dry run cannot fail on an already-live version.** `npm publish --dry-run` still preflights
   the registry and answers `You cannot publish over the previously published versions`, so `resolve`
   publishes `core_published`/`cli_published` beside `publish_core`/`publish_cli`; a dispatched
