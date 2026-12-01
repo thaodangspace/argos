@@ -26,7 +26,7 @@ describe("applyTheme", () => {
     expect(root().classList.contains("dark")).toBe(false);
   });
 
-  it("never writes data-theme, which belongs to app.html alone", () => {
+  it("never writes a data-theme attribute, because no theme attribute exists any more", () => {
     applyTheme("dark");
     expect(root().hasAttribute("data-theme")).toBe(false);
 

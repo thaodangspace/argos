@@ -13,7 +13,7 @@
   const MUTED = "text-[12px] text-muted-foreground";
   const OUTPUT_NAME = "mb-1 text-[11px] tracking-[0.04em] text-muted-foreground uppercase";
   /** The card surface as a class string, because this block is a `<section>` landmark, not a div. */
-  const PANEL = "flex flex-col rounded-xl border border-border bg-card text-card-foreground shadow-sm gap-0 overflow-hidden rounded-lg py-0 shadow-none";
+  const PANEL = "rounded-lg border border-border bg-card text-card-foreground shadow-none flex flex-col gap-0 overflow-hidden py-0";
 </script>
 
 <section class={PANEL} aria-labelledby="step-log-title">

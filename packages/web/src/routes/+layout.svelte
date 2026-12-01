@@ -94,8 +94,10 @@
      keeps its own `ToastStore` and the rendering exists once, here. Sonner supplies positioning,
      the live region, the dismiss key, and the TTL animation; the three `--normal-*` surface
      variables live in `app.css` and are inherited by its toaster element, which is why this element
-     carries no `style` attribute. -->
-<Toaster theme={theme.theme} position="bottom-right" richColors={false} />
+     carries no `style` attribute. `richColors` is what keeps an error toast visually apart from an
+     info one — the tone is the reason the toast exists, and `tone.ts` has no say inside sonner's
+     shadow-free DOM. -->
+<Toaster theme={theme.theme} position="bottom-right" richColors />
 
 <footer class="mx-auto max-w-[1080px] px-5 pt-2 pb-6 text-[11px] text-muted-foreground">
   <span>argos serve · 127.0.0.1</span>

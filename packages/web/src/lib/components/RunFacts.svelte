@@ -15,7 +15,7 @@
 
   const LABEL = "text-muted-foreground";
   /** The card surface as a class string, because this block is a `<section>` landmark, not a div. */
-  const PANEL = "flex flex-col rounded-xl border border-border bg-card text-card-foreground shadow-sm gap-0 rounded-lg px-3 py-2.5 text-[12px] shadow-none";
+  const PANEL = "rounded-lg border border-border bg-card text-card-foreground shadow-none flex flex-col gap-0 px-3 py-2.5 text-[12px]";
 </script>
 
 <section class={PANEL} aria-labelledby="run-details">

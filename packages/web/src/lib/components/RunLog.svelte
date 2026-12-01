@@ -7,7 +7,7 @@
 
   const LINE = "grid grid-cols-[72px_minmax(0,1fr)] gap-2.5 px-3 py-px";
   /** The card surface as a class string, because this block is a `<section>` landmark, not a div. */
-  const PANEL = "flex flex-col rounded-xl border border-border bg-card text-card-foreground shadow-sm mt-4 gap-0 overflow-hidden rounded-lg py-0 shadow-none";
+  const PANEL = "rounded-lg border border-border bg-card text-card-foreground shadow-none mt-4 flex flex-col gap-0 overflow-hidden py-0";
 </script>
 
 {#if entries.length > 0}

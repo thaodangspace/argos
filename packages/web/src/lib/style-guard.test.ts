@@ -6,8 +6,8 @@
  *      and `src/app.css` is the only `.css` file there. A path in
  *      `STYLE_ALLOWLIST` would keep exactly **one** `<style>` block — the one it has today; a second
  *      one is a new stylesheet already. The list is empty, and its stale rule below keeps it honest;
- *   2. no class built by interpolation (`tone-{tone}`) — Tailwind's scanner cannot see it, so the
- *      class would be missing only in the production build (spec FR4). A file that still carries its
+ *   2. no class built by interpolation (`tone-{tone}`, or a `class={`…${…}`}` template) — Tailwind's
+ *      scanner cannot see it, so the class would be missing only in the production build (spec FR4). A file that still carries its
  *      own `<style>` keeps its interpolation until it is fixed, which is exactly the same set:
  *      `STYLE_ALLOWLIST`, monotonic, checked for staleness below;
  *   3. `src/app.css` is a brace-depth scan, not a per-line regex: the `@import`s listed by
@@ -215,6 +215,14 @@ describe("web style guard", () => {
       for (const match of file.text.matchAll(/class=(?:"([^"]*)"|'([^']*)')/g)) {
         const value = match[1] ?? match[2] ?? "";
         if (!isInterpolatedClass(value)) continue;
+        offenders.push(message(file.path, lineOf(file.text, match.index), "interpolated class name"));
+      }
+      // A template-literal class binding hides the same failure from the rule above: `class={`text-${
+      // tone}`}` and a whole-class `class={`${TONE_TEXT[tone]}`}` are indistinguishable by text, so
+      // both are banned. The sanctioned route — a quoted attribute plus `{toneClass(MAP, tone)}` —
+      // needs no template and is what every migrated component uses.
+      for (const match of file.text.matchAll(/class=\{`([^`]*)`\}/g)) {
+        if (!(match[1] ?? "").includes("${")) continue;
         offenders.push(message(file.path, lineOf(file.text, match.index), "interpolated class name"));
       }
     }
