@@ -1,7 +1,9 @@
 <script lang="ts">
   import type { GateChoiceView, GateView, StatusTone } from "@thaodangspace/argos-core/view";
 
-  import { TONE_TEXT, toneClass } from "#lib/ui/tone";
+  import { Badge } from "#lib/components/ui/badge";
+  import { Button, type ButtonVariant } from "#lib/components/ui/button";
+  import { TONE_BG_SOFT, TONE_BORDER, TONE_TEXT, toneClass } from "#lib/ui/tone";
 
   let {
     gate,
@@ -24,19 +26,27 @@
   const needsComment = $derived(gate.choices.some((choice) => choice.comment === "required"));
 
   // A waiting gate is the page's one warning surface; a decided one is a plain card (spec FR13).
+  const CARD = "mb-3 rounded-lg border p-3";
   const SURFACE = $derived(
     gate.status === "pending"
-      ? "card mb-3 border border-warning-500/40 bg-warning-500/15 p-3"
-      : "card mb-3 border border-surface-200-800 bg-surface-100-900 p-3",
+      ? `${CARD} ${toneClass(TONE_BORDER, "warning")} ${toneClass(TONE_BG_SOFT, "warning")}`
+      : `${CARD} border-border bg-card`,
   );
 
-  // One literal per tone: a primary/approve choice reads filled, everything else is outlined.
-  const CHOICE: Readonly<Record<StatusTone, string>> = {
-    neutral: "btn btn-sm preset-outlined-surface-500",
-    accent: "btn btn-sm preset-filled-primary-500",
-    success: "btn btn-sm preset-filled-success-500",
-    warning: "btn btn-sm preset-outlined-warning-500",
-    danger: "btn btn-sm preset-outlined-error-500",
+  // One literal per tone: approve reads filled, danger reads red, the rest are quiet outlines.
+  const CHOICE_VARIANT: Readonly<Record<StatusTone, ButtonVariant>> = {
+    neutral: "outline",
+    accent: "default",
+    success: "default",
+    warning: "outline",
+    danger: "outline",
+  };
+  const CHOICE_CLASS: Readonly<Record<StatusTone, string>> = {
+    neutral: "",
+    accent: "",
+    success: "bg-success text-success-foreground hover:bg-success/90",
+    warning: "border-warning/40 text-warning",
+    danger: "border-destructive/40 text-destructive",
   };
 
   async function choose(choice: GateChoiceView): Promise<void> {
@@ -57,26 +67,30 @@
 </script>
 
 <!-- The `<article>` and the question's `gate-<runId>-<gateId>` id are the card's accessible name
-     (spec FR14, inbox FR7): the id is what `aria-labelledby` points at. -->
+     (spec FR9, inbox FR7): the id is what `aria-labelledby` points at, so the element stays an
+     `<article>` rather than the `<div>` a `<Card>` renders. -->
 <article class={SURFACE} aria-labelledby={questionId}>
   <header
-    class="flex flex-wrap items-center gap-2 text-[11px] tracking-[0.04em] text-surface-600-400 uppercase"
+    class="flex flex-wrap items-center gap-2 text-[11px] tracking-[0.04em] text-muted-foreground uppercase"
   >
-    <span class="badge preset-tonal-warning"
-      >{gate.kind === "loop_limit" ? "Loop limit" : gate.kind === "ask" ? "Question" : "Gate"}</span
-    >
+    <Badge
+      variant="outline"
+      class={toneClass(TONE_TEXT, "warning")}
+      data-tone="warning"
+    >{gate.kind === "loop_limit" ? "Loop limit" : gate.kind === "ask" ? "Question" : "Gate"}</Badge>
     <code class="font-mono tracking-normal normal-case">{gate.gateId}</code>
     <span class="font-mono normal-case">step {gate.stepId}</span>
   </header>
 
-  <p id={questionId} class="mt-1.5 mb-2.5 text-sm text-surface-950-50">{gate.question}</p>
+  <p id={questionId} class="mt-1.5 mb-2.5 text-sm text-foreground">{gate.question}</p>
 
   {#if gate.status === "pending"}
     <div class="flex flex-wrap gap-2" role="group" aria-label="Gate choices">
       {#each gate.choices as choice (choice.id)}
-        <button
-          type="button"
-          class={toneClass(CHOICE, choice.tone)}
+        <Button
+          variant={CHOICE_VARIANT[choice.tone]}
+          size="sm"
+          class={CHOICE_CLASS[choice.tone]}
           data-tone={choice.tone}
           disabled={disabled}
           title={choice.comment === "required" ? "A comment is required" : undefined}
@@ -84,13 +98,13 @@
         >
           {choice.label}
           {#if choice.comment === "required"}<span aria-hidden="true">*</span>{/if}
-        </button>
+        </Button>
       {/each}
     </div>
     <label class="mt-2.5 block">
       <span class="sr-only">Comment</span>
       <textarea
-        class="textarea mt-1 w-full"
+        class="mt-1 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground disabled:opacity-50"
         bind:value={comment}
         rows="2"
         placeholder={needsComment
@@ -107,7 +121,7 @@
   {:else}
     <p class="m-0 text-[13px]">
       Decided <strong>{gate.decision}</strong>
-      {#if gate.key !== ""}<span class="text-surface-600-400">· {gate.gateId}</span>{/if}
+      {#if gate.key !== ""}<span class="text-muted-foreground">· {gate.gateId}</span>{/if}
     </p>
   {/if}
 </article>

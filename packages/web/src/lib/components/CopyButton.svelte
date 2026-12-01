@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { Button } from "#lib/components/ui/button";
+
   let { text, label = "Copy" }: { text: string; label?: string } = $props();
   let copied = $state(false);
 
@@ -13,14 +15,11 @@
       copied = false;
     }
   }
+
+  // Compact by design: it sits on a step-log header line, not in an action bar.
+  const SIZE = "h-6 px-2 text-[11px] font-normal";
 </script>
 
-<button
-  type="button"
-  class="btn btn-xs preset-tonal-surface"
-  onclick={copy}
-  aria-label={label}
-  title={label}
->
+<Button variant="outline" size="sm" class={SIZE} onclick={copy} aria-label={label} title={label}>
   {copied ? "Copied" : "Copy"}
-</button>
+</Button>

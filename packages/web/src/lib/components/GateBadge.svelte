@@ -8,14 +8,20 @@
    * It deliberately has no hidden-workflow input (inbox FR9): the rail's `✕` hides a list row in this
    * browser, never work that waits for a person, so a hidden workflow's gate still counts here.
    */
+  import { Badge } from "#lib/components/ui/badge";
   import { href } from "#lib/paths";
 
   let { count }: { count: number } = $props();
 
-  // Skeleton's tonal presets are bare (`preset-tonal-warning`); quiet when nothing waits.
-  const PILL = $derived(count === 0 ? "badge preset-tonal-surface" : "badge preset-tonal-warning");
+  // Quiet when nothing waits; a warning-coloured badge is the one thing that should catch the eye.
+  const PILL = $derived(count === 0 ? "text-muted-foreground" : "text-warning");
 </script>
 
-<a class={PILL} href={href("/gates")}>
+<Badge
+  variant="outline"
+  class={PILL}
+  data-tone={count === 0 ? "neutral" : "warning"}
+  href={href("/gates")}
+>
   Gates <span class="font-semibold tabular-nums" aria-live="polite">{count}</span>
-</a>
+</Badge>

@@ -88,14 +88,14 @@
 <header class="mb-3.5 flex items-center justify-between gap-4">
   <div>
     <h1 class="m-0 text-xl font-semibold">Gates</h1>
-    <p class="mt-0.5 text-[13px] text-surface-600-400" aria-live="polite">{totalLabel}</p>
+    <p class="mt-0.5 text-[13px] text-muted-foreground" aria-live="polite">{totalLabel}</p>
   </div>
   <ConnectionPill status={store.status} />
 </header>
 
 {#if store.error !== null}
   <div
-    class="mb-3.5 flex flex-wrap items-center gap-2 rounded-lg border border-error-500/40 bg-error-500/15 p-3 text-[13px]"
+    class="mb-3.5 flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/15 p-3 text-[13px]"
     role="alert"
   >
     <strong class={["font-mono", toneClass(TONE_TEXT, "danger")]} data-tone="danger"
