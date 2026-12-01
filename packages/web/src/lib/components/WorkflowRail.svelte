@@ -9,12 +9,13 @@
    * hidden from the rail (`onHide`, remembered in `localStorage` by the page) — hiding is a view
    * preference, so a hidden schedule keeps firing and nothing is deleted.
    *
-   * The idle toggle is a native `<button aria-expanded aria-controls>` with a conditional render, not
-   * a Skeleton `Collapsible`: spec FR12 caps the Zag escalations at three and this surface carries no
-   * behaviour a disclosure button does not already have.
+   * The idle toggle is a plain `<button aria-expanded aria-controls>` (styled `<Button>`) with a
+   * conditional render, not a disclosure/`Collapsible` primitive: this surface carries no behaviour
+   * that a native disclosure button does not already have.
    */
   import type { FacetOption, RunFacets, RunListQuery } from "@thaodangspace/argos-core/view";
 
+  import { Button } from "#lib/components/ui/button";
   import { TONE_TEXT, toneClass } from "#lib/ui/tone";
 
   let {
@@ -48,13 +49,14 @@
   const idleShown = $derived(idleOpen || live.length === 0);
 
   // Literal class strings (never built by concatenation): Tailwind's scanner reads this file's text.
-  const HEADING =
-    "mt-2 mb-0.5 px-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-surface-600-400";
+  const HEADING = "mt-2 mb-0.5 px-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-muted-foreground";
   const ROW =
-    "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-surface-700-300 hover:bg-surface-200-800/60 aria-[current=true]:bg-primary-500/15 aria-[current=true]:font-semibold aria-[current=true]:text-surface-950-50";
+    "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-muted-foreground hover:bg-accent hover:text-accent-foreground aria-[current=true]:bg-primary/15 aria-[current=true]:font-semibold aria-[current=true]:text-foreground";
   const WORKFLOW_ROW =
-    "flex w-full min-w-0 flex-1 items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-surface-700-300 hover:bg-surface-200-800/60 aria-[current=true]:bg-primary-500/15 aria-[current=true]:font-semibold aria-[current=true]:text-surface-950-50";
-  const COUNT = "inline-flex items-center gap-1 text-[12px] tabular-nums text-surface-600-400";
+    "flex w-full min-w-0 flex-1 items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-muted-foreground hover:bg-accent hover:text-accent-foreground aria-[current=true]:bg-primary/15 aria-[current=true]:font-semibold aria-[current=true]:text-foreground";
+  const COUNT = "inline-flex items-center gap-1 text-[12px] tabular-nums text-muted-foreground";
+  const IDLE_TRIGGER =
+    "h-auto w-full justify-between rounded-md px-2 py-1 text-[11px] font-semibold tracking-[0.04em] text-muted-foreground uppercase";
 
   /**
    * The rail shows one count per entry: a glyph next to a number read as a count of that glyph
@@ -70,7 +72,7 @@
 </script>
 
 <nav
-  class="sticky top-3 flex flex-col gap-1 rounded-lg border border-surface-200-800 bg-surface-100-900 p-2 text-[13px]"
+  class="sticky top-3 flex flex-col gap-1 rounded-lg border border-border bg-card p-2 text-[13px]"
   aria-label="Run scope"
 >
   <button
@@ -95,16 +97,17 @@
   {#if idle.length > 0}
     <section class="flex flex-col gap-1" aria-label="Idle workflows">
       {#if live.length > 0}
-        <button
-          type="button"
-          class="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-surface-600-400 hover:bg-surface-200-800/60"
+        <Button
+          variant="ghost"
+          size="sm"
+          class={IDLE_TRIGGER}
           aria-expanded={idleShown}
           aria-controls="rail-idle-list"
           onclick={() => (idleOpen = !idleOpen)}
         >
           <span>Idle</span>
           <span class={COUNT}>{idle.length}</span>
-        </button>
+        </Button>
       {:else}
         <h2 class={HEADING}>Workflows</h2>
       {/if}
@@ -145,13 +148,14 @@
   {/if}
 
   {#if hiddenCount > 0}
-    <button
-      type="button"
-      class="mt-1 rounded-md border border-surface-200-800 px-2 py-1 text-left text-[11px] text-surface-600-400 hover:bg-surface-200-800/60 hover:text-surface-950-50"
+    <Button
+      variant="outline"
+      size="sm"
+      class="mt-1 h-auto w-full justify-start px-2 py-1 text-[11px] font-normal text-muted-foreground"
       onclick={onShowHidden}
     >
       {hiddenCount} hidden · Show
-    </button>
+    </Button>
   {/if}
 </nav>
 
@@ -164,7 +168,7 @@
       title={entry.id}
       onclick={() => onSelect({ workflow: entry.id })}
     >
-      <span class="truncate {entry.live ? '' : 'text-surface-600-400'}">{entry.id}</span>
+      <span class="truncate {entry.live ? '' : 'text-muted-foreground'}">{entry.id}</span>
       <span class={COUNT} title={breakdown(entry)}>
         {#if entry.active > 0}<span
             class="text-[9px] {toneClass(TONE_TEXT, 'accent')}"
@@ -175,15 +179,16 @@
       </span>
     </button>
     {#if query.workflow !== entry.id}
-      <button
-        type="button"
-        class="btn-icon shrink-0 text-[11px] opacity-40 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100"
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        class="shrink-0 text-xs opacity-40 group-hover:opacity-100 hover:opacity-100 focus-visible:opacity-100"
         aria-label={`Hide ${entry.id}`}
         title={`Hide ${entry.id} from this rail (nothing is deleted)`}
         onclick={() => onHide(entry.id)}
       >
         ✕
-      </button>
+      </Button>
     {/if}
   </div>
 {/snippet}

@@ -6,6 +6,7 @@
 
   import { createApi } from "#lib/api";
   import GateBadge from "#lib/components/GateBadge.svelte";
+  import { Button } from "#lib/components/ui/button";
   import StartRunDialog from "#lib/components/StartRunDialog.svelte";
   import TimeZoneSelect from "#lib/components/TimeZoneSelect.svelte";
   import { browserStorage } from "#lib/state/hidden-workflows";
@@ -58,22 +59,22 @@
 </script>
 
 <a
-  class="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-10 focus:rounded focus:border focus:border-surface-200-800 focus:bg-surface-100-900 focus:px-3 focus:py-2"
+  class="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-10 focus:rounded focus:border focus:border-border focus:bg-card focus:px-3 focus:py-2"
   href="#main">Skip to content</a
 >
 
 <header
-  class="flex items-center gap-3 border-b border-surface-200-800 bg-surface-100-900 px-5 py-2.5"
+  class="flex items-center gap-3 border-b border-border bg-card px-5 py-2.5"
 >
   <a class="inline-flex items-center gap-2 font-semibold" href={href("/")}>
     <span
-      class="inline-flex h-[22px] w-[22px] items-center justify-center rounded-md bg-primary-500/15 text-[13px] text-primary-700-300"
+      class="inline-flex h-[22px] w-[22px] items-center justify-center rounded-md bg-primary/15 text-[13px] text-primary"
       aria-hidden="true">⌘</span
     >
     <span>Argos</span>
   </a>
   <span class="flex-1"></span>
-  <a class="btn preset-tonal" href={playbooksLink}>Playbooks</a>
+  <Button variant="secondary" href={playbooksLink}>Playbooks</Button>
   <TimeZoneSelect
     system={timeZoneStore.system}
     value={timeZoneStore.timeZone}
@@ -83,18 +84,16 @@
   <!-- The badge reads the same store the anchor lease above keeps open, so its count is live on
        every page. It has no hidden-workflow input (inbox FR9): hiding a row never hides waiting work. -->
   <GateBadge count={pendingGates(runsHub.store.runs).length} />
-  <button type="button" class="btn preset-filled-primary-500" onclick={() => (startOpen = true)}
-    >Run workflow</button
-  >
-  <button
-    type="button"
-    class="btn-icon"
+  <Button onclick={() => (startOpen = true)}>Run workflow</Button>
+  <Button
+    variant="ghost"
+    size="icon"
     aria-label={theme.theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
     title={theme.theme === "dark" ? "Light theme" : "Dark theme"}
     onclick={() => theme.toggle()}
   >
     {theme.theme === "dark" ? "☀" : "☾"}
-  </button>
+  </Button>
 </header>
 
 <main id="main" class="mx-auto max-w-[1080px] p-5">
@@ -131,6 +130,6 @@
   {/snippet}
 </Toast.Group>
 
-<footer class="mx-auto max-w-[1080px] px-5 pt-2 pb-6 text-[11px] text-surface-700-300">
+<footer class="mx-auto max-w-[1080px] px-5 pt-2 pb-6 text-[11px] text-muted-foreground">
   <span>argos serve · 127.0.0.1</span>
 </footer>

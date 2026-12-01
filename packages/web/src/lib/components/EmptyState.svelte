@@ -6,9 +6,9 @@
 </script>
 
 <div
-  class="rounded-lg border border-dashed border-surface-300-700 px-6 py-14 text-center text-surface-600-400"
+  class="rounded-lg border border-dashed border-border px-6 py-14 text-center text-muted-foreground"
 >
   <div class="mb-2 text-[28px]" aria-hidden="true">◎</div>
-  <h2 class="mb-1.5 text-[15px] text-surface-950-50">{title}</h2>
+  <h2 class="mb-1.5 text-[15px] text-foreground">{title}</h2>
   <p class="mx-auto max-w-[52ch] text-[13px]">{hint}</p>
 </div>

@@ -19,6 +19,7 @@
     type RunTriggerFacet,
   } from "@thaodangspace/argos-core/view";
 
+  import { Button } from "#lib/components/ui/button";
   import { TONE_TEXT, toneClass } from "#lib/ui/tone";
   import FilterChips from "./FilterChips.svelte";
 
@@ -52,16 +53,17 @@
   );
 
   const SORT_BUTTON =
-    "btn rounded-none border-r border-surface-200-800 text-[12px] font-normal text-surface-700-300 last:border-r-0 aria-pressed:bg-primary-500/15 aria-pressed:font-semibold aria-pressed:text-surface-950-50";
+    "h-8 rounded-none border-r border-border px-2.5 text-[12px] font-normal text-muted-foreground last:border-r-0 aria-pressed:bg-primary/15 aria-pressed:font-semibold aria-pressed:text-foreground";
   const FACET_LABEL =
-    "inline-flex items-center gap-1.5 text-[12px] text-surface-600-400 whitespace-nowrap";
-  const FACET_SELECT = "select w-auto text-[12px]";
+    "inline-flex items-center gap-1.5 text-[12px] text-muted-foreground whitespace-nowrap";
+  const FACET_SELECT =
+    "h-9 w-auto rounded-md border border-input bg-background px-3 text-sm text-foreground";
 </script>
 
 <section class="mb-3 flex flex-col gap-2" aria-label="Filter workflow runs">
   <div class="flex flex-wrap items-center justify-between gap-3">
-    <p class="m-0 text-[13px] tabular-nums text-surface-600-400" aria-live="polite">
-      <strong class="text-surface-950-50">{total}</strong>
+    <p class="m-0 text-[13px] tabular-nums text-muted-foreground" aria-live="polite">
+      <strong class="text-foreground">{total}</strong>
       {total === 1 ? "run" : "runs"}
       {#if running > 0}
         <span class="mx-1.5 opacity-60">·</span><span
@@ -70,16 +72,16 @@
         >
       {/if}
     </p>
-    <div class="inline-flex overflow-hidden rounded-md border border-surface-200-800" role="group" aria-label="Order">
+    <div class="inline-flex overflow-hidden rounded-md border border-border" role="group" aria-label="Order">
       {#each RUN_SORTS as option (option)}
-        <button
-          type="button"
+        <Button
+          variant="ghost"
           class={SORT_BUTTON}
           aria-pressed={sort === option}
           onclick={() => onSort(option)}
         >
           {RUN_SORT_LABELS[option]}
-        </button>
+        </Button>
       {/each}
     </div>
   </div>

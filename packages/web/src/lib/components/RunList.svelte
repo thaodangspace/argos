@@ -8,6 +8,8 @@
    */
   import type { DaySectionView, RunView } from "@thaodangspace/argos-core/view";
 
+  import { Button } from "#lib/components/ui/button";
+  import { Card } from "#lib/components/ui/card";
   import RunRow from "./RunRow.svelte";
 
   let {
@@ -43,19 +45,23 @@
     }
     return out;
   });
+
+  // The card is the list's frame, not a card per run: no gap, no padding, one border.
+  const FRAME = "gap-0 overflow-hidden rounded-lg py-0 shadow-none";
+  const DAY_HEADING =
+    "sticky top-0 z-[1] m-0 border-b border-border bg-muted px-3.5 py-1 text-[11px] font-semibold uppercase tracking-[0.04em] text-muted-foreground";
+  const LOAD_MORE =
+    "h-auto w-full justify-center rounded-none border-t border-border py-2.5 text-[12px] font-normal text-primary";
 </script>
 
-<div class="overflow-hidden rounded-lg border border-surface-200-800 bg-surface-100-900">
+<Card class={FRAME}>
   {#each sections as section (section.day)}
     <section
-      class="border-b border-surface-200-800 last:border-b-0"
+      class="border-b border-border last:border-b-0"
       aria-labelledby={section.label === "" ? undefined : `day-${section.day}`}
     >
       {#if section.label !== ""}
-        <h2
-          id={`day-${section.day}`}
-          class="sticky top-0 z-[1] m-0 border-b border-surface-200-800 bg-surface-200-800 px-3.5 py-1 text-[11px] font-semibold uppercase tracking-[0.04em] text-surface-600-400"
-        >
+        <h2 id={`day-${section.day}`} class={DAY_HEADING}>
           {section.label}
         </h2>
       {/if}
@@ -66,13 +72,9 @@
   {/each}
 
   {#if remaining > 0}
-    <button
-      type="button"
-      class="w-full border-0 border-t border-surface-200-800 bg-transparent p-2.5 text-[12px] text-primary-700-300 hover:bg-surface-200-800/60"
-      onclick={() => (pages += 1)}
-    >
+    <Button variant="ghost" class={LOAD_MORE} onclick={() => (pages += 1)}>
       Load {Math.min(pageSize, remaining)} more
-      <span class="text-surface-600-400">· {remaining} hidden</span>
-    </button>
+      <span class="text-muted-foreground">· {remaining} hidden</span>
+    </Button>
   {/if}
-</div>
+</Card>
