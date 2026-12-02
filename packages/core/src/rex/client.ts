@@ -1136,6 +1136,7 @@ export function createRexClient(options: RexClientOptions = {}): RexClient {
         flavor: input.flavor,
       };
       if (input.label !== undefined) payload["label"] = input.label;
+      if (input.idempotency_key !== undefined) payload["idempotency_key"] = input.idempotency_key;
       if (input.options !== undefined) payload["options"] = { ...input.options };
       const raw = asRecord(await call("session.new_block", payload), "session.new_block");
       return {

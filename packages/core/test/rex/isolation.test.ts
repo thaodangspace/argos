@@ -1,5 +1,6 @@
 /**
- * The `rex` layer's structural promises (FR4, NFR Maintainability, plan Phase 1 verification 3).
+ * The `rex` layer's structural promises (FR4, NFR Maintainability, plan Phase 1 verification 3 and
+ * Phase 2's two pins: the subpath's re-export list and each file's Node built-ins).
  *
  * Four claims are easier to test than to review:
  *
@@ -8,7 +9,8 @@
  *    all — `test/hc/isolation.test.ts` reserves `node:net` repo-wide for the hc client, and the
  *    socket an HTTP upgrade hands back is the same one `net.connect` would have made.
  * 2. The adapter never spawns a process (`node:child_process`): Rex is a terminal host reached over
- *    a socket, not a CLI whose output Argos parses.
+ *    a socket, not a CLI whose output Argos parses. The catalog reads its own agent directory and
+ *    nothing else on disk (`catalog.ts` owns `node:fs`).
  * 3. The two existing adapters stay independent of this one: `src/rex` never imports `src/paseo` or
  *    `src/hc` at runtime, and it reaches the durable host's port and the playbook IR as **types
  *    only** — the whole allowance. A runtime import of `durable`, `playbook`, `engine`, `git`, or
@@ -32,8 +34,22 @@ const ALLOWED_TYPE_IMPORTS: readonly string[] = [
   "../playbook/ir.js",
 ];
 
-/** Modules `src/rex` may load at runtime outside itself (`node:*` and `zod` are allowed too). */
+/**
+ * Modules `src/rex` may load at runtime outside itself (`node:*` and `zod` are allowed too).
+ * `node:fs` is deliberately **not** in the forbidden set: `catalog.ts` reads
+ * `<home>/rex/agents/*.json`, and the per-file node-module pin below is what keeps that narrow.
+ */
 const ALLOWED_RUNTIME_IMPORTS: readonly string[] = ["../errors.js"];
+
+/**
+ * The Node built-ins each file may load, pinned file by file. Adding an adapter file that touches
+ * the filesystem or the network is a two-line commit: the import and this row.
+ */
+const NODE_MODULE_PINS: Readonly<Record<string, readonly string[]>> = {
+  "client.ts": ["node:crypto", "node:http", "node:https", "node:os", "node:path"],
+  "catalog.ts": ["node:fs", "node:path"],
+  "agent-step.ts": [],
+};
 
 function sourceFiles(directory: string): string[] {
   const files: string[] = [];
@@ -140,7 +156,6 @@ describe("rex isolation (FR4)", () => {
       /^@earendil-works\//,
       /^node:sqlite$/,
       /^node:child_process$/,
-      /^node:fs$/,
     ];
     /** Layers a type-only import may name: the port it implements and the IR it reads. */
     const typedLayers: readonly RegExp[] = [
@@ -183,21 +198,36 @@ describe("rex isolation (FR4)", () => {
     expect(unexpectedRuntime).toEqual([]);
   });
 
-  it("keeps the transport's own module list small and explicit", () => {
-    // The client's runtime surface is four Node built-ins plus its own port module.
+  it("pins the Node built-ins of every file that touches the system", () => {
+    // `client.ts` owns the socket, `catalog.ts` owns the agent directory; `agent-step.ts` is pure
+    // over the port, so it loads nothing but its own modules.
+    const byFile: Record<string, string[]> = {};
+    for (const file of rexFiles()) {
+      const relative = file.slice(SRC.length + "/rex/".length);
+      byFile[relative] = [
+        ...new Set(
+          runtimeSpecifiers(readFileSync(file, "utf8")).filter((name) => name.startsWith("node:")),
+        ),
+      ].sort();
+    }
+    for (const [relative, expected] of Object.entries(NODE_MODULE_PINS)) {
+      expect(byFile[relative] ?? [], relative).toEqual([...expected].sort());
+    }
+    // The transport's own module list is unchanged, and `node:stream` is a type-only import.
     const client = readFileSync(join(SRC, "rex", "client.ts"), "utf8");
-    const nodeModules = runtimeSpecifiers(client).filter((name) => name.startsWith("node:"));
-    expect([...new Set(nodeModules)].sort()).toEqual([
+    expect(byFile["client.ts"]).toEqual([
       "node:crypto",
       "node:http",
       "node:https",
       "node:os",
       "node:path",
     ]);
-    // `node:stream` is a type-only import; the rest are the upgrade and its identifiers.
     expect(importSpecifiers(client)).toContain("node:stream");
     expect(client).toContain('from "node:stream"');
     expect(client).toMatch(/import type \{[^}]*\} from "node:stream"/);
+    // And `catalog.ts` really is the file that reads the agent directory.
+    const catalog = readFileSync(join(SRC, "rex", "catalog.ts"), "utf8");
+    expect(catalog).toContain('from "node:fs"');
   });
 
   it("stays off the package root and is published as its own subpath", () => {
@@ -215,10 +245,11 @@ describe("rex isolation (FR4)", () => {
     expect(manifest.files).toContain("dist");
   });
 
-  it("exports only the transport phase's surface from the subpath", () => {
-    // Phases 2 and 6 add catalogue/agent-step/fake; until they land, the namespace is port+client.
+  it("exports the transport and the step executor from the subpath", () => {
     const index = readFileSync(join(SRC, "rex", "index.ts"), "utf8");
     const reexports = [...index.matchAll(/^export \* from "([^"]+)";$/gm)].map((match) => match[1]);
-    expect(reexports).toEqual(["./port.js", "./client.js"]);
+    // Phase 1 owns port+client; Phase 2 adds the catalog and the step executor; Phase 6 adds the
+    // production fake. The list is pinned so a stray module is a deliberate edit here too.
+    expect(reexports).toEqual(["./port.js", "./client.js", "./catalog.js", "./agent-step.js"]);
   });
 });

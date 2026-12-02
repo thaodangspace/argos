@@ -222,6 +222,11 @@ export interface RexNewBlockInput {
   readonly flavor: string;
   /** Up to 128 characters; the adoption key (FR14). */
   readonly label?: string;
+  /**
+   * FR15: the attempt's request id, sent as defence in depth only. Measured on preview.25: two
+   * back-to-back calls with the same key created two blocks, so nothing may rely on it.
+   */
+  readonly idempotency_key?: string;
   readonly options?: RexBlockOptions;
 }
 

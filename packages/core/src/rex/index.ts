@@ -4,15 +4,21 @@
  * Like `@thaodangspace/argos-core/paseo` and `@thaodangspace/argos-core/hc`, this is a separate
  * subpath so a process opts in explicitly: only `argos serve` may import it (the CLI, the web UI,
  * and the plugin may not — `packages/cli/test/import-graph.test.ts` keeps that closed). The port
- * types are pure data; `client.ts` is the only module that opens a socket, and nothing here spawns
- * a process.
+ * types are pure data; `client.ts` is the only module that opens a socket, `catalog.ts` is the only
+ * one that reads the agent directory, and nothing here spawns a process.
  *
- * Phase 2 adds `catalog.ts` (`$ARGOS_HOME/rex/agents/*.json` → `rex/<name>` targets, FR9) and
- * `agent-step.ts` (the `StepExecutor` over detached Rex terminals, FR13–FR19); Phase 6 adds
- * `fake.ts`, the deterministic port `argos serve` selects with the test-only
- * `ARGOS_FAKE_EXECUTOR=rex`. Both re-export from here when they land, so today's list is exactly
- * what the transport phase owns.
+ * The four modules are the adapter's whole surface:
+ *
+ * - `port.ts` — the typed control surface and the one error table (FR4–FR8).
+ * - `client.ts` — the WebSocket transport over the control endpoint (FR4–FR6).
+ * - `catalog.ts` — `$ARGOS_HOME/rex/agents/*.json` → `rex/<name>` targets (FR9, FR12).
+ * - `agent-step.ts` — the `StepExecutor` over detached Rex terminals (FR13–FR19).
+ *
+ * Phase 6 adds `fake.ts`, the deterministic port `argos serve` selects with the test-only
+ * `ARGOS_FAKE_EXECUTOR=rex`; it re-exports from here when it lands.
  */
 
 export * from "./port.js";
 export * from "./client.js";
+export * from "./catalog.js";
+export * from "./agent-step.js";
