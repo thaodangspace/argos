@@ -55,6 +55,10 @@
       "types": "./dist/hc/index.d.ts",
       "import": "./dist/hc/index.js"
     },
+    "./rex": {
+      "types": "./dist/rex/index.d.ts",
+      "import": "./dist/rex/index.js"
+    },
     "./git": {
       "types": "./dist/git/index.d.ts",
       "import": "./dist/git/index.js"
