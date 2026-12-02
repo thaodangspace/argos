@@ -14,7 +14,10 @@ installed still what is running?".
 
 `hc` is the substrate `argos serve` starts runs on whenever a core answered its startup probe, so a
 fresh install makes these templates the default way a playbook's steps run; `executor: paseo` (or
-`--default-executor paseo`) keeps a repository on Paseo.
+`--default-executor paseo`) keeps a repository on Paseo. A declared `executor:` is honoured —
+`paseo` included — and an absent key is what means "the server default"; a sub-playbook's own
+`executor:` is ignored (its steps run on the parent's substrate) and `argos validate` warns
+`executor_ignored`.
 
 ## The three things
 

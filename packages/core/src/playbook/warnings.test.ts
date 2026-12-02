@@ -202,6 +202,54 @@ describe("alias_deprecated is scoped to .argos and home files (FR7.2)", () => {
   });
 });
 
+describe("executor_ignored reports a sub-playbook's own pin (FR6)", () => {
+  const PARENT = ["title: Parent", "steps:", "  - id: delegate", "    use: child", ""].join("\n");
+  const childYaml = (head = ""): string =>
+    `${head}title: Child\nsteps:\n  - id: inner\n    prompt: Inner\n`;
+
+  it("warns once, naming the sub-playbook file and the parent's block step", () => {
+    const tree = tempTree();
+    try {
+      const childFile = tree.write(".argos/playbooks/child.yaml", childYaml("executor: hc\n"));
+      tree.write(".argos/playbooks/parent.yaml", PARENT);
+
+      const quiet = loadPlaybook(tree.root, "parent");
+      const warnings: LoadWarning[] = [];
+      const loud = loadPlaybook(tree.root, "parent", { warnings });
+
+      expect(warnings.map((warning) => warning.code)).toStrictEqual(["executor_ignored"]);
+      const warning = warnings[0];
+      expect(warning?.file).toBe(childFile);
+      expect(warning?.stepId).toBe("delegate");
+      expect(warning?.message).toContain("child");
+      expect(warning?.message).toContain(childFile);
+
+      // The key is ignored, not honoured: the IR and the hash equal the quiet load (FR6).
+      expect(loud.hash).toBe(quiet.hash);
+      expect(JSON.parse(JSON.stringify(loud))).toStrictEqual(JSON.parse(JSON.stringify(quiet)));
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  it("does not fire for a repository defaults/main.yaml pin", () => {
+    const tree = tempTree();
+    try {
+      // The repository default applies to every playbook, including the sub-playbook, but it is
+      // not the sub-playbook's own declaration — so it must not look like one (false positive).
+      tree.write(".argos/defaults/main.yaml", "executor: paseo\n");
+      tree.write(".argos/playbooks/child.yaml", childYaml());
+      tree.write(".argos/playbooks/parent.yaml", PARENT);
+
+      const warnings: LoadWarning[] = [];
+      loadPlaybook(tree.root, "parent", { warnings });
+      expect(warnings.map((warning) => warning.code)).toStrictEqual([]);
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
+
 describe("warnings never contain a YAML value (FR7.3)", () => {
   it("names the keys, not the sentinel values around them", () => {
     const tree = tempTree();

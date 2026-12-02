@@ -245,7 +245,8 @@ export interface DefaultsIR {
   readonly isolation?: IsolationIR;
   /**
    * FR4: the playbook's default substrate, resolved from `defaults.executor` and the repository
-   * `defaults/main.yaml`. Omitted when it is `paseo`, exactly like `PlaybookIR.executor`.
+   * `defaults/main.yaml`. Absent = the server default; present = the declared id (including
+   * `paseo`), exactly like `PlaybookIR.executor`.
    */
   readonly executor?: ExecutorId;
   readonly labels: Readonly<Record<string, string>>;
@@ -265,8 +266,9 @@ export interface PlaybookIR {
   readonly isolation?: IsolationIR;
   /**
    * FR4: the substrate this playbook runs on by default (FR2 puts a request/schedule override
-   * above it and the server default below). Absent when nothing names a non-default executor, so
-   * every playbook that does not declare one keeps its IR bytes and hash.
+   * above it and the server default below). **Absent = the server default; present = the declared
+   * id**, `paseo` included, so naming it is what lets a playbook pick Paseo on an `hc` server. A
+   * playbook that names no executor keeps its IR bytes and hash.
    */
   readonly executor?: ExecutorId;
   readonly steps: readonly StepIR[];

@@ -1,11 +1,6 @@
 import { argosError } from "../errors.js";
 import { isDeniedEnvName, parseEnvGrant, SCRIPT_ENV_DENY } from "../engine/env.js";
-import {
-  DEFAULT_EXECUTOR_ID,
-  EXECUTOR_IDS,
-  normalizeExecutorId,
-  type ExecutorId,
-} from "../executor/model.js";
+import { EXECUTOR_IDS, normalizeExecutorId, type ExecutorId } from "../executor/model.js";
 import type {
   AfterIR,
   AgentSettingsIR,
@@ -81,6 +76,7 @@ export const WARNING_CODES = [
   "env_denied",
   "role_shadowed",
   "playbook_shadowed",
+  "executor_ignored",
 ] as const;
 
 export type WarningCode = (typeof WARNING_CODES)[number];
@@ -912,29 +908,33 @@ function archiveIR(raw: RawArchive | undefined): ArchiveIR | undefined {
 }
 
 /**
- * FR4: the playbook's default substrate, layered bottom-up like `isolation` — top-level
- * `executor` > `defaults.executor` > the repository `defaults/main.yaml`. `paseo` is the default,
- * so it resolves to `undefined` and the IR omits the key: a playbook that does not name an
- * executor keeps its bytes and its hash (FR5).
+ * FR4/FR1: the playbook's default substrate, layered bottom-up like `isolation` — top-level
+ * `executor` > `defaults.executor` > the repository `defaults/main.yaml`.
+ *
+ * **Absent = the server default; present = the declared id**, `paseo` included. The host is what
+ * applies the fallback (`ir.executor ?? defaultExecutor`), so erasing a declared `paseo` here would
+ * make the key a no-op on a server started with `--default-executor hc`. A playbook with no key
+ * anywhere still adds nothing to the IR, so its bytes and hash are unchanged.
  *
  * An unknown value fails the load. `normalizeExecutorId` answers `invalid_request` for the
  * caller-facing RPC/CLI gate (FR3), which is the wrong contract for a YAML document, so the
  * `invalid_request` is caught and re-raised as `playbook_invalid` naming the file — never a step,
  * which is why the issue path carries the file and the `executor` key instead of a step path.
+ *
+ * A sub-playbook's own declaration never reaches this function's IR in a useful way (the expanded
+ * parent keeps the parent's substrate); `load.ts` reports it as `executor_ignored` instead.
  */
 function resolveExecutor(raw: RawPlaybook, ctx: ResolveContext): ExecutorId | undefined {
   const value = raw.executor ?? raw.defaults?.executor ?? ctx.defaults?.raw.executor;
   if (value === undefined) return undefined;
-  let id: ExecutorId;
   try {
-    id = normalizeExecutorId(value);
+    return normalizeExecutorId(value);
   } catch {
     const message = `unknown executor "${value}": use one of ${EXECUTOR_IDS.join(", ")}`;
     throw argosError("playbook_invalid", { file: ctx.file }, message, undefined, {
       issues: [{ path: `${ctx.file}: executor`, message }],
     });
   }
-  return id === DEFAULT_EXECUTOR_ID ? undefined : id;
 }
 
 /**

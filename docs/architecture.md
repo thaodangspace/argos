@@ -373,7 +373,11 @@ or in `defaults/main.yaml` pins the substrate, while `argos run --executor hc`, 
 {executor}`, and `argos schedule add --executor hc` override it for one run or one schedule. Note
 that `hc` is the server default when a core answered at startup, so a playbook whose steps target a
 Paseo `provider/model` and that never names `executor:` is refused `model_unavailable` (naming the
-missing `hc/<...>` targets) before any task — pin `executor: paseo` for a Paseo-only repository.
+missing `hc/<...>` targets) before any task. The rule is one line: **absent = the server default,
+present = the declared id** — `paseo` included — so pin `executor: paseo` (or `defaults.executor:
+paseo`, or start the server with `--default-executor paseo`) for a Paseo-only repository. A
+sub-playbook's own `executor:` never wins: its steps run on the parent's substrate, and `argos
+validate` reports the dropped key as the `executor_ignored` warning.
 
 One step is one `terminal.run` (argv = template + rendered prompt) with a deterministic
 `argos-<16 hex of the request id>` name and `argos/launch|run|step|attempt|home` labels. It also
@@ -418,7 +422,8 @@ access, in the run's `cwd`/worktree. The socket is same-user trust: whoever can 
 start a terminal. Argos never passes an `env` block to `terminal.run`, so the program inherits the
 core's environment and never an `ARGOS_*` name; prompts and labels carry no token. `hc` is the
 server default whenever a core answers its startup probe, so that access is the default posture:
-run `argos serve --default-executor paseo` (or pin `executor: paseo`) where it is not wanted. It can
+run `argos serve --default-executor paseo` (or pin `executor: paseo` in the playbook, which is
+honoured) where it is not wanted. It can
 also be chosen per run, per playbook, or per schedule.
 
 **Where a template comes from.** A template is a machine-level asset, and the split is three
@@ -471,7 +476,8 @@ reconnect.
 
 The substrate is selected per run (`argos run --executor`, `POST /runs {executor}`), per schedule
 (`argos schedule add|edit --executor`) or per server (`argos serve --default-executor`, which
-otherwise prefers `hc` and falls back to `paseo`), and a playbook can pin it with `executor:`.
+otherwise prefers `hc` and falls back to `paseo`), and a playbook can pin it with `executor:` —
+`paseo` included, because an absent key is the only thing that means "the server default".
 `GET /info` publishes the registry (`{id, default, reachable,
 version?, capabilities}`), which is what `argos doctor`'s `executors` line and the `argos ls` /
 `argos status` output render; `RunSummary.executor` is present only when the run is not on

@@ -581,8 +581,12 @@ the IR — it never adds a key, never touches the hash, and its contract lives i
 - Substrate (FR4, executor spec): `executor:` is accepted at the playbook top level, in
   `defaults.executor`, and in the repository `defaults/main.yaml`; precedence is top level >
   defaults > `defaults/main.yaml`, and an unknown value is `playbook_invalid` naming the file (never
-  the step). `herdr`/`herdr-core`/`hc` normalize to `hc`; an absent key adds nothing to the IR, so
-  every existing playbook hash is unchanged.
+  the step). `herdr`/`herdr-core`/`hc` normalize to `hc`. **Absent = the server default; present =
+  the declared id**, `paseo` included — so `executor: paseo` on a server started with
+  `--default-executor hc` runs on Paseo, and its IR hash differs from a file that names nothing. An
+  absent key adds nothing to the IR, so every existing playbook hash is unchanged. A sub-playbook's
+  own `executor:` is dropped (its steps run on the parent's substrate) and `loadPlaybook` reports it
+  as the `executor_ignored` warning.
 - Aliases normalized: `poll_ms` | `pollMs` | `poll` → `pollMs` (D3 defaults 3000/2000/5000);
   `mode` | `mode_id` → `modeId`; `playbook: {name}` | `playbook: <id>` | `use: <id>` → sub-playbook;
   flat `gate`/`choices`/`script` and paseo block forms both load; `goto` accepts a bare id with
@@ -597,10 +601,11 @@ the IR — it never adds a key, never touches the hash, and its contract lives i
 - Warnings sink (FR7): `loadPlaybook(repoDir, id, { warnings })` appends `LoadWarning`
   `{file, stepId, code, message}`; `ResolveContext` carries `origin` and `warn`. Warnings never
   change the IR or `hash`, and messages never contain YAML values — only keys, ids, and paths.
-  `role_shadowed` (a resolved role id exists in both families with different content) and
-  `playbook_shadowed` (a repository playbook hides a home playbook with the same id) are emitted
-  only when the sink is present; identical role copies are silent. `argos validate` prints them
-  after the errors and exits 0 when there are only warnings.
+  `role_shadowed` (a resolved role id exists in both families with different content),
+  `playbook_shadowed` (a repository playbook hides a home playbook with the same id), and
+  `executor_ignored` (a sub-playbook declares `executor:`, which is dropped because the parent's
+  substrate governs) are emitted only when the sink is present; identical role copies are silent.
+  `argos validate` prints them after the errors and exits 0 when there are only warnings.
 - Buffer source (FR7, editor): `LoadOptions.source = { file, text }` validates `text` as if it were
   the bytes of `source.file` — the path identity (file family, origin, role family, the `.paseo`
   unknown-key rule) stays real, so the verdict for a buffer equals the verdict for the same bytes on
@@ -1790,8 +1795,10 @@ installed copy is still the old one.
   `hc` — and a step targeting a Paseo `provider/model` is then `model_unavailable` (the check names
   the missing `hc/<...>` targets) before any task. That is a refusal, never a silent run on the
   wrong substrate. Pin `executor: paseo`, `defaults.executor: paseo`, or start the server with
-  `--default-executor paseo` for a Paseo-only repository; a machine without a reachable core still
-  defaults to `paseo` on its own.
+  `--default-executor paseo` for a Paseo-only repository; a declared `paseo` is honoured, because
+  absent means the server default and present means the declared id. A sub-playbook's own
+  `executor:` never wins (its steps run on the parent's substrate) and is reported as
+  `executor_ignored`; a machine without a reachable core still defaults to `paseo` on its own.
 - **hc runs as the operator.** The socket is same-user trust and a terminal program has the user's
   filesystem access. Since `hc` is the server default when a core answers, that access is the
   default posture: install herdr-core only where you want its terminals to do the work, and run

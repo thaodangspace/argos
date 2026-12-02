@@ -1025,6 +1025,7 @@ export const ValidateWarningCodeSchema = z.enum([
   "env_denied",
   "role_shadowed",
   "playbook_shadowed",
+  "executor_ignored",
 ]);
 export type ValidateWarningCode = z.infer<typeof ValidateWarningCodeSchema>;
 
