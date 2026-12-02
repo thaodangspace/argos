@@ -16,20 +16,36 @@
  *    `shell` is the **empty string**, never `"none"` (measured: `"none"` loses the exit code and
  *    prints a login banner), and `exit.on_completion: false` keeps a finished terminal readable for
  *    the status poll. `idempotency_key` is sent as defence in depth and never relied on.
- * 2. **adoption** (FR14) — `session.list` → `session.attach` → `session.list_blocks`, matching
+ * 2. **prompt delivery** (FR11) — two modes, chosen by the agent definition, behind one
+ *    `deliverPrompt()`:
+ *    - `terminal` puts the rendered prompt in `options.initial_input` **byte-identical** (no
+ *      newline, no marker). A block whose delivery this lifetime cannot prove — an adopted block,
+ *      i.e. one an earlier lifetime created — gets exactly one
+ *      `com.superlogical.terminal.write`, on the first poll where the program reports `idle`, or on
+ *      the first poll after a two-poll idle grace when it never reports `idle`. A settled program
+ *      is never written to. The bookkeeping is an in-memory `Map`, never a checkpoint field, so the
+ *      fact comes from the program's own report exactly as `hc`'s `turn === 0` does — and, because
+ *      Rex reports no delivery counter, an adopted block that is still `idle` *is* written to once
+ *      (recorded honestly in `docs/rex.md`).
+ *    - `file` writes the prompt to `<home>/rex/prompts/<runId>.<stepId>.<attempt>.txt` (`0600` in a
+ *      `0700` directory), appends `promptArg` and that path to the argv, names the path (never the
+ *      text) in the attempt `detail`, and removes the file at `collect`. A launch sweeps files
+ *      older than 24 h first, which is what eventually removes one whose attempt was cancelled
+ *      before `collect`.
+ * 3. **adoption** (FR14) — `session.list` → `session.attach` → `session.list_blocks`, matching
  *    exactly one label. Zero matches creates; two is `launch_uncertain` naming both; a scan that
  *    cannot run is `launch_uncertain`, never a blind create. A block whose label matches but whose
  *    cwd/argv differ is adopted anyway, with the mismatch named in the next poll's `detail`.
- * 3. **status** (FR16) — exactly two calls per tick: `…terminal.program_status` and
+ * 4. **status** (FR16) — exactly two calls per tick: `…terminal.program_status` and
  *    `…terminal.process`. `working`/`idle`/an unknown word keeps the step running; `blocked` is
  *    `running` with a `blocked: <msg>` detail (never a gate, never a silent success); `done`/
  *    `error`, or a `last_exit`, settles the attempt. A step that declares `outputs` reads the
  *    screen **once** at settle (`…terminal.format`) and parses it with the shared fenced-JSON
  *    parser, so a schema-invalid result is `invalid_output` and `argos.step`'s existing retry runs.
- * 4. **collect** (FR17/FR19) — `block.close` exactly once, plus the default outcome for a step that
- *    declares outcomes but no outputs. No usage/cost: Rex reports no provider counters, so `usage`
- *    stays absent (the `hc` rule) and is never estimated.
- * 5. **handover** (FR18) — a lost block (`not_found`/`method_not_found`) gets exactly one relaunch
+ * 5. **collect** (FR17/FR19) — `block.close` exactly once, the prompt file removed, plus the
+ *    default outcome for a step that declares outcomes but no outputs. No usage/cost: Rex reports
+ *    no provider counters, so `usage` stays absent (the `hc` rule) and is never estimated.
+ * 6. **handover** (FR18) — a lost block (`not_found`/`method_not_found`) gets exactly one relaunch
  *    with a **new** label (`argos/handover` in the detail), then `agent_missing`.
  *
  * Session strategy (FR18): one lazily created, reused session labelled `argos`, shared by every
@@ -40,9 +56,21 @@
  * block id its `launch` returned.
  *
  * Privacy: no prompt, screen text, or transcript reaches a `detail`, an `ArgosError` message, a
- * checkpoint, or a log. Only the target, a block id, an exit code, and Rex's own status message
- * travel. The prompt goes into `options.initial_input` and nowhere else.
+ * checkpoint, or a log. Only the target, a block id, an exit code, Rex's own status message, and a
+ * prompt file's **path** travel. The prompt goes into `options.initial_input`, one
+ * `com.superlogical.terminal.write`, or the prompt file's bytes and nowhere else.
  */
+
+import {
+  chmodSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
 
 import type {
   AgentLaunch,
@@ -89,6 +117,32 @@ const LABEL_DIGEST_LIMIT = 12;
 /** The bounded detail of a settled terminal whose screen could not be read (FR17). */
 const COULD_NOT_READ_DETAIL = "could not read the terminal result";
 
+/** `<home>/rex/prompts` — the private directory a `file`-mode prompt is written to (FR11). */
+export const REX_PROMPTS_DIR = join("rex", "prompts");
+
+/** Longest accepted run-id/step-id component of a prompt file name (a slug, bounded here). */
+const PROMPT_NAME_LIMIT = 64;
+
+/**
+ * Age after which a prompt file is garbage: its attempt never reached `collect` (a crash, or a run
+ * cancelled while the step was live). The next launch removes it (FR11).
+ */
+const PROMPT_FILE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The idle grace of the terminal-mode fallback write (FR11): the polls a block with unproven
+ * delivery waits for its program to report `idle` before the write happens anyway.
+ *
+ * Two polls is roughly one program boot at the default 3 s `pollMs`, and the write then lands on
+ * the third poll (~9 s), far inside any step timeout. A grace exists at all because
+ * `com.superlogical.terminal.write` has **no** `if: idle` guard (measured on preview.25), so the
+ * only protection against typing into a program that is still starting is waiting for its report.
+ */
+const PROMPT_IDLE_GRACE_POLLS = 2;
+
+/** Distinguishes two temporary prompt files written in the same millisecond by one process. */
+let promptTmpCounter = 0;
+
 /**
  * A block that is gone. `session_not_found` is **not** in this set: it is the session-reuse path
  * (`withSession`), and only `not_found`/`method_not_found` mean the block itself was lost (FR18).
@@ -111,6 +165,12 @@ export interface RexStepExecutorOptions {
   readonly sessionLabel?: string;
   /** Extra instruction appended to the prompt of a handover relaunch (FR18). */
   readonly handoverNote?: string;
+  /**
+   * `$ARGOS_HOME`. Required only by a `file`-mode agent, whose prompt is written to
+   * `<home>/rex/prompts/` (FR11): without it such a step is refused with `step_failed` instead of
+   * being started with no prompt at all. `argos serve` always passes its home.
+   */
+  readonly home?: string;
 }
 
 const DEFAULT_CATALOG: RexAgentCatalog = { agentFor: () => undefined };
@@ -216,19 +276,59 @@ interface SessionState {
   readonly created: boolean;
 }
 
+/**
+ * What this executor lifetime knows about one block's prompt delivery (FR11).
+ *
+ * - `sent` — this lifetime put the prompt in `options.initial_input` at creation; Rex accepted it
+ *   in the same call, so there is nothing left to do and **no** write ever happens.
+ * - `none` — nothing to type (an empty prompt, a `file`-mode agent, or a program that already
+ *   settled).
+ * - `written` — the fallback write went out once.
+ * - `pending` — the block was **adopted** (an earlier lifetime created it, so whether it carried
+ *   `initial_input` is unknowable) and has not been written to; `polls` counts its polls.
+ */
+type PromptDelivery =
+  | { readonly state: "sent" }
+  | { readonly state: "none" }
+  | { readonly state: "written" }
+  | { readonly state: "pending"; readonly polls: number };
+
+/**
+ * FR11: the prompt file name of one attempt — `<runId>.<stepId>.<attempt>.txt`, with each component
+ * reduced to a safe slug so a hostile step id can never escape the directory.
+ */
+function promptFileName(input: StepAgentContext): string {
+  const component = (value: string): string =>
+    value.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, PROMPT_NAME_LIMIT);
+  return `${component(input.runId)}.${component(input.stepId)}.${input.attempt}.txt`;
+}
+
+/** The one join used for every multi-part `detail`: bounded, `; `-separated, empty when empty. */
+function joinNotes(...notes: readonly (string | undefined)[]): string | undefined {
+  const parts = notes.filter((note): note is string => note !== undefined && note.length > 0);
+  return parts.length === 0 ? undefined : bounded(parts.join("; "));
+}
+
 export function createRexStepExecutor(options: RexStepExecutorOptions): StepExecutor {
   const { port } = options;
   const catalog = options.catalog ?? DEFAULT_CATALOG;
   const sessionLabel = options.sessionLabel ?? REX_SESSION_LABEL;
   const handoverNote = options.handoverNote ?? DEFAULT_HANDOVER_NOTE;
+  const home = options.home;
 
   /** The lazily created, reused `argos` session — this instance's only durable-ish state. */
   let session: SessionState | undefined;
   /**
-   * One bounded note per adopted block, delivered on its next poll: an adoption happened during
-   * `launch`, whose return shape (`AgentLaunch`) has nowhere to carry a `detail`.
+   * One bounded note per block, delivered on its next poll: an adoption mismatch, or the resolved
+   * path of a `file`-mode prompt. Both happen during `launch`, whose return shape (`AgentLaunch`)
+   * has nowhere to carry a `detail`.
    */
-  const adoptionNotes = new Map<string, string>();
+  const launchNotes = new Map<string, string>();
+  /**
+   * Prompt delivery per block (FR11). In memory on purpose: a checkpoint field describing what was
+   * sent would be a record-shape change, and the program's own report is the only fact Rex offers.
+   */
+  const deliveries = new Map<string, PromptDelivery>();
 
   // ---------------------------------------------------------------- session (FR18)
 
@@ -301,6 +401,157 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
     );
     if (instruction !== undefined) parts.push(instruction);
     return parts.join("\n\n");
+  }
+
+  /** Read and forget one block's launch note (a note is delivered exactly once). */
+  function takeLaunchNote(agentId: string): string | undefined {
+    const note = launchNotes.get(agentId);
+    if (note !== undefined) launchNotes.delete(agentId);
+    return note;
+  }
+
+  // ---------------------------------------------------------------- prompt files (FR11)
+
+  /**
+   * FR11: `<home>/rex/prompts`, created `0700`. `mkdirSync`'s mode goes through the umask, so the
+   * mode is set again explicitly — a prompt file directory must never be group/world readable.
+   */
+  function promptsDir(): string | undefined {
+    if (home === undefined) return undefined;
+    const dir = join(home, REX_PROMPTS_DIR);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    return dir;
+  }
+
+  /**
+   * FR11: best-effort removal of prompt files an earlier attempt left behind — a crash, or a run
+   * cancelled while the step was live (a cancelled run never reaches `collect`, so nothing else can
+   * remove that file). A failure here never fails a launch: the file is unreadable to anyone but
+   * this user and the next launch tries again.
+   */
+  function sweepPromptFiles(dir: string): void {
+    const cutoff = Date.now() - PROMPT_FILE_TTL_MS;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith(".txt")) continue;
+      const path = join(dir, entry);
+      try {
+        if (statSync(path).mtimeMs < cutoff) rmSync(path, { force: true });
+      } catch {
+        // Gone, unreadable, or a directory: nothing to sweep either way.
+      }
+    }
+  }
+
+  /**
+   * FR11: write the rendered prompt to `<home>/rex/prompts/<runId>.<stepId>.<attempt>.txt` and
+   * return its path. Atomic (sibling temp file, then `rename`) so the program never reads a
+   * half-written prompt, `0600` by explicit `chmod` for the same umask reason as the directory.
+   * A refusal names the agent and the path, never the prompt.
+   */
+  function writePromptFile(
+    input: StepAgentContext,
+    agent: RexAgentDefinition,
+    prompt: string,
+  ): string {
+    const dir = (() => {
+      try {
+        return promptsDir();
+      } catch (error) {
+        throw new ArgosError(
+          "step_failed",
+          `step ${input.stepId}: cannot create the rex prompt directory for ${agent.target}: ${errorMessage(error)}`,
+          error instanceof Error ? { cause: error } : {},
+        );
+      }
+    })();
+    if (dir === undefined) {
+      throw new ArgosError(
+        "step_failed",
+        `step ${input.stepId}: rex agent ${agent.target} takes its prompt from a file, but this ` +
+          "executor has no home to write it in (the prompt file lives under $ARGOS_HOME/rex/prompts)",
+      );
+    }
+    sweepPromptFiles(dir);
+    const file = join(dir, promptFileName(input));
+    const temporary = `${file}.argos-tmp-${process.pid}-${promptTmpCounter}`;
+    promptTmpCounter += 1;
+    try {
+      writeFileSync(temporary, prompt, { mode: 0o600 });
+      chmodSync(temporary, 0o600);
+      renameSync(temporary, file);
+    } catch (error) {
+      try {
+        rmSync(temporary, { force: true });
+      } catch {
+        // The temp file may never have been created; nothing to clean up.
+      }
+      throw new ArgosError(
+        "step_failed",
+        `step ${input.stepId}: cannot write the rex prompt file for ${agent.target} (${file}): ${errorMessage(error)}`,
+        error instanceof Error ? { cause: error } : {},
+      );
+    }
+    return file;
+  }
+
+  /** FR11: remove this attempt's prompt file. Best effort — cleanup never fails a step. */
+  function removePromptFile(input: StepAgentContext): void {
+    if (home === undefined) return;
+    try {
+      rmSync(join(home, REX_PROMPTS_DIR, promptFileName(input)), { force: true });
+    } catch {
+      // Already gone, or the directory is not there: nothing to remove.
+    }
+  }
+
+  /**
+   * FR11: deliver the prompt of a block whose delivery is unproven — an adopted block, i.e. one an
+   * earlier lifetime created. Rex reports no delivery counter (unlike hc's `turn`), so the gate is
+   * the program's own report plus one grace:
+   *
+   * - a block this lifetime created with `initial_input` is `sent` and is **never** written to;
+   * - a `file`-mode block, an empty prompt, or a settled program is never written to either;
+   * - a `pending` block is written **once**: on the first poll where the program reports `idle`
+   *   (`idle` is the program saying it is waiting for input), or on the first poll after
+   *   {@link PROMPT_IDLE_GRACE_POLLS} polls when it never reports `idle` at all.
+   *
+   * Returns the bounded note for that poll's `detail` (never the prompt). A transient write failure
+   * throws, so the step parks and the next poll retries — still at most one successful write.
+   */
+  async function deliverPrompt(
+    input: AgentStatusInput,
+    state: string | undefined,
+    settled: boolean,
+  ): Promise<string | undefined> {
+    const record = deliveries.get(input.agentId);
+    if (record !== undefined && record.state !== "pending") return undefined;
+    const agent = resolveAgent(input);
+    if (agent.input === "file") {
+      deliveries.set(input.agentId, { state: "none" });
+      return undefined;
+    }
+    const prompt = promptFor(input, input.handoverAttempted === true);
+    if (prompt.length === 0 || settled) {
+      // Nothing to say, or a program that already finished: a write now would only type into a
+      // shell prompt (or over a finished program's screen).
+      deliveries.set(input.agentId, { state: "none" });
+      return undefined;
+    }
+    const polls = (record?.state === "pending" ? record.polls : 0) + 1;
+    if (state !== "idle" && polls <= PROMPT_IDLE_GRACE_POLLS) {
+      deliveries.set(input.agentId, { state: "pending", polls });
+      return undefined;
+    }
+    await withSession((sessionId) => port.write(sessionId, input.agentId, prompt));
+    deliveries.set(input.agentId, { state: "written" });
+    return bounded(`typed the prompt into rex block ${input.agentId} (no initial_input)`);
   }
 
   // ---------------------------------------------------------------- targets (FR9)
@@ -385,8 +636,13 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
   ): Promise<AgentLaunch | undefined> {
     const block = await scan(input, label);
     if (block === undefined) return undefined;
+    // The block is not one this lifetime created, so whether it carried `initial_input` cannot be
+    // known: it is `pending`, and the delivery gate decides from the program's own report (FR11).
+    if (!deliveries.has(block.block_id)) {
+      deliveries.set(block.block_id, { state: "pending", polls: 0 });
+    }
     const note = await mismatchDetail(input, agent, block);
-    if (note !== undefined) adoptionNotes.set(block.block_id, note);
+    if (note !== undefined) launchNotes.set(block.block_id, note);
     return { agentId: block.block_id, target: agent.target };
   }
 
@@ -421,8 +677,12 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
   /**
    * FR13: one detached terminal running the definition's argv. `shell: ""` runs the program the way
    * the operator's login environment does; `exit.on_completion: false` keeps a finished terminal
-   * readable for the settle poll. `initial_input` is the terminal-mode delivery (FR11) — file mode
-   * writes a prompt file instead, which is Phase 5's work, so a `file` agent gets no argv tail yet.
+   * readable for the settle poll.
+   *
+   * FR11: `terminal` mode puts the rendered prompt in `options.initial_input` byte-identical and
+   * marks the block `sent`, so no fallback write can ever follow; `file` mode writes the prompt
+   * file, appends `promptArg` **and the path as its own argv element**, and names the path (never
+   * the text) in the next poll's `detail`.
    */
   async function create(
     input: StepAgentContext,
@@ -431,9 +691,22 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
     handover: boolean,
   ): Promise<AgentLaunch> {
     const prompt = promptFor(input, handover);
+    const command = [...agent.argv];
+    let promptFile: string | undefined;
+    if (agent.input === "file") {
+      if (agent.promptArg === undefined) {
+        // The catalog refuses this definition, so it can only arrive through a hand-built catalog.
+        throw new ArgosError(
+          "step_failed",
+          `step ${input.stepId}: rex agent ${agent.target} has input "file" but no promptArg`,
+        );
+      }
+      promptFile = writePromptFile(input, agent, prompt);
+      command.push(agent.promptArg, promptFile);
+    }
     const blockOptions: RexBlockOptions = {
       shell: "",
-      command: [...agent.argv],
+      command,
       cwd: agent.cwd ?? input.cwd,
       exit: { on_completion: false },
       ...(agent.input === "terminal" && prompt.length > 0 ? { initial_input: prompt } : {}),
@@ -452,6 +725,8 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
       );
       blockId = created.block_id;
     } catch (error) {
+      // The block may exist without our knowing its id; the file of a `file`-mode attempt is left
+      // for the next launch's 24 h sweep, exactly like a cancelled run's.
       throw toArgosError(error, input.target);
     }
     if (blockId === null) {
@@ -461,10 +736,25 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
           "but returned no block id; reconcile the terminals manually",
       );
     }
+    deliveries.set(blockId, {
+      state: agent.input === "file" || prompt.length === 0 ? "none" : "sent",
+    });
+    if (promptFile !== undefined) {
+      launchNotes.set(blockId, bounded(`prompt file ${promptFile}`));
+    }
     return { agentId: blockId, target: agent.target };
   }
 
   async function launch(input: LaunchInput): Promise<AgentLaunch> {
+    // FR11: the sweep runs on **every** launch, whatever the mode, so a prompt file whose attempt
+    // never reached `collect` (a crash, a cancelled run) is still removed within a day.
+    if (home !== undefined) {
+      try {
+        sweepPromptFiles(join(home, REX_PROMPTS_DIR));
+      } catch {
+        // Never fail a launch over housekeeping.
+      }
+    }
     const agent = resolveAgent(input);
     const adopted = await adopt(input, agent, rexBlockLabel(input));
     if (adopted !== undefined) return adopted;
@@ -479,6 +769,9 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
    * replacement was created" and "the checkpoint learned its id" adopts instead of creating again.
    */
   async function handover(input: AgentStatusInput): Promise<StepAgentStatus> {
+    // The block this poll named is gone: its delivery bookkeeping and note go with it.
+    deliveries.delete(input.agentId);
+    launchNotes.delete(input.agentId);
     const agent = resolveAgent(input);
     const label = rexBlockLabel(input, true);
     const adopted = await adopt(input, agent, label);
@@ -544,8 +837,6 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
   }
 
   async function status(input: AgentStatusInput): Promise<StepAgentStatus> {
-    const note = adoptionNotes.get(input.agentId);
-    if (note !== undefined) adoptionNotes.delete(input.agentId);
     let program: RexProgramStatus;
     let running: RexProcess;
     try {
@@ -565,6 +856,11 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
     // A program that exited settles even without an OSC 7501 report (FR16); a state that says it
     // finished settles a program Rex has no `last_exit` for yet.
     const settled = running.last_exit !== null || state === "done" || state === "error";
+    // FR11: the one fallback write for a block whose delivery this lifetime cannot prove, before
+    // the notes are read so a parked poll keeps its notes. It settles a `pending` record first,
+    // which is why a finished program never receives a write.
+    const deliveryNote = await deliverPrompt(input, state, settled);
+    const note = joinNotes(deliveryNote, takeLaunchNote(input.agentId));
     if (!settled) {
       const blocked = state === "blocked";
       const message = root?.msg?.trim() ?? "";
@@ -580,10 +876,11 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
       const reason =
         ending.detail ??
         (message.length > 0 ? bounded(`program error: ${message}`) : "the program reported an error");
+      const detail = joinNotes(reason, note);
       return {
         state: "done",
         errorCode: "step_failed",
-        detail: bounded([reason, note].filter(Boolean).join("; ")),
+        ...(detail === undefined ? {} : { detail }),
       };
     }
 
@@ -621,6 +918,12 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
 
   async function collect(input: CollectInput): Promise<CollectResult> {
     await closeBlock(input.agentId);
+    // FR11: the prompt file goes with the attempt, whatever its outcome — success, failure, an
+    // `invalid_output` retry, and the `step_timeout` collect all land here. A **cancelled** run
+    // never reaches `collect`, so its file is removed by the next launch's 24 h sweep instead.
+    removePromptFile(input);
+    deliveries.delete(input.agentId);
+    launchNotes.delete(input.agentId);
     const status = input.status;
     if (status.state !== "done") return {};
     // The task already decided this attempt failed (`step_timeout`, an exhausted handover, an

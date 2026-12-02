@@ -25,7 +25,7 @@ $ARGOS_HOME/rex/agents/<name>.json        # 0600; <name> is the target's second 
 
 ```json
 {
-  "argv": ["node", "/Users/me/bin/claude-step.mjs", "--prompt-file"],
+  "argv": ["node", "/Users/me/bin/claude-step.mjs"],
   "cwd": "/Users/me/work/api",
   "input": "file",
   "promptArg": "--prompt-file"
@@ -37,7 +37,7 @@ $ARGOS_HOME/rex/agents/<name>.json        # 0600; <name> is the target's second 
 | `argv` | yes | the program and its arguments, never a shell line. Non-empty, every element a non-empty string, `argv[0]` resolvable (see below) |
 | `cwd` | no | absolute path; absent means the step's own working directory (the run cwd, or its worktree) |
 | `input` | no | `terminal` (default) or `file` — how the prompt reaches the program, below |
-| `promptArg` | with `input: file` | the argument the program reads its prompt file from; refused without it, unused otherwise |
+| `promptArg` | with `input: file` | the flag the adapter appends **with the path as the next element**; refused without it, unused otherwise. Do not also put it in `argv` — the adapter adds it, so the flag would appear twice |
 
 The name comes from the **file name**, never from a field inside the file: `claude.json` is
 `rex/claude`. A name is `^[a-z0-9][a-z0-9_-]{0,31}$` (the safe subset herdr-core names use), so it
@@ -59,7 +59,7 @@ a restart hint because the running server reads the directory once at startup.
 
 ```sh
 argos rex agents add claude --argv '["node","/Users/me/bin/claude-step.mjs"]'
-argos rex agents add claude --argv '["node","/Users/me/bin/claude-step.mjs","--prompt-file"]' \
+argos rex agents add claude --argv '["node","/Users/me/bin/claude-step.mjs"]' \
   --input file --prompt-arg=--prompt-file
 argos rex agents ls [--json]
 argos rex agents rm claude [--dry-run] [--json]
@@ -85,10 +85,84 @@ argos rex agents rm claude [--dry-run] [--json]
 - `terminal` (default) — the rendered prompt is typed into the terminal when the block is created.
   It depends on how the program reads its tty.
 - `file` — the prompt is written to a private file and `promptArg` is appended to the argv, for
-  programs that take a prompt file (`--prompt-file`). The file is removed when the step settles.
+  programs that take a prompt file (`--prompt-file`).
 
-Neither mode puts the prompt in a log, the database, or the run record. Offline, `argos rex agents`
-only records the choice; delivery is the adapter's (Phase 5).
+Neither mode puts the prompt in a log, the database, the run record, or an attempt `detail`; the
+only thing an attempt may name is the prompt file's **path**. The exact rules are below.
 
-The verified wire contract, the measured Rex behaviours (`shell`, `idempotency_key`), the security
-posture, and the limitations are recorded in Phase 6 of the Rex executor plan.
+## Prompt delivery
+
+One function in `src/rex/agent-step.ts` (`deliverPrompt`) owns both modes. What the adapter knows
+comes from the program's own report, exactly as `hc` uses `turn === 0`; nothing about delivery is
+written to a checkpoint.
+
+**`terminal` mode.** The rendered prompt goes into `options.initial_input` at creation,
+**byte-identical**: no trailing newline, no marker, no prefix. Rex accepts it in the same
+`session.new_block` call that creates the block, so there is no window in which a block exists and
+its prompt does not.
+
+The fallback is `com.superlogical.terminal.write {data}`, and the adapter sends it **at most once
+per block per `argos serve` lifetime**, only to a block whose delivery it cannot prove — an adopted
+block, i.e. one an earlier lifetime created. A status poll therefore stays the two calls described
+below, plus this one write at most once in the block's life:
+
+| Situation | Writes |
+|---|---|
+| This lifetime created the block with `initial_input` | none, ever |
+| The program has settled (`state` `done`/`error`, or a `last_exit`) | none |
+| `input: "file"`, or an empty rendered prompt | none |
+| Adopted block, program reports `idle` | one, on that first `idle` poll |
+| Adopted block, program never reports `idle` | one, on the first poll after a **two-poll** grace |
+
+The grace is two polls (~6 s at the default 3 s `pollMs`; the write lands on the third poll, ~9 s).
+It exists because `com.superlogical.terminal.write` has **no** `if: idle` guard, so waiting for the
+program's own `idle` report is the only protection against typing into a program that is still
+starting — and two polls is about one boot.
+
+**What a restart does.** The spec's intent is "a restart never re-sends", and for a block whose
+program took its prompt that is what happens: `initial_input` arrived with the creation, so the
+program is `working`, and the write never fires. But Rex reports **no delivery counter**, so an
+adapter lifetime that adopts a block cannot tell "delivered, now idle" from "never delivered, idle".
+The rule above therefore writes once to an adopted block that is (or stays) `idle` for the grace —
+the honest consequence is one possible duplicate prompt after a restart, never a dropped one. A
+program that finishes before the first poll of the new lifetime never receives a write.
+
+**`file` mode.** The rendered prompt is written to:
+
+```
+$ARGOS_HOME/rex/prompts/<runId>.<stepId>.<attempt>.txt     # 0600, in a 0700 directory
+```
+
+and `promptArg` is appended to the argv **followed by the path as its own element**
+(`["--prompt-file", "/…/01ARZ3NDEKTSV4RRFFQ69G5FAV.build.1.txt"]`, never `--prompt-file=…`). The
+file is written atomically (a sibling temp file, `chmod` `0600`, then `rename`) so the program can
+never read a half-written prompt, and the mode is set explicitly because `writeFileSync`'s `mode`
+governs a new file only through the umask.
+
+The resolved path — never the text — is named in the attempt's `detail` (`prompt file <path>`) on
+the block's next poll. The file is removed by `collect`, which covers success, failure, an
+`invalid_output` retry, and the `step_timeout` collection. **A cancelled run never reaches
+`collect`** (the durable cancel path has no executor hook), so its file stays until the next launch's
+sweep: every launch removes `*.txt` files in `<home>/rex/prompts` older than 24 h, best effort, and
+a sweep failure never fails a launch. A `file`-mode agent with no `home` (a hand-built executor in a
+test) is refused with `step_failed` naming the agent, before any block is created.
+
+## Measured on `0.1.0-preview.25`
+
+Verified against a live server (`api_revision` 24). These are observations, not expectations, and
+they are the reason for three decisions in the adapter:
+
+- **`shell: ""` is required, never `"none"`.** With `"none"`, a command that exited `7` and
+  printed a `Last login:` banner reported `last_exit.exit_code = 0` — the exit code is lost, and the
+  banner lands in the screen an adopted attempt is read from. The adapter always sends the empty
+  string.
+- **`idempotency_key` does not deduplicate.** Two back-to-back identical `session.new_block` calls
+  with the same key created two blocks. The adapter still sends the attempt's request id (defence in
+  depth: a future server-side fix costs nothing and is not blocked by us) but **never relies on it**
+  — the label scan before every create is the only deduplication.
+- **`com.superlogical.terminal.write` has no `if: idle` guard.** It types whatever it is given into
+  the program's input verbatim, so the adapter gates the one fallback write on the program's own
+  status report (and the two-poll grace) rather than sending it eagerly.
+
+The verified wire contract, the security posture, and the limitations are recorded in Phase 6 of
+the Rex executor plan.

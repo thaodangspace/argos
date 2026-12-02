@@ -448,7 +448,8 @@ export async function buildRexRegistration(
   if (probe === undefined) return undefined;
   const catalog = RexCatalog.load(home);
   return {
-    executor: createRexStepExecutor({ port: client, catalog }),
+    // `home` is what a `file`-mode agent's prompt file lives under (`<home>/rex/prompts`, FR11).
+    executor: createRexStepExecutor({ port: client, catalog, home }),
     catalog,
     info: rexInfo(probe, catalog),
     close: () => client.close(),

@@ -33,16 +33,17 @@ const AGENTS = [
   { name: "claude", argv: ["claude", "--dangerously-skip-permissions"], input: "terminal" as const },
   {
     name: "filebot",
-    argv: ["filebot", "--prompt-file"],
+    // No `--prompt-file` here: the adapter appends `promptArg` and then the path (FR11).
+    argv: ["filebot"],
     input: "file" as const,
     promptArg: "--prompt-file",
   },
 ];
 
 /** The executor plus the catalog it resolves targets against, both over one fake port. */
-function subject(port: RexPort) {
+function subject(port: RexPort, home?: string) {
   const catalog = RexCatalog.fromAgents(AGENTS);
-  return { catalog, executor: createRexStepExecutor({ port, catalog }) };
+  return { catalog, executor: createRexStepExecutor({ port, catalog, ...(home === undefined ? {} : { home }) }) };
 }
 
 function launchInput(overrides: Partial<LaunchInput> = {}): LaunchInput {
@@ -276,14 +277,25 @@ describe("rex launch (FR13/FR14)", () => {
     expect(shared.destroyed).toEqual([]);
   });
 
-  it("sends no initial_input for a file-mode agent (Phase 5 delivers its prompt file)", async () => {
-    const port = new FakeRexPort();
-    const { executor } = subject(port);
-    await executor.launch(launchInput({ target: "rex/filebot", targets: ["rex/filebot"] }));
+  // The `file` mode is Phase 5's: the prompt goes to `<home>/rex/prompts/<ids>.txt` and the argv
+  // carries `promptArg` plus that path, so the block itself is created with no `initial_input`.
+  it("sends no initial_input for a file-mode agent, whose prompt is a file", async () => {
+    const home = mkdtempSync(join(tmpdir(), "argos-rex-prompts-"));
+    try {
+      const port = new FakeRexPort();
+      const { executor } = subject(port, home);
+      await executor.launch(launchInput({ target: "rex/filebot", targets: ["rex/filebot"] }));
 
-    const created = port.newBlocks[0];
-    expect(created?.options?.command).toEqual(["filebot", "--prompt-file"]);
-    expect(created?.options?.initial_input).toBeUndefined();
+      const created = port.newBlocks[0];
+      expect(created?.options?.command).toEqual([
+        "filebot",
+        "--prompt-file",
+        join(home, "rex", "prompts", "run-1.build.1.txt"),
+      ]);
+      expect(created?.options?.initial_input).toBeUndefined();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("adopts a labelled block before creating and never creates twice (FR14)", async () => {

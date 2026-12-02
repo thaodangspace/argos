@@ -48,7 +48,9 @@ const ALLOWED_RUNTIME_IMPORTS: readonly string[] = ["../errors.js"];
 const NODE_MODULE_PINS: Readonly<Record<string, readonly string[]>> = {
   "client.ts": ["node:crypto", "node:http", "node:https", "node:os", "node:path"],
   "catalog.ts": ["node:fs", "node:path"],
-  "agent-step.ts": [],
+  // Phase 5: `agent-step.ts` owns the `file`-mode prompt file (`<home>/rex/prompts`, 0600 in a 0700
+  // directory, swept after 24 h). No other module it loads touches the filesystem.
+  "agent-step.ts": ["node:fs", "node:path"],
 };
 
 function sourceFiles(directory: string): string[] {
@@ -199,8 +201,8 @@ describe("rex isolation (FR4)", () => {
   });
 
   it("pins the Node built-ins of every file that touches the system", () => {
-    // `client.ts` owns the socket, `catalog.ts` owns the agent directory; `agent-step.ts` is pure
-    // over the port, so it loads nothing but its own modules.
+    // `client.ts` owns the socket, `catalog.ts` owns the agent directory, and `agent-step.ts` owns
+    // the prompt file; each is pinned above so a new filesystem/socket call is a deliberate edit.
     const byFile: Record<string, string[]> = {};
     for (const file of rexFiles()) {
       const relative = file.slice(SRC.length + "/rex/".length);

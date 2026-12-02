@@ -15,6 +15,13 @@
  * the handover path (FR18) — is simulated. `forgetSession()` is the other loss: later calls answer
  * `session_not_found`, which is the session-reuse path, never the handover one.
  *
+ * Prompt delivery (FR11) is modelled by two per-block facts: `delivered` (true when the creation
+ * carried `initial_input`, or a `…terminal.write` arrived) and `turn` (how many times the program's
+ * report left `working`). Seeding a block with no `initial_input` and a `delivered` of `false` is
+ * exactly "the block exists but the program never received text", which is the only way a test can
+ * reach the adapter's fallback write; a `reportStatus(id, {state: "idle"})` then models the boot
+ * report that gates it.
+ *
  * A window is never created: {@link FakeRexPort.windows} exists so a test can assert it stays
  * empty (Argos only ever creates detached blocks, FR13).
  */
@@ -91,6 +98,10 @@ export interface FakeRexBlock {
   last_exit: { readonly exit_code: number; readonly error: string | null } | null;
   screen: string;
   closed: boolean;
+  /** FR11: true once the block's program has the prompt (`initial_input`, or a `write`). */
+  delivered: boolean;
+  /** FR16-ish: how many times the program's report left `working` (the `hc` fake's counter). */
+  turn: number;
 }
 
 function cloneOptions(options: RexBlockOptions | undefined): RexBlockOptions {
@@ -190,6 +201,7 @@ export class FakeRexPort implements RexPort {
     },
   ): void {
     const block = this.#requireBlock(blockId);
+    const previous = this.#rootStateOf(block);
     const record: RexProgramStatusRecord = {
       id: input.id ?? null,
       state: input.state,
@@ -202,6 +214,10 @@ export class FakeRexPort implements RexPort {
       updated_at: new Date(this.#now()).toISOString(),
     };
     block.records = [...block.records.filter((candidate) => candidate.id !== record.id), record];
+    // The root report turning away from `working` is one turn (the `hc` fake's rule).
+    if (record.id === null && previous === "working" && input.state !== "working") {
+      block.turn += 1;
+    }
   }
 
   /** The program exited (Rex' `last_exit`): `exitCode` plus an optional reason string. */
@@ -423,8 +439,9 @@ export class FakeRexPort implements RexPort {
   async write(sessionId: string, blockId: string, data: string): Promise<RexWriteResult> {
     this.#assertReachable();
     this.#throwInjected("write");
-    this.#requireBlock(blockId, sessionId);
+    const block = this.#requireBlock(blockId, sessionId);
     this.writes.push({ session_id: sessionId, block_id: blockId, data });
+    block.delivered = true;
     return { bytes_written: data.length };
   }
 
@@ -482,9 +499,17 @@ export class FakeRexPort implements RexPort {
       last_exit: null,
       screen: "",
       closed: false,
+      delivered: input.options.initial_input !== undefined,
+      turn: 0,
     };
     this.#blocks.set(block.block_id, block);
     return block;
+  }
+
+  /** The root record's state word, lower-cased, or `undefined` when there is no root record. */
+  #rootStateOf(block: FakeRexBlock): string | undefined {
+    const root = block.records.find((record) => record.id === null);
+    return root === undefined ? undefined : root.state.trim().toLowerCase();
   }
 
   #foregroundOf(block: FakeRexBlock): RexProcessInfo {
