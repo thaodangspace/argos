@@ -1502,9 +1502,9 @@ suite green.
 
 | Package | Version | Where | Why |
 |---|---|---|---|
-| `@earendil-works/pi-durable` | `1.5.2` | core | durable task host |
-| `@earendil-works/chord` | `1.5.2` | core | pinned alongside pi-durable |
-| `@earendil-works/pi-ai` | `1.5.2` | core | exact version pi-durable depends on |
+| `@earendil-works/pi-durable` | `1.7.0` | core | durable task host |
+| `@earendil-works/chord` | `1.7.0` | core | pinned alongside pi-durable |
+| `@earendil-works/pi-ai` | `1.7.0` | core | exact version pi-durable depends on |
 | `@getpaseo/client` | `0.15.4` | core | Paseo adapter / RPC client |
 | `croner` | `11.0.0` | core | cron next-fire calculator; it never arms its own timer |
 | `typescript` | `7.0.2` | root dev | compiler |
@@ -1521,6 +1521,12 @@ suite green.
 | `tailwind-merge` | `3.7.2` | web dev | `cn()` half two, so a caller's class beats a variant's conflicting utility |
 | `tw-animate-css` | `1.4.0` | web dev | `animate-in`/`fade-in-0`/`zoom-in-95`, which the vendored dialog names |
 | `svelte-sonner` | `1.2.3` | web dev | the second escalation: `ui/sonner` behind `state/toasts.svelte.ts` |
+
+A transitive copy is not pinned and only ever moves inside its parent's range: `ws` is a peer of
+`@earendil-works/chord` (exact `8.21.0` in `1.5.2`, `^8.21.0` from `1.6.1`), so bumping the trio is
+what lets the lockfile carry a patched `ws` (2026-12-01's GHSA-37g9-w4hg-h9qr is `high`, and
+`npm audit --audit-level=high` gates CI and the release); run `npm update ws` after a bump if the
+installed copy is still the old one.
 
 ## Known limitations and deviations
 
