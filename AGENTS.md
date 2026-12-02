@@ -111,7 +111,7 @@ compose through. `tailwindcss` arrives through `@tailwindcss/vite` (the plugin r
 `sveltekit()`), and `src/app.css` is the whole stylesheet: exactly two `@import`s (`tailwindcss`,
 then `tw-animate-css`, whose `animate-in`/`zoom-in-95` the dialog names), one
 `@custom-variant dark (&:where(.dark, .dark *))`, and exactly one each of `:root` (shadcn's `stone`
-light block plus `--success`/`--warning` and sonner's three `--normal-*` surfaces), `.dark` (the
+light block plus `--success`/`--warning`/`--info` and sonner's three `--normal-*` surfaces), `.dark` (the
 dark block that swaps them), `@theme inline` (the `--color-*`/`--radius-*` aliases that turn the
 variables into utilities), and `@layer base` (the border/outline reset and the body paint). The
 tokens are the only palette and `.dark` swaps the variables, so a class name never changes with the
@@ -119,7 +119,7 @@ mode and `@theme inline` is what makes `.dark` reach every utility. `src/app.htm
 attribute: `class="dark"` is the colour mode and the only thing `applyTheme` writes (the store is
 `lib/state/theme.svelte.ts`). A tone becomes a class only through the
 literal records in `lib/ui/tone.ts` (`TONE_TEXT`/`TONE_BG`/`TONE_BG_SOFT`/`TONE_BORDER`/`TONE_FILL`
-plus `toneClass`, all semantic tokens — `text-muted-foreground`, `bg-primary/15`, `bg-success`,
+plus `toneClass`, all semantic tokens — `text-muted-foreground`, `bg-info/15`, `bg-success`,
 `border-destructive/40`, `fill-warning` — so one class serves both modes), and `data-tone` is the
 test-facing contract: a `tone-{tone}` interpolation reaches the DOM in jsdom and is invisible to
 Tailwind's scanner, so the class would be missing only in the production build. `lib/style-guard.test.ts`

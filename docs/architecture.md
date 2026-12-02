@@ -551,7 +551,7 @@ answers `404`.
   `cn()` (`clsx` + `tailwind-merge`). `packages/web/src/app.css` is the only stylesheet and holds
   exactly two `@import`s (`tailwindcss`, then `tw-animate-css` for the transitions the dialog names),
   one `@custom-variant dark (&:where(.dark, .dark *))`, and exactly one each of `:root` (shadcn's
-  `stone` light block, `--success`/`--warning`, and sonner's three `--normal-*` surfaces), `.dark`
+  `stone` light block, `--success`/`--warning`/`--info`, and sonner's three `--normal-*` surfaces), `.dark`
   (the block that swaps those variables), `@theme inline` (the `--color-*`/`--radius-*` aliases that
   make the variables utilities), and `@layer base` (the border/outline reset and the body paint) —
   counted, not merely listed, so a fifth block or a second `:root` is an offence. The tokens are the
@@ -559,7 +559,7 @@ answers `404`.
   variant is what makes the in-app toggle win over the operating system. `src/app.html` carries one
   attribute, `class="dark"`, which is the colour mode and the only thing `applyTheme` writes. A
   tone becomes a class only through the literal records in `lib/ui/tone.ts` (semantic tokens —
-  `text-muted-foreground`, `bg-primary/15`, `bg-success`, `border-destructive/40`, `fill-warning` —
+  `text-muted-foreground`, `bg-info/15`, `bg-success`, `border-destructive/40`, `fill-warning` —
   so one class serves both modes), and `data-tone` is the test-facing contract: an interpolated
   `tone-{tone}` is invisible to Tailwind's scanner and would be missing only in the production
   build. `lib/style-guard.test.ts` keeps all of that closed (no `<style>`, no `style=`/`style:`, no

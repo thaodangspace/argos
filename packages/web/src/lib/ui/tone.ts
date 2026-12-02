@@ -3,10 +3,12 @@
  * these, never through interpolation: Tailwind's scanner cannot see `bg-{tone}`, so the class would
  * be missing in the production build and in no test.
  *
- * Every value is a **semantic token** from `src/app.css` (`--primary`, `--success`, `--warning`,
- * `--destructive`, `--muted`, `--muted-foreground`, `--border`) aliased into `@theme inline`, so one
- * class serves both modes: `.dark` swaps the variables, never the class name. Nothing here names a
- * palette step, which is what lets a status read the same in light and dark.
+ * Every value is a **semantic token** from `src/app.css` (`--success`, `--warning`,
+ * `--destructive`, `--info`, `--muted`, `--muted-foreground`, `--border`) aliased into `@theme inline`,
+ * so one class serves both modes: `.dark` swaps the variables, never the class name. Nothing here
+ * names a palette step, which is what lets a status read the same in light and dark. The `accent`
+ * tone (a running run/step) is `--info` and not `--primary`: stone's primary is the page ink, so a
+ * "Running" badge would read as another neutral.
  */
 
 import type { StatusTone } from "@thaodangspace/argos-core/view";
@@ -22,7 +24,7 @@ const TONES = [
 /** Label/glyph colour: the tone's text on `--background`, `--card`, or its own quiet background. */
 export const TONE_TEXT: Readonly<Record<StatusTone, string>> = {
   neutral: "text-muted-foreground",
-  accent: "text-primary",
+  accent: "text-info",
   success: "text-success",
   warning: "text-warning",
   danger: "text-destructive",
@@ -34,7 +36,7 @@ export const TONE_TEXT: Readonly<Record<StatusTone, string>> = {
  */
 export const TONE_BG: Readonly<Record<StatusTone, string>> = {
   neutral: "bg-muted-foreground/50",
-  accent: "bg-primary",
+  accent: "bg-info",
   success: "bg-success",
   warning: "bg-warning",
   danger: "bg-destructive",
@@ -43,7 +45,7 @@ export const TONE_BG: Readonly<Record<StatusTone, string>> = {
 /** Quiet background: badges, chips, and callouts. Pairs with `TONE_TEXT`, which is AA on every tint. */
 export const TONE_BG_SOFT: Readonly<Record<StatusTone, string>> = {
   neutral: "bg-muted",
-  accent: "bg-primary/15",
+  accent: "bg-info/15",
   success: "bg-success/15",
   warning: "bg-warning/15",
   danger: "bg-destructive/15",
@@ -52,7 +54,7 @@ export const TONE_BG_SOFT: Readonly<Record<StatusTone, string>> = {
 /** Border: a card or callout that has to read as its tone without shouting. */
 export const TONE_BORDER: Readonly<Record<StatusTone, string>> = {
   neutral: "border-border",
-  accent: "border-primary/40",
+  accent: "border-info/40",
   success: "border-success/40",
   warning: "border-warning/40",
   danger: "border-destructive/40",
@@ -61,7 +63,7 @@ export const TONE_BORDER: Readonly<Record<StatusTone, string>> = {
 /** SVG fill: the graph's nodes and markers (a `<marker>` path does not inherit `fill`). */
 export const TONE_FILL: Readonly<Record<StatusTone, string>> = {
   neutral: "fill-muted-foreground",
-  accent: "fill-primary",
+  accent: "fill-info",
   success: "fill-success",
   warning: "fill-warning",
   danger: "fill-destructive",
