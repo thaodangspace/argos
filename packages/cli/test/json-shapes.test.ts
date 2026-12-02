@@ -6,7 +6,7 @@
  * Update the goldens deliberately with `UPDATE_GOLDEN=1 npx vitest run --project cli`.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -1182,6 +1182,82 @@ describe("argos schedule (FR10.2)", () => {
     expect(await runCli(["schedule", "show", SCHEDULE_ID], captured.io)).toBe(0);
     expect(captured.stdout()).toContain("inputs    issue");
     expect(captured.stdout()).not.toContain("42");
+  });
+});
+
+describe("argos rex agents (FR9\u2013FR12)", () => {
+  const home = (): string => current().home.home;
+
+  /** Volatile values only: the temp home, and the Node that stands in for an agent program. */
+  function scrub(value: unknown): unknown {
+    return scrubVolatile(value, { home: home(), node: process.execPath });
+  }
+
+  /** Every `it` gets a fresh home, so the ones that read or remove an agent install it first. */
+  async function addClaude(): Promise<void> {
+    const result = await invoke([
+      "rex", "agents", "add", "claude", "--argv", JSON.stringify([process.execPath, "--version"]),
+      "--json",
+    ]);
+    if (result.code !== 0) throw new Error(result.stderr);
+  }
+
+  it("argos rex agents add --json", async () => {
+    const before = current().stub.requests.length;
+    const result = await invoke([
+      "rex",
+      "agents",
+      "add",
+      "claude",
+      "--argv",
+      JSON.stringify([process.execPath, "--version"]),
+      "--json",
+    ]);
+    expect(result.code).toBe(0);
+    expectGolden("rex-agents-add.json", scrub(result.json));
+    // The command is offline: no socket, no server, no SQLite — only the one file.
+    expect(current().stub.requests.length).toBe(before);
+    const file = join(home(), "rex", "agents", "claude.json");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+      argv: [process.execPath, "--version"],
+      input: "terminal",
+    });
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("argos rex agents ls --json, empty and with a broken definition", async () => {
+    const empty = await invoke(["rex", "agents", "ls", "--json"]);
+    expect(empty.code).toBe(0);
+    expectGolden("rex-agents-ls-empty.json", scrub(empty.json));
+
+    await addClaude();
+    // A definition the catalog refuses is reported beside the readable ones, never fatally.
+    writeFileSync(
+      join(home(), "rex", "agents", "broken.json"),
+      JSON.stringify({ argv: [process.execPath], cwd: "relative/dir" }),
+    );
+    const listed = await invoke(["rex", "agents", "ls", "--json"]);
+    expect(listed.code).toBe(0);
+    expectGolden("rex-agents-ls.json", scrub(listed.json));
+
+    const human = capture();
+    expect(await runCli(["rex", "agents", "ls"], human.io)).toBe(0);
+    expect(human.stdout()).toContain("broken  invalid  cwd: ");
+  });
+
+  it("argos rex agents rm --json", async () => {
+    await addClaude();
+    const result = await invoke(["rex", "agents", "rm", "claude", "--json"]);
+    expect(result.code).toBe(0);
+    expectGolden("rex-agents-rm.json", scrub(result.json));
+    expect(existsSync(join(home(), "rex", "agents", "claude.json"))).toBe(false);
+
+    // An unknown name is a refusal (2), and a `--json` refusal keeps the RPC error shape.
+    const unknown = await invoke(["rex", "agents", "rm", "claude", "--json"]);
+    expect(unknown.code).toBe(2);
+    expect(unknown.json).toEqual({
+      error: { code: "agent_unknown", message: expect.stringContaining("claude.json") },
+    });
   });
 });
 

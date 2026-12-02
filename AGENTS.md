@@ -38,11 +38,19 @@ normalization) that `rpc/contracts.ts` imports, so the CLI and the web UI bundle
 nor a timer.
 
 `packages/core/src/executor/` is the Node-free executor model (`model.ts`: `EXECUTOR_IDS` in
-registry order — `hc` first, then `paseo` — `PREFERRED_EXECUTOR_ID` (`hc`, the substrate a server
+registry order — `hc` first, then `rex`, then `paseo` — `PREFERRED_EXECUTOR_ID` (`hc`, the substrate a server
 starts runs on), `DEFAULT_EXECUTOR_ID` (`paseo`, the legacy id a run record may omit),
 one normalizer accepting `herdr`/`herdr-core`, `DEFAULT_EXECUTOR_CAPABILITIES`, and
 the `ExecutorInfo` schema) plus the shared structured-result parser (`output.ts`: schema
 compilation and `parseStepResult`), which both adapters use.
+
+**Rex has no template roster, so Argos keeps the argv.** `packages/core/src/rex/catalog.ts` reads
+`$ARGOS_HOME/rex/agents/<name>.json` (`{argv, cwd?, input, promptArg?}`, strict) into the
+`rex/<name>` targets the host's existing `missingTargets` check refuses as `model_unavailable`; the
+directory is an operator-owned registry, written offline by `argos rex agents add|ls|rm`
+(`packages/cli/src/commands/rex-agents.ts`, which restates the schema because the CLI may not import
+the adapter — `packages/cli/test/rex-agents.test.ts` is the parity test) and read once at
+`argos serve` start.
 
 `packages/core/src/view/` is the shared, DOM-free UI projection (`@thaodangspace/argos-core/view`):
 status labels/tones/glyphs, filters, `sortRuns`/`pendingGates`, `runView`/`groupRuns`/`panelView`,
@@ -1299,6 +1307,7 @@ commit that creates the run task, including after-task children and retry clones
 | `argos hc templates install [pack …] [--from <dir>] [--link] [--force] [--dry-run] [--dir <path>] [--json]` | the `list` shape plus `{manifest, dryRun, unchanged, writes: string[], links: [{path,target}], warnings: string[]}` | 0, 1 usage, 2 refusal |
 | `argos hc templates uninstall <pack …> [--prune] [--dry-run] [--dir <path>] [--json]` | `{dir, packs, manifest, dryRun, unchanged, removed: string[], kept: [{path,reason}]}` | 0, 1 usage, 2 refusal |
 | `argos hc templates verify [--require-server] [--dir <path>] [--json]` | `{dir, server:{reachable, templates: string[] \| null}, packs:[{name, version, templates:[{name,file,present,executable,hashMatches,inServer:boolean\|null,status,messages}]}], ok, warnings, errors}` | 0 (warnings-only included), 1 usage or a broken install, 2 refusal, 3 only with `--require-server` |
+| `argos rex agents add <name> --argv '<json array>' [--cwd <dir>] [--input terminal\|file] [--prompt-arg <arg>] [--force] [--dry-run] [--home <dir>] [--json]`, `ls [--home <dir>] [--json]`, `rm <name> [--dry-run] [--home <dir>] [--json]` | `add`: `{home, path, dryRun, agent}`; `ls`: `{home, agents:[{name, argv, cwd?, input, promptArg?, executable, source}]}` (a definition that cannot be read carries `file` + `error` instead of `argv`); `rm`: `{home, name, path, dryRun, removed}` | 0, 1 usage, 2 refusal (`agent_exists`, `agent_invalid`, `agent_unknown`) |
 | `argos serve [--port] [--home] [--default-executor <id>]` | `{port, home, pid}` | 0 |
 | `argos doctor [--home] [--port]` | `DoctorReport` | 0 (report), 1 old Node |
 
