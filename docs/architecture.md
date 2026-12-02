@@ -229,8 +229,12 @@ the only wall clock. A thrown `paseo_unreachable`/`executor_unreachable` parks t
 every other throw settles the attempt. On settle the receipt's bounded, numbers-only
 `continues: [{n, at}]` becomes one `continue` history event per entry (`detail = "outage -> <n>"`,
 `at` = the send's own instant) in the run task's commit, and the engine stores the count as
-`AttemptRecord.continues`. The prompt is a constant: it is never interpolated, never stored in the
-record, checkpoint, history, receipt, or a log, and never crosses RPC. A substrate without a
+`AttemptRecord.continues`. That count is the read model's: `argos status --json` publishes it as
+`StepAttemptSummary.continues` (absent when zero), the shared step log renders one `Continues: <n>`
+line inside the attempt's block — so "Copy step log" carries it and the web UI shows it without a
+change — and `argos status` appends `(n continues)` to the step line. The prompt is a constant: it
+is never interpolated, never stored in the record, checkpoint, history, receipt, or a log, and never
+crosses RPC. A substrate without a
 `continue` method refuses the policy `executor_unavailable` **before any task, index entry, or
 worktree** (start, fork, retry, and after-task child, so a schedule's dry check inherits it), and a
 spent budget or absent `continueReason` falls back to the retry/`step_failed` path above.
@@ -653,7 +657,10 @@ same posture as `argos worktree gc`.
 Argos is a **single-user, local** tool. It does not sandbox the work it starts: a playbook's scripts
 and agents run as the local user, with that user's files, environment, and credentials (whatever
 the env rules below allow). The security model is therefore about *who can ask Argos to run
-something*, not about containing what the run does.
+something*, not about containing what the run does. A `continue` re-delivers a **constant** string
+into a live session: it is never interpolated with an input, an environment value, a token, or a
+worktree path, and no prompt is ever stored — not in the run record, the checkpoint, the history, an
+error message, or a log.
 
 ### Threat model
 

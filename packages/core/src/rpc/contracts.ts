@@ -571,6 +571,12 @@ export const StepAttemptSummarySchema = z.strictObject({
   streams: z
     .strictObject({ stdout: z.string().optional(), stderr: z.string().optional() })
     .optional(),
+  /**
+   * FR30: how many times this attempt continued its own agent session after a provider outage
+   * (`AttemptRecord.continues`). Present only when greater than zero, so an attempt that never
+   * continued keeps today's bytes; optional and additive, so an older body still parses.
+   */
+  continues: z.number().int().min(1).optional(),
 });
 export type StepAttemptSummary = z.infer<typeof StepAttemptSummarySchema>;
 

@@ -24,6 +24,13 @@
  *   the release file exists. Used to hold a run mid-step for the kill/restart scenario.
  * - `ARGOS_FAKE_PASEO_RELEASE_FILE=<path>` — the file whose appearance releases the blocked step
  *   (checked on every status poll; the E2E playbook polls every 50 ms).
+ * - `ARGOS_FAKE_PASEO_OUTAGE_STEP=<stepId>` — that step's agent reports one provider outage
+ *   (`continueReason: "outage"`, with usage) before succeeding. Used to exercise a
+ *   `continue: { max }` step end to end without a real daemon.
+ * - `ARGOS_FAKE_PASEO_OUTAGE_TIMES=<n>` — how many outages the named step reports (default 1).
+ *
+ * A `continue` send is recorded in a bounded, ids/numbers-only ledger inside `fake-paseo.json`
+ * (`sends`); it never creates an agent and never stores the prompt text.
  *
  * It is intentionally shipped on `@thaodangspace/argos-core/paseo` (no SDK import) so both the CLI and the
  * Phase 10 E2E can share one fake instead of growing two divergent ones.
@@ -35,6 +42,7 @@ import { join } from "node:path";
 import type {
   AgentLaunch,
   AgentStatusInput,
+  ContinueInput,
   LaunchInput,
   StepAgentStatus,
   StepExecutor,
@@ -67,7 +75,31 @@ export interface FakeStepExecutorOptions {
   readonly blockStep?: string;
   /** Release file override (default `ARGOS_FAKE_PASEO_RELEASE_FILE`). */
   readonly releaseFile?: string;
+  /** Outage step override (default `ARGOS_FAKE_PASEO_OUTAGE_STEP`). */
+  readonly outageStep?: string;
+  /** Outage count override (default `ARGOS_FAKE_PASEO_OUTAGE_TIMES`, else 1). */
+  readonly outageTimes?: number;
 }
+
+/**
+ * One continue send as `fake-paseo.json` records it. Ids and numbers only: the prompt text is a
+ * constant the adapter owns and is never stored, and neither is anything it could carry.
+ */
+export interface FakePaseoSend {
+  readonly requestId: string;
+  readonly agentId: string;
+  readonly stepId: string;
+  /** 1-based send index within the agent: one entry per send, in order. */
+  readonly n: number;
+  readonly at: number;
+  readonly pid: number;
+}
+
+/**
+ * How many send entries `fake-paseo.json` keeps (the newest win). It bounds a long E2E's snapshot;
+ * a test that ever needs more sends than this is welcome to raise it deliberately.
+ */
+export const FAKE_PASEO_SEND_LIMIT = 100;
 
 /** File names inside the state directory; exported so tests can assert the layout. */
 export const FAKE_PASEO_STATE_FILE = "fake-paseo.json";
@@ -75,6 +107,10 @@ export const FAKE_PASEO_LAUNCHES_FILE = "fake-paseo-launches.jsonl";
 
 interface MutableAgent extends FakePaseoAgent {
   polls: number;
+  /** Continue sends this agent received (in memory; the persisted proof is the `sends` ledger). */
+  sends: number;
+  /** Polls since the latest send; one `running` poll must precede the next scripted outage. */
+  pollsAfterSend: number;
 }
 
 function isAgentRecord(value: unknown): value is FakePaseoAgent {
@@ -107,6 +143,21 @@ function readLedger(file: string): FakePaseoAgent[] {
   return result;
 }
 
+function isSendRecord(value: unknown): value is FakePaseoSend {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Partial<FakePaseoSend>;
+  return (
+    typeof record.requestId === "string" &&
+    typeof record.agentId === "string" &&
+    typeof record.stepId === "string" &&
+    typeof record.n === "number" &&
+    Number.isInteger(record.n) &&
+    record.n >= 1 &&
+    typeof record.at === "number" &&
+    typeof record.pid === "number"
+  );
+}
+
 /**
  * The file-backed agent registry. The JSONL ledger is authoritative (append-only, survives a
  * `SIGKILL`); `fake-paseo.json` is rewritten atomically as a readable snapshot.
@@ -118,13 +169,14 @@ function createFileState(directory: string) {
 
   const byRequest = new Map<string, MutableAgent>();
   const byAgent = new Map<string, MutableAgent>();
+  const sends: FakePaseoSend[] = [];
   let nextId = 1;
   let loaded = false;
 
   const register = (record: FakePaseoAgent): MutableAgent => {
     const existing = byRequest.get(record.requestId);
     if (existing !== undefined) return existing;
-    const agent: MutableAgent = { ...record, polls: 0 };
+    const agent: MutableAgent = { ...record, polls: 0, sends: 0, pollsAfterSend: 0 };
     byRequest.set(agent.requestId, agent);
     byAgent.set(agent.agentId, agent);
     const numeric = Number.parseInt(agent.agentId.replace(/^fake-agent-/, ""), 10);
@@ -141,9 +193,13 @@ function createFileState(directory: string) {
         const parsed = JSON.parse(readFileSync(stateFile, "utf8")) as {
           nextId?: unknown;
           agents?: unknown;
+          sends?: unknown;
         };
         if (Array.isArray(parsed.agents)) {
           for (const record of parsed.agents) if (isAgentRecord(record)) register(record);
+        }
+        if (Array.isArray(parsed.sends)) {
+          for (const record of parsed.sends) if (isSendRecord(record)) sends.push(record);
         }
         if (typeof parsed.nextId === "number" && Number.isInteger(parsed.nextId)) {
           nextId = Math.max(nextId, parsed.nextId);
@@ -158,7 +214,7 @@ function createFileState(directory: string) {
     const temporary = `${stateFile}.${process.pid}.tmp`;
     writeFileSync(
       temporary,
-      `${JSON.stringify({ version: 1, nextId, agents: [...byRequest.values()] }, null, 2)}\n`,
+      `${JSON.stringify({ version: 1, nextId, agents: [...byRequest.values()], sends }, null, 2)}\n`,
       { mode: 0o600 },
     );
     renameSync(temporary, stateFile);
@@ -191,6 +247,14 @@ function createFileState(directory: string) {
       snapshot();
       return agent;
     },
+    recordSend(entry: FakePaseoSend): void {
+      load();
+      sends.push(entry);
+      if (sends.length > FAKE_PASEO_SEND_LIMIT) {
+        sends.splice(0, sends.length - FAKE_PASEO_SEND_LIMIT);
+      }
+      snapshot();
+    },
   };
 }
 
@@ -200,28 +264,97 @@ export function createFakeStepExecutor(options: FakeStepExecutorOptions = {}): S
   const env = options.env ?? process.env;
   const blockStep = options.blockStep ?? env["ARGOS_FAKE_PASEO_BLOCK_STEP"];
   const releaseFile = options.releaseFile ?? env["ARGOS_FAKE_PASEO_RELEASE_FILE"];
+  const outageStep = options.outageStep ?? env["ARGOS_FAKE_PASEO_OUTAGE_STEP"];
+  const configuredOutages =
+    options.outageTimes ?? Number.parseInt(env["ARGOS_FAKE_PASEO_OUTAGE_TIMES"] ?? "1", 10);
+  // A malformed or negative knob means the default; 0 disables the scripted outage.
+  const outageTimes =
+    Number.isInteger(configuredOutages) && configuredOutages >= 0 ? configuredOutages : 1;
   const state = options.statePath === undefined ? undefined : createFileState(options.statePath);
   const memory = new Map<string, MutableAgent>();
+  const sends: FakePaseoSend[] = [];
   let nextId = 1;
 
   const adopt = (requestId: string): MutableAgent | undefined =>
     state === undefined ? memory.get(requestId) : state.find(requestId);
 
+  const agentOf = (input: AgentStatusInput): MutableAgent | undefined =>
+    state === undefined
+      ? memory.get(input.requestId)
+      : (state.find(input.requestId) ?? state.findByAgentId(input.agentId));
+
+  /** The deterministic success a fake turn reports (never a transcript, never an output). */
+  const outcomeOf = (input: AgentStatusInput): string =>
+    input.outcomes.includes("success") ? "success" : (input.outcomes[0] ?? "success");
+  const success = (input: AgentStatusInput, withUsage: boolean): StepAgentStatus => ({
+    state: "done",
+    outcome: outcomeOf(input),
+    ...(withUsage ? { usage: { inputTokens: 1_500, outputTokens: 900 } } : {}),
+  });
+
+  /**
+   * The test-only scripted outage: the named step's agent reports `continueReason: "outage"` (with
+   * usage, as the adapter's predicate requires) once per turn until the knob's count is spent, and
+   * one `running` poll follows each send so the durable protocol observes the send land before it
+   * may continue again. Never reached by a production path.
+   */
+  const scripted = (agent: MutableAgent, input: AgentStatusInput): StepAgentStatus | undefined => {
+    if (outageStep === undefined || agent.stepId !== outageStep || outageTimes === 0) {
+      return undefined;
+    }
+    if (agent.sends > 0) agent.pollsAfterSend += 1;
+    if (agent.sends >= outageTimes) return success(input, true);
+    if (agent.sends === 0) {
+      return {
+        state: "done",
+        errorCode: "step_failed",
+        usage: { inputTokens: 1_200, outputTokens: 640 },
+        continueReason: "outage",
+      };
+    }
+    if (agent.pollsAfterSend < 2) return { state: "running" };
+    return {
+      state: "done",
+      errorCode: "step_failed",
+      usage: { inputTokens: 1_200, outputTokens: 640 },
+      continueReason: "outage",
+    };
+  };
+
+  const recordSend = (agent: MutableAgent): void => {
+    agent.sends += 1;
+    agent.pollsAfterSend = 0;
+    const entry: FakePaseoSend = {
+      requestId: agent.requestId,
+      agentId: agent.agentId,
+      stepId: agent.stepId,
+      n: agent.sends,
+      at: Date.now(),
+      pid: process.pid,
+    };
+    if (state !== undefined) {
+      state.recordSend(entry);
+      return;
+    }
+    sends.push(entry);
+    if (sends.length > FAKE_PASEO_SEND_LIMIT) {
+      sends.splice(0, sends.length - FAKE_PASEO_SEND_LIMIT);
+    }
+  };
+
   const statusOf = (input: AgentStatusInput): StepAgentStatus => {
-    const agent =
-      state === undefined
-        ? memory.get(input.requestId)
-        : (state.find(input.requestId) ?? state.findByAgentId(input.agentId));
+    const agent = agentOf(input);
     if (agent === undefined) return { state: "running" };
     // Test-only hold: an agent of the named step stays running until the release file appears.
     // Checked on every poll, so the playbook's `poll_ms` controls the pacing.
     if (blockStep !== undefined && agent.stepId === blockStep) {
       if (releaseFile === undefined || !existsSync(releaseFile)) return { state: "running" };
     }
+    const outage = scripted(agent, input);
+    if (outage !== undefined) return outage;
     agent.polls += 1;
     if (agent.polls < completeAfterPolls) return { state: "running" };
-    const outcome = input.outcomes.includes("success") ? "success" : (input.outcomes[0] ?? "success");
-    return { state: "done", outcome };
+    return success(input, false);
   };
 
   return {
@@ -244,6 +377,8 @@ export function createFakeStepExecutor(options: FakeStepExecutorOptions = {}): S
         at: Date.now(),
         pid: process.pid,
         polls: 0,
+        sends: 0,
+        pollsAfterSend: 0,
       };
       nextId += 1;
       memory.set(input.requestId, agent);
@@ -252,6 +387,17 @@ export function createFakeStepExecutor(options: FakeStepExecutorOptions = {}): S
 
     async status(input: AgentStatusInput): Promise<StepAgentStatus> {
       return statusOf(input);
+    },
+
+    /**
+     * FR20/FR24: re-enter the **same** agent after a scripted outage. The fake never creates an
+     * agent here (so the E2E's "one creation per step" claim still holds) and never stores the
+     * prompt text — only the ids, the send index, and the instant reach `fake-paseo.json`.
+     */
+    async continue(input: ContinueInput): Promise<void> {
+      const agent = agentOf(input);
+      if (agent === undefined) throw new Error(`fake paseo: no agent ${input.agentId} to continue`);
+      recordSend(agent);
     },
   };
 }

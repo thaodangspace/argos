@@ -33,6 +33,12 @@
  * fake, so the startup line names `rex` and `paseo` (the default, because the preferred `hc` adapter
  * is not registered) and never `hc`.
  *
+ * Scenario H is the continue-in-the-same-agent proof (`ARGOS_FAKE_PASEO_OUTAGE_STEP`): a one-step
+ * playbook with `continue: { max: 2 }` whose fake agent reports one outage and then succeeds. The
+ * assertions are the ones that make the feature's claim literal: **one** creation for the step (a
+ * continue never launches), one send in `fake-paseo.json`, one `continue` history event, and one
+ * attempt carrying `continues: 1`.
+ *
  * These tests spawn real processes and are deliberately **not** part of `npm test`; run them
  * with `npm run test:e2e` (which builds first).
  */
@@ -67,6 +73,7 @@ const distIndex = join(cliRoot, "dist", "index.js");
 const LEDGER = "fake-paseo-launches.jsonl";
 const HC_LEDGER = "fake-hc-launches.jsonl";
 const REX_LEDGER = "fake-rex-launches.jsonl";
+const FAKE_PASEO_STATE = "fake-paseo.json";
 
 interface LedgerLine {
   readonly requestId: string;
@@ -97,6 +104,22 @@ interface RexLedgerLine {
   readonly requestId: string;
   readonly at: number;
   readonly pid: number;
+}
+
+/** One continue send the fake Paseo executor recorded (`sends` in `fake-paseo.json`). */
+interface FakePaseoSendLine {
+  readonly requestId: string;
+  readonly agentId: string;
+  readonly stepId: string;
+  readonly n: number;
+  readonly at: number;
+  readonly pid: number;
+}
+
+/** The readable fake Paseo snapshot: agents plus the bounded send ledger. */
+interface FakePaseoState {
+  readonly agents?: readonly LedgerLine[];
+  readonly sends?: readonly FakePaseoSendLine[];
 }
 
 interface ChildResult {
@@ -303,6 +326,20 @@ function writePlaybook(repo: string, name: string, yaml: string): void {
 }
 
 /**
+ * Read the fake Paseo snapshot (`fake-paseo.json`). Scenario H asserts its bounded `sends` ledger:
+ * one entry per continue, ids and numbers only (the prompt text is never persisted).
+ */
+function readFakePaseoState(home: string): FakePaseoState {
+  const file = join(home, FAKE_PASEO_STATE);
+  if (!existsSync(file)) return {};
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as FakePaseoState;
+  } catch {
+    return {};
+  }
+}
+
+/**
  * Every path under `root`, with a file's text (directories get a `dir` entry), so a test can assert
  * "nothing was written" by comparing two snapshots instead of naming each file it expects.
  */
@@ -430,6 +467,21 @@ const SCHEDULED = [
   "  - id: only",
   '    prompt: "Run the scheduled work"',
   "    poll_ms: 50",
+  "",
+].join("\n");
+
+/**
+ * One agent step that opts into continuing its own session (`continue: { max: 2 }`). The fake
+ * reports one outage first (`ARGOS_FAKE_PASEO_OUTAGE_STEP=only`) and succeeds on the poll after the
+ * send, so the run exercises the durable continue protocol end to end without a daemon.
+ */
+const CONTINUED = [
+  "title: Continue in the same agent",
+  "steps:",
+  "  - id: only",
+  '    prompt: "Continue the work"',
+  "    poll_ms: 50",
+  "    continue: { max: 2 }",
   "",
 ].join("\n");
 
@@ -1277,6 +1329,75 @@ describe("durability across a real SIGKILL (D17)", () => {
 
       console.info(
         `[e2e] F dry run: writes=${plan.writes.length} dir=${plan.dir} files-on-disk=${Object.keys(before).length}`,
+      );
+    },
+    120_000,
+  );
+
+  it(
+    "continues the same fake agent after one outage without creating a second one",
+    async () => {
+      expect(existsSync(distIndex), "run `npm run build` before the E2E suite").toBe(true);
+
+      const home = tempDir("argos-e2e-continue-home-");
+      const repo = tempDir("argos-e2e-continue-repo-");
+      writePlaybook(repo, "continued", CONTINUED);
+      // The named step's fake agent reports one outage first, then succeeds after the send.
+      const fakeEnv = { ARGOS_FAKE_PASEO_OUTAGE_STEP: "only" };
+
+      const first = await startServe(home, fakeEnv);
+      const firstPid = first.child.pid;
+      expect(firstPid).toBeTypeOf("number");
+
+      const started = await cliJson<{ runId: string; taskId: string }>(
+        ["run", "continued", "--cwd", repo],
+        clientEnv(home, first.port),
+      );
+
+      const done = await waitForStatus(
+        home,
+        first.port,
+        started.runId,
+        (detail) => detail.status === "completed" || detail.status === "failed",
+        "the continued run to finish",
+      );
+      expect(done.status, JSON.stringify(done.steps)).toBe("completed");
+      expect(done.id).toBe(started.runId);
+
+      // One attempt, one dispatch: a continue is not a retry and never changes the request id.
+      const step = done.steps.find((entry) => entry.id === "only");
+      expect(step?.status).toBe("completed");
+      expect(step?.attemptCount).toBe(1);
+      expect(step?.attempts).toHaveLength(1);
+      expect(step?.attempts[0]?.continues).toBe(1);
+
+      // The one continue event, with its own instant and the bounded reason line.
+      const continues = done.history.filter((event) => event.type === "continue");
+      expect(continues).toHaveLength(1);
+      expect(continues[0]).toMatchObject({ stepId: "only", detail: "outage -> 1" });
+
+      // A continue re-enters the same agent: exactly one creation for the step, in this lifetime.
+      const ledger = readLedger(home);
+      expect(ledger).toHaveLength(1);
+      expect(ledger[0]?.stepId).toBe("only");
+      expect(ledger[0]?.requestId).toBe(`argos:${started.runId}:only:1`);
+      expect(ledger[0]?.pid).toBe(firstPid);
+
+      // …and exactly one send, recorded in the bounded, ids-only ledger inside the snapshot.
+      const fakeState = readFakePaseoState(home);
+      expect(fakeState.sends).toHaveLength(1);
+      expect(fakeState.sends?.[0]).toMatchObject({
+        requestId: `argos:${started.runId}:only:1`,
+        agentId: ledger[0]?.agentId,
+        stepId: "only",
+        n: 1,
+        pid: firstPid,
+      });
+      // The prompt text is a constant the adapter owns; the fake never persists it.
+      expect(JSON.stringify(fakeState.sends)).not.toContain("Continue from where you stopped");
+
+      console.info(
+        `[e2e] H status=${done.status} attempts=${step?.attempts.length ?? 0} continues=${step?.attempts[0]?.continues ?? 0} sends=${fakeState.sends?.length ?? 0} ledger=${ledger.length}`,
       );
     },
     120_000,

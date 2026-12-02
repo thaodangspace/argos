@@ -2,10 +2,10 @@
  * The step log, built only from the `RunDetail` projection (spec FR6, FR10).
  *
  * Agent transcripts are never stored by Argos, so a step's log is its history events, its attempts
- * (target, duration, usage, outcome, the reason line, and the bounded stdout/stderr tails), its
- * **declared** outputs, its outcome/error, and the gates opened for it. One implementation serves
- * the web UI and the CLI's read model so adding a history event stays a two-edit change (the event
- * list and this switch).
+ * (target, duration, usage, the continue count, outcome, the reason line, and the bounded
+ * stdout/stderr tails), its **declared** outputs, its outcome/error, and the gates opened for it.
+ * One implementation serves the web UI and the CLI's read model so adding a history event stays a
+ * two-edit change (the event list and this switch).
  */
 
 import type {
@@ -42,6 +42,11 @@ export interface StepAttemptView {
    * first when it was cut. Never an agent prompt, a transcript, or an hc terminal text.
    */
   readonly streams?: StepDetailSummary["attempts"][number]["streams"];
+  /**
+   * FR30: how many times this attempt continued its own agent session after a provider outage.
+   * Present only when greater than zero; absent renders nothing new.
+   */
+  readonly continues?: number;
   readonly usageLabel: string | null;
   readonly running: boolean;
 }
@@ -205,6 +210,7 @@ export function attemptViews(
       ...(attempt.detail === undefined ? {} : { detail: attempt.detail }),
       ...(attempt.exitCode === undefined ? {} : { exitCode: attempt.exitCode }),
       ...(attempt.streams === undefined ? {} : { streams: attempt.streams }),
+      ...(attempt.continues === undefined ? {} : { continues: attempt.continues }),
       usageLabel: formatUsage(attempt.usage),
       running: ended === undefined,
     };
@@ -272,6 +278,11 @@ export function buildStepLog(input: {
     const tailAt = attempt.endedAt ?? attempt.startedAt;
     if (attempt.usageLabel !== null) {
       entries.push(pendingEntry(tailAt, `Usage: ${attempt.usageLabel}`, "neutral"));
+    }
+    // FR30: one line per attempt, never a step-level total, so the count sits inside the block it
+    // describes and "Copy step log" carries it. Present only when the attempt continued.
+    if (attempt.continues !== undefined) {
+      entries.push(pendingEntry(tailAt, `Continues: ${attempt.continues}`, "neutral"));
     }
     for (const side of ["stdout", "stderr"] as const) {
       const value = attempt.streams?.[side];

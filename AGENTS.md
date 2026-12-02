@@ -60,12 +60,15 @@ one edit for every client. It imports only `rpc/contracts` — never the durable
 built-in (`test/view/purity.test.ts`).
 
 **A step's attempt log carries its own program output.** `StepAttemptView` (from `attemptViews`)
-adds `detail` (the one normalized reason line), `exitCode`, and `streams` (the bounded `stdout`/
-`stderr` tails) to each attempt, and `buildStepLog` renders them per attempt in one fixed order —
-start line, end line with `: <detail>`, usage, then `stdout:`/`stderr:` labels with their lines and
-no timestamp of their own — so `logText`, which "Copy step log" copies, carries the tails. Both
+adds `detail` (the one normalized reason line), `exitCode`, `streams` (the bounded `stdout`/
+`stderr` tails), and `continues` (the attempt's own continue count, present only when it continued)
+to each attempt, and `buildStepLog` renders them per attempt in one fixed order —
+start line, end line with `: <detail>`, usage, `Continues: <n>`, then `stdout:`/`stderr:` labels
+with their lines and no timestamp of their own — so `logText`, which "Copy step log" copies, carries
+the tails and the count. Both
 clients change at once: the web UI renders `buildStepLog`, and `argos status --json` publishes the
-same fields through `StepAttemptSummary`. An agent attempt never has `streams` and has a `detail`
+same fields through `StepAttemptSummary` (`argos status` also appends `(n continues)` to the step
+line). An agent attempt never has `streams` and has a `detail`
 only when its executor reports one (hc does; Paseo has none today), and a pre-change attempt renders
 as before.
 
@@ -541,6 +544,8 @@ and every other Rex code → `step_failed`. The Rex code string and message neve
 | `ARGOS_FAKE_PASEO_DIR` | `$ARGOS_HOME` | **test-only** fake state directory |
 | `ARGOS_FAKE_PASEO_BLOCK_STEP` | (unset) | **test-only** step id whose fake agents report `running` until released |
 | `ARGOS_FAKE_PASEO_RELEASE_FILE` | (unset) | **test-only** file whose appearance releases the blocked step (checked on every status poll) |
+| `ARGOS_FAKE_PASEO_OUTAGE_STEP` | (unset) | **test-only** step id whose fake agent reports one provider outage (`continueReason: "outage"`, with usage) before succeeding |
+| `ARGOS_FAKE_PASEO_OUTAGE_TIMES` | `1` | **test-only** how many outages `ARGOS_FAKE_PASEO_OUTAGE_STEP` reports (0 disables it) |
 | `ARGOS_FAKE_EXECUTOR` | (unset) | **test-only** `hc` or `rex` = register that deterministic port instead of probing a core/server |
 | `ARGOS_FAKE_HC_DIR` | `$ARGOS_HOME` | **test-only** fake hc state directory (`fake-hc.json`, `fake-hc-launches.jsonl`) |
 | `ARGOS_FAKE_HC_BLOCK_STEP` | (unset) | **test-only** step id whose fake hc terminal reports `working` until released |
@@ -1052,7 +1057,9 @@ The SDK's `waitForFinish()` exposes text but no structured JSON value, so the po
 **Deterministic fake.** `fake.ts` is used only by `ARGOS_FAKE_PASEO=1`. In-memory by default;
 file-backed when a `statePath` is passed (`argos serve` passes `$ARGOS_HOME`). `fake-paseo.json`
 is the snapshot, `fake-paseo-launches.jsonl` the append-only creation ledger (the E2E counts
-creations there). The fake reads the test-only block/release env knobs documented above.
+creations there). The fake reads the test-only block/release and outage env knobs documented above;
+a `continue` never creates an agent, it increments the same one, and the snapshot keeps a bounded
+(100) `sends` ledger of ids and numbers only — the constant prompt text is never stored.
 
 ## herdr-core (`hc`) adapter
 
@@ -1373,7 +1380,7 @@ tell", never "empty": an older server still parses, and `argos doctor`/`argos hc
 say so instead of inventing news. The
 list projection stays lean; `RunDetail.steps` use `StepDetailSummary` instead of `StepSummary` and
 add each step's `attempts` (`n`, timing, `target`, `usage`, `outcome`, `errorCode`, plus the additive
-`detail`, `exitCode`, and `streams` of a settled attempt — a stream is the last
+`detail`, `exitCode`, `streams`, and `continues` of a settled attempt — a stream is the last
 `STEP_OUTPUT_VALUE_LIMIT` characters behind a `… (truncated)` line, so it keeps its tail while
 `boundedOutput` still keeps an agent output's head), its `outcome`, and its declared `outputs`
 (credential-shaped names dropped, values cut at `STEP_OUTPUT_VALUE_LIMIT` = 4,000; a script step
@@ -1699,10 +1706,15 @@ with a temp `ARGOS_HOME` and `ARGOS_FAKE_PASEO=1`:
    `fake-hc-launches.jsonl` and `fake-paseo-launches.jsonl` were never created. The startup line is
    `[argos] executors: rex, paseo (default)`: `ARGOS_FAKE_EXECUTOR` selects exactly one fake, so
    `hc` is absent and `paseo` — the entry the registry always carries — is the default.
+8. *continue in the same agent* (`continue: { max: 2 }`, `ARGOS_FAKE_PASEO_OUTAGE_STEP`): a one-step
+   Paseo-fake playbook whose agent reports one outage and then succeeds. Asserts the run is
+   `completed`, exactly one creation for the step (a continue never launches), one send in
+   `fake-paseo.json`'s bounded ledger, one `continue` history event, one attempt, and
+   `attempts[0].continues === 1`.
 
-All seven scenarios clean up every child (`SIGTERM` then `SIGKILL`) and temp directory in
-`afterEach`; A, B, D, E, F, and G time out at 120 s and C at 180 s (it may wait a whole minute boundary),
-with 60 s per wait.
+All eight scenarios clean up every child (`SIGTERM` then `SIGKILL`) and temp directory in
+`afterEach`; A, B, D, E, F, G, and H time out at 120 s and C at 180 s (it may wait a whole minute
+boundary), with 60 s per wait.
 
 ## Pinned dependency versions
 

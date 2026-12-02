@@ -136,6 +136,7 @@ export function stepDetailSummaries(record: RunRecord): StepDetailSummary[] {
       ...(attempt.detail === undefined ? {} : { detail: attempt.detail }),
       ...(attempt.exitCode === undefined ? {} : { exitCode: attempt.exitCode }),
       ...(attempt.streams === undefined ? {} : { streams: boundedStreams(attempt.streams) }),
+      ...(attempt.continues === undefined ? {} : { continues: attempt.continues }),
     }));
     // FR7: a script step publishes its `stdout`/`stderr` tails per attempt, so the declared outputs
     // stop duplicating them. Only the projection drops the keys — the run record keeps them, so
