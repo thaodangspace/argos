@@ -62,6 +62,25 @@
         "interactiveBlocked": true,
         "scheduleSafe": true
       }
+    },
+    {
+      "id": "rex",
+      "default": false,
+      "reachable": true,
+      "version": "0.1.0-preview.25",
+      "capabilities": {
+        "structuredOutput": false,
+        "quota": false,
+        "interactiveBlocked": true,
+        "scheduleSafe": true
+      },
+      "templates": [
+        "rex/claude"
+      ],
+      "revisions": {
+        "api": 24,
+        "server": 24
+      }
     }
   ],
   "pendingGates": [
@@ -124,6 +143,11 @@
       "name": "hc templates",
       "ok": true,
       "detail": "not installed; run `argos hc templates install`"
+    },
+    {
+      "name": "rex",
+      "ok": true,
+      "detail": "1 agent in the running server's catalog; server 0.1.0-preview.25; api_revision 24 (server 24)"
     }
   ]
 }

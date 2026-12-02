@@ -1,0 +1,7 @@
+{
+  "home": "<home>",
+  "name": "claude",
+  "path": "<home>/rex/agents/claude.json",
+  "dryRun": false,
+  "removed": true
+}

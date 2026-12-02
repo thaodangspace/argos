@@ -121,6 +121,9 @@ function humanReport(report: DoctorReport): string {
   if (schedules !== undefined) lines.push(`  schedules  ${schedules.detail}`);
   const templates = report.checks.find((check) => check.name === "hc templates");
   if (templates !== undefined) lines.push(`  templates  ${templates.detail}`);
+  // FR20: the rex agent registry, beside the hc one (also server-answered only).
+  const rex = report.checks.find((check) => check.name === "rex");
+  if (rex !== undefined) lines.push(`  rex        ${rex.detail}`);
   return lines.join("\n");
 }
 
@@ -270,6 +273,63 @@ export function hcTemplatesCheck(input: {
   };
 }
 
+/**
+ * FR20: the `rex` check — is the executor registered at all, is it reachable, how many agent
+ * definitions does the running server's catalog carry, and which protocol revisions did the server
+ * negotiate?
+ *
+ * Unlike the `hc` template check there is no local manifest to compare against: an agent is a plain
+ * `$ARGOS_HOME/rex/agents/<name>.json` the same server reads, so `/info`'s `templates` **is** the
+ * roster. The key is omitted when the roster is empty (the RPC contract drops an empty list), so
+ * "nothing installed" and "an older server" land on the same hint — both want the same command.
+ *
+ * Exported and pure so the detail strings can be pinned without a server. The caller only adds the
+ * entry when a server answered, so `DoctorReport` keeps its shape.
+ */
+export function rexCheck(input: { readonly executors: readonly ExecutorInfo[] }): DoctorCheck {
+  const name = "rex";
+  const executor = input.executors.find((entry) => entry.id === "rex");
+  if (executor === undefined) {
+    return {
+      name,
+      ok: false,
+      detail:
+        "the running server does not register the rex executor " +
+        "(restart `argos serve` with a reachable Rex server)",
+    };
+  }
+  if (!executor.reachable) {
+    return {
+      name,
+      ok: false,
+      detail: `not reachable${executor.error === undefined ? "" : `: ${executor.error}`}`,
+    };
+  }
+  // FR20: the welcome's two numbers. Absent on an older server (and on any executor without a
+  // revisioned protocol), so the clause is dropped rather than printed as "unknown".
+  const revisions =
+    executor.revisions === undefined
+      ? []
+      : [`api_revision ${executor.revisions.api} (server ${executor.revisions.server})`];
+  const roster = executor.templates ?? [];
+  if (roster.length === 0) {
+    return {
+      name,
+      ok: true,
+      detail: ["not installed; run `argos rex agents add <name> --argv '[…]'`", ...revisions].join(
+        "; ",
+      ),
+    };
+  }
+  const count = `${roster.length} agent${roster.length === 1 ? "" : "s"}`;
+  const version = executor.version === undefined ? [] : [`server ${executor.version}`];
+  return {
+    name,
+    ok: true,
+    detail: [`${count} in the running server's catalog`, ...version, ...revisions].join("; "),
+  };
+}
+
 export async function doctorCommand(args: ParsedArgs, io: CliIo): Promise<number> {
   const unknown = rejectUnknownFlags(args, ["home", "port"]);
   if (unknown !== undefined) {
@@ -352,6 +412,8 @@ export async function doctorCommand(args: ParsedArgs, io: CliIo): Promise<number
         bundled: bundledVersions(),
       }),
     );
+    // FR20: the rex agent registry, from the same live `/info`.
+    checks.push(rexCheck({ executors: info.executors ?? [] }));
   }
 
   const report: DoctorReport = {

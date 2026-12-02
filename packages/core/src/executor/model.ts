@@ -6,10 +6,12 @@
  * the web UI (through `rpc/contracts.ts`), and the durable host must agree on one normalizer, and a
  * client bundles the RPC contract but must never load a durable layer or an adapter.
  *
- * Two ids, two meanings of "default". `hc` (herdr-core terminals) is the substrate a server starts
- * runs on when nothing overrides it ({@link PREFERRED_EXECUTOR_ID}); `paseo` is the legacy substrate
- * and the only id a run record may **omit** ({@link DEFAULT_EXECUTOR_ID}), so every record written
- * before the registry existed keeps its meaning and its bytes.
+ * Three ids, two meanings of "default". `hc` (herdr-core terminals) is the substrate a server
+ * starts runs on when nothing overrides it ({@link PREFERRED_EXECUTOR_ID}); `paseo` is the legacy
+ * substrate and the only id a run record may **omit** ({@link DEFAULT_EXECUTOR_ID}), so every
+ * record written before the registry existed keeps its meaning and its bytes. Adding `rex` moved
+ * neither: it is a registered substrate like `hc`, never a default, so no existing record's JSON
+ * changes.
  */
 
 import { z } from "zod";
@@ -19,11 +21,12 @@ import { ArgosError } from "../errors.js";
 // ------------------------------------------------------------------ ids
 
 /**
- * FR1: the canonical executor ids, in registry order — `hc` first, then `paseo`. Every surface that
- * renders the set (`/info`, `argos doctor`, the `argos serve` startup line, a refusal message) reads
- * this order, so an operator sees the preferred substrate first.
+ * FR1: the canonical executor ids, in registry order — `hc` first, then `rex`, then `paseo` (the
+ * legacy substrate last, because it is the entry every registry carries). Every surface that
+ * renders the set (`/info`, `argos doctor`, the `argos serve` startup line, a refusal message)
+ * reads this order, so an operator sees the preferred substrate first.
  */
-export const EXECUTOR_IDS = ["hc", "paseo"] as const;
+export const EXECUTOR_IDS = ["hc", "rex", "paseo"] as const;
 export type ExecutorId = (typeof EXECUTOR_IDS)[number];
 
 /**
@@ -47,13 +50,17 @@ export const ExecutorIdSchema = z.enum(EXECUTOR_IDS);
 
 /**
  * FR1: every spelling a caller may send. Matching is trimmed and case-insensitive, so `Herdr`,
- * ` herdr-core `, and `hc` all mean `hc`, and `paseo` stays `paseo`.
+ * ` herdr-core `, and `hc` all mean `hc`, `Rex-Server`/`superlogical` mean `rex`, and `paseo` stays
+ * `paseo`.
  */
 const EXECUTOR_ALIASES: Readonly<Record<string, ExecutorId>> = {
   paseo: "paseo",
   hc: "hc",
   herdr: "hc",
   "herdr-core": "hc",
+  rex: "rex",
+  "rex-server": "rex",
+  superlogical: "rex",
 };
 
 // ------------------------------------------------------------------ info (FR9)
@@ -100,6 +107,11 @@ export const EXECUTOR_TEMPLATE_LIMIT = 100;
  * server has not seen it yet" from "not installed". It is optional and additive on purpose: an
  * executor with a different catalog shape (`paseo`'s provider/model matrix) omits the key, and so
  * does an older server, so a consumer must read "absent" as "cannot tell", never as "empty".
+ *
+ * `revisions` (FR20) is the protocol revisions the server negotiated — `api` = the revision calls
+ * are made with, `server` = the server's own newest, as Rex's welcome reports them. It carries the
+ * same additive rule: absent on an executor with no revisioned protocol (`hc`, `paseo`) and on an
+ * older server, so a consumer reads absent as "cannot tell".
  */
 export const ExecutorInfoSchema = z.strictObject({
   id: ExecutorIdSchema,
@@ -109,6 +121,7 @@ export const ExecutorInfoSchema = z.strictObject({
   capabilities: ExecutorCapabilitiesSchema,
   error: z.string().optional(),
   templates: z.array(z.string().min(1)).max(EXECUTOR_TEMPLATE_LIMIT).optional(),
+  revisions: z.strictObject({ api: z.number().int(), server: z.number().int() }).optional(),
 });
 export type ExecutorInfo = z.infer<typeof ExecutorInfoSchema>;
 
@@ -118,13 +131,24 @@ export type ExecutorInfo = z.infer<typeof ExecutorInfoSchema>;
  *
  * `hc` (herdr-core): terminals, so declared outputs go through the fenced-JSON fallback, no provider
  * counters, an agent can ask for input (`blocked`), and a schedule is as safe as the step deadline —
- * its terminal program must report status to finish early. Paseo: native structured output, provider
- * quota, one-shot agents (nothing to answer), safe under a schedule.
+ * its terminal program must report status to finish early. `rex` is the same kind of substrate —
+ * detached terminals with no `outputSchema` channel, no counters, and a program that can sit
+ * `blocked` — so it answers the four flags exactly as `hc` does. Paseo: native structured output,
+ * provider quota, one-shot agents (nothing to answer), safe under a schedule.
  */
 export const DEFAULT_EXECUTOR_CAPABILITIES: Readonly<Record<ExecutorId, ExecutorCapabilities>> = {
   hc: {
     structuredOutput: false,
     quota: false,
+    interactiveBlocked: true,
+    scheduleSafe: true,
+  },
+  rex: {
+    // No `outputSchema` on the control channel either: a step that declares `outputs` reads the
+    // screen and relies on the shared fenced-JSON fallback (`src/rex/agent-step.ts`).
+    structuredOutput: false,
+    quota: false,
+    // A Rex program reports `blocked` through its own status channel and the step keeps running.
     interactiveBlocked: true,
     scheduleSafe: true,
   },

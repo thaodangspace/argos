@@ -40,6 +40,13 @@ export interface ExecutorDescriptor {
    * executor whose catalog is a provider/model matrix. Additive: an address without it is "unknown".
    */
   readonly templates?: readonly string[];
+  /**
+   * FR20: the protocol revisions the adapter negotiated (`api` = the revision calls are made with,
+   * `server` = the server's own newest). Published verbatim on `GET /info`; additive, so an
+   * executor with no revisioned protocol and an older server both omit it, and a consumer reads
+   * absent as "cannot tell".
+   */
+  readonly revisions?: { readonly api: number; readonly server: number };
 }
 
 export interface ArgosHostOptions {

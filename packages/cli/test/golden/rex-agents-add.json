@@ -1,0 +1,15 @@
+{
+  "home": "<home>",
+  "path": "<home>/rex/agents/claude.json",
+  "dryRun": false,
+  "agent": {
+    "name": "claude",
+    "argv": [
+      "<node>",
+      "--version"
+    ],
+    "input": "terminal",
+    "executable": true,
+    "source": "home"
+  }
+}

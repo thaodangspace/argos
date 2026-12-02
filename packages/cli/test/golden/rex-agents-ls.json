@@ -1,0 +1,22 @@
+{
+  "home": "<home>",
+  "agents": [
+    {
+      "name": "broken",
+      "executable": false,
+      "source": "home",
+      "file": "<home>/rex/agents/broken.json",
+      "error": "cwd: custom"
+    },
+    {
+      "name": "claude",
+      "argv": [
+        "<node>",
+        "--version"
+      ],
+      "input": "terminal",
+      "executable": true,
+      "source": "home"
+    }
+  ]
+}

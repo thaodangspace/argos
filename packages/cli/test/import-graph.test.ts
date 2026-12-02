@@ -74,6 +74,23 @@ describe("CLI import graph", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("reaches the rex adapter only from commands/serve.ts", () => {
+    // The `rex` subpath opens the control socket, so it belongs to the registry's owner. `argos rex
+    // agents` writes files, not terminals: it restates the definition schema rather than importing
+    // the adapter (`commands/rex-agents.ts` says so, and `test/rex-agents.test.ts` pins the parity).
+    const offenders: string[] = [];
+    for (const file of sourceFiles(cliSource)) {
+      if (file.endsWith(join("commands", "serve.ts"))) continue;
+      if (
+        /from\s+["']@thaodangspace\/argos-core\/rex["']/.test(readFileSync(file, "utf8")) ||
+        /import\s*\(\s*["']@thaodangspace\/argos-core\/rex["']/.test(readFileSync(file, "utf8"))
+      ) {
+        offenders.push(file);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
   it("never spawns a process from src/ (spawning belongs to git, scripts, and tests)", () => {
     const offenders: string[] = [];
     for (const file of sourceFiles(cliSource)) {

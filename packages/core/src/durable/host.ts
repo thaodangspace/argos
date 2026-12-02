@@ -449,6 +449,10 @@ export class ArgosHost {
         ...(descriptor?.version === undefined ? {} : { version: descriptor.version }),
         capabilities: { ...DEFAULT_EXECUTOR_CAPABILITIES[id], ...descriptor?.capabilities },
         ...(descriptor?.error === undefined ? {} : { error: descriptor.error }),
+        // FR20: the negotiated protocol revisions, when the adapter reports them.
+        ...(descriptor?.revisions === undefined
+          ? {}
+          : { revisions: { api: descriptor.revisions.api, server: descriptor.revisions.server } }),
         // FR16: a roster is sorted and capped where it is published, never rejected (D6).
         ...(templates === undefined || templates.length === 0
           ? {}

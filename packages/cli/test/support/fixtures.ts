@@ -297,13 +297,13 @@ export function serverInfo(port: number): ServerInfo {
       { provider: "claude", enabled: true, models: ["claude/opus", "claude/sonnet"] },
       { provider: "codex", enabled: true, models: ["codex/gpt"] },
     ],
-    executors: [PASEO_EXECUTOR, HC_EXECUTOR],
+    executors: [PASEO_EXECUTOR, HC_EXECUTOR, REX_EXECUTOR],
     pendingGates: [PENDING_GATE],
     runs: { total: 1, active: 1 },
   };
 }
 
-/** FR9: the registry a stub server advertises — paseo is the default, hc is also reachable. */
+/** FR9: the registry a stub server advertises — paseo is the default, hc and rex are also reachable. */
 export const PASEO_EXECUTOR: ExecutorInfo = {
   id: "paseo",
   default: true,
@@ -327,6 +327,25 @@ export const HC_EXECUTOR: ExecutorInfo = {
     interactiveBlocked: true,
     scheduleSafe: true,
   },
+};
+
+/**
+ * FR12/FR20: the `rex` descriptor — a version, the negotiated protocol revisions, and its live agent
+ * roster, which is what `argos doctor` reports as the installed agent count.
+ */
+export const REX_EXECUTOR: ExecutorInfo = {
+  id: "rex",
+  default: false,
+  reachable: true,
+  version: "0.1.0-preview.25",
+  capabilities: {
+    structuredOutput: false,
+    quota: false,
+    interactiveBlocked: true,
+    scheduleSafe: true,
+  },
+  templates: ["rex/claude"],
+  revisions: { api: 24, server: 24 },
 };
 
 /** `GET /db/stats` (`argos db stats`). Fixed sizes/counts; the goldens never touch a real file. */

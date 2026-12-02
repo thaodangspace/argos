@@ -23,6 +23,16 @@
  * of running it again — one `terminal.run` per step across both lifetimes, and no Paseo agent at
  * all.
  *
+ * Scenario F is the pack installer's dry run: a plain CLI process in a temp `HOME`/`XDG_CONFIG_HOME`,
+ * asserting a plan writes not one byte.
+ *
+ * Scenario G is the same restart proof for Rex (`executor: rex`, `ARGOS_FAKE_EXECUTOR=rex`, ledger in
+ * `ARGOS_FAKE_REX_DIR`): step 2's block is held `working`, the server is `SIGKILL`ed, and the
+ * restarted process adopts the block its predecessor created — one `session.new_block` per step
+ * across both lifetimes, no herdr-core terminal, and no Paseo agent. That mode selects exactly one
+ * fake, so the startup line names `rex` and `paseo` (the default, because the preferred `hc` adapter
+ * is not registered) and never `hc`.
+ *
  * These tests spawn real processes and are deliberately **not** part of `npm test`; run them
  * with `npm run test:e2e` (which builds first).
  */
@@ -56,6 +66,7 @@ const distIndex = join(cliRoot, "dist", "index.js");
 
 const LEDGER = "fake-paseo-launches.jsonl";
 const HC_LEDGER = "fake-hc-launches.jsonl";
+const REX_LEDGER = "fake-rex-launches.jsonl";
 
 interface LedgerLine {
   readonly requestId: string;
@@ -74,6 +85,16 @@ interface HcLedgerLine {
   readonly name: string;
   readonly address: string;
   readonly template: string | null;
+  readonly at: number;
+  readonly pid: number;
+}
+
+/** One `session.new_block` the fake Rex server accepted (the rex creation ledger). */
+interface RexLedgerLine {
+  readonly blockId: string;
+  readonly sessionId: string;
+  readonly label: string;
+  readonly requestId: string;
   readonly at: number;
   readonly pid: number;
 }
@@ -336,6 +357,39 @@ function readHcLedger(directory: string): HcLedgerLine[] {
   return lines;
 }
 
+/**
+ * Read the fake Rex creation ledger (`ARGOS_FAKE_REX_DIR/fake-rex-launches.jsonl`).
+ *
+ * It is append-only and written before the readable snapshot, so it is the creation evidence: the
+ * rex scenario asserts one `session.new_block` per step across both process lifetimes, and that both
+ * were created by the first one (the restart adopts, never re-creates).
+ */
+function readRexLedger(directory: string): RexLedgerLine[] {
+  const file = join(directory, REX_LEDGER);
+  if (!existsSync(file)) return [];
+  const lines: RexLedgerLine[] = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    const text = line.trim();
+    if (text === "") continue;
+    try {
+      const parsed = JSON.parse(text) as Partial<RexLedgerLine>;
+      if (
+        typeof parsed.blockId === "string" &&
+        typeof parsed.sessionId === "string" &&
+        typeof parsed.label === "string" &&
+        typeof parsed.requestId === "string" &&
+        typeof parsed.at === "number" &&
+        typeof parsed.pid === "number"
+      ) {
+        lines.push(parsed as RexLedgerLine);
+      }
+    } catch {
+      // Ignore a torn tail line: the test only cares about complete creations.
+    }
+  }
+  return lines;
+}
+
 const THREE_STEPS = [
   "title: Kill restart",
   "steps:",
@@ -397,6 +451,27 @@ const HC_STEPS = [
   '    prompt: "Second hc step"',
   "    poll_ms: 50",
   "    agent: { provider: hc, model: claude }",
+  "",
+].join("\n");
+
+/**
+ * A playbook pinned to Rex (`executor: rex`), with a `rex/<agent>` target so the agent catalog and
+ * the adapter's target resolution both have something to resolve. Two steps: step 1 finishes, step
+ * 2's block is held by the fake until the release file appears.
+ */
+const REX_STEPS = [
+  "title: rex restart",
+  "executor: rex",
+  "steps:",
+  "  - id: step1",
+  '    prompt: "First rex step"',
+  "    poll_ms: 50",
+  "    agent: { provider: rex, model: claude }",
+  "  - id: step2",
+  "    needs: [step1]",
+  '    prompt: "Second rex step"',
+  "    poll_ms: 50",
+  "    agent: { provider: rex, model: claude }",
   "",
 ].join("\n");
 
@@ -1008,6 +1083,142 @@ describe("durability across a real SIGKILL (D17)", () => {
           .map((step) => `${step.id}:${step.status}:${step.attemptCount}`)
           .join(",")} hc-ledger=${hcLedger.length} (${hcLedger
           .map((line) => `${line.stepId}@pid${line.pid}`)
+          .join(",")})`,
+      );
+    },
+    120_000,
+  );
+
+  it(
+    "finishes a rex playbook after a kill mid-step with exactly one block per step",
+    async () => {
+      expect(existsSync(distIndex), "run `npm run build` before the E2E suite").toBe(true);
+
+      const home = tempDir("argos-e2e-rex-home-");
+      const repo = tempDir("argos-e2e-rex-repo-");
+      const rexDir = tempDir("argos-e2e-rex-state-");
+      writePlaybook(repo, "rex", REX_STEPS);
+      // The definition `argos rex agents add claude` writes, read once by the server's catalog. The
+      // fake never spawns it: only its shape matters, and `input: terminal` keeps the prompt out of
+      // a file.
+      const agentsDir = join(home, "rex", "agents");
+      mkdirSync(agentsDir, { recursive: true });
+      writeFileSync(
+        join(agentsDir, "claude.json"),
+        JSON.stringify({ argv: [process.execPath, "-e", "process.exit(0)"], input: "terminal" }),
+        { mode: 0o600 },
+      );
+      const releaseFile = join(rexDir, "release-step2");
+      // The paseo fake is on so `paseo` needs no daemon; `rex` is the selected test executor and
+      // keeps its own state, so the rex ledger cannot be confused with the paseo one. That mode
+      // registers exactly one fake, so `hc` is absent and `paseo` — the entry the registry always
+      // carries — is the default.
+      const fakeEnv = {
+        ARGOS_FAKE_EXECUTOR: "rex",
+        ARGOS_FAKE_REX_DIR: rexDir,
+        ARGOS_FAKE_REX_BLOCK_STEP: "step2",
+        ARGOS_FAKE_REX_RELEASE_FILE: releaseFile,
+      };
+
+      const first = await startServe(home, fakeEnv);
+      const firstPid = first.child.pid;
+      expect(firstPid).toBeTypeOf("number");
+      expect(first.stderr()).toContain("ARGOS_FAKE_EXECUTOR=rex");
+      expect(first.stderr()).toContain("[argos] executors: rex, paseo (default)");
+
+      const started = await cliJson<{ runId: string; taskId: string }>(
+        ["run", "rex", "--cwd", repo],
+        clientEnv(home, first.port),
+      );
+
+      // Step 1 finishes on rex; step 2's block is created and then held `working` by the fake.
+      await waitFor(
+        () => readRexLedger(rexDir).some((line) => line.requestId.endsWith(":step2:1")),
+        60_000,
+        "the step2 fake rex block to be created",
+      );
+      const before = await waitForStatus(
+        home,
+        first.port,
+        started.runId,
+        (detail) =>
+          detail.status === "running" &&
+          detail.steps.find((step) => step.id === "step2")?.status === "running",
+        "step2 to be running on rex",
+      );
+      expect(before.status).toBe("running");
+      expect(before.executor).toBe("rex");
+      expect(before.steps.find((step) => step.id === "step1")?.status).toBe("completed");
+      expect(before.steps.find((step) => step.id === "step2")?.attemptCount).toBe(1);
+      expect(readRexLedger(rexDir).map((line) => line.requestId.split(":")[2]).sort()).toEqual([
+        "step1",
+        "step2",
+      ]);
+      // Nothing ran on Paseo or herdr-core: the run's substrate is rex.
+      expect(readLedger(home)).toEqual([]);
+      expect(existsSync(join(rexDir, HC_LEDGER))).toBe(false);
+      console.info(
+        `[e2e] G before kill: pid=${String(firstPid)} executor=${String(before.executor)} status=${before.status} steps=${before.steps
+          .map((step) => `${step.id}:${step.status}`)
+          .join(",")} rex-ledger=${readRexLedger(rexDir).length}`,
+      );
+
+      // Kill the only writer mid-step, then release the held block before the restart so the new
+      // process can settle it (the block itself already exists on the fake server).
+      await killServe(first);
+      writeFileSync(releaseFile, "released\n", "utf8");
+
+      const second = await startServe(home, fakeEnv, first.port);
+      const secondPid = second.child.pid;
+      expect(secondPid).toBeTypeOf("number");
+      expect(secondPid).not.toBe(firstPid);
+      expect(second.stderr()).toContain("[argos] executors: rex, paseo (default)");
+
+      const done = await waitForStatus(
+        home,
+        second.port,
+        started.runId,
+        (detail) => detail.status === "completed" || detail.status === "failed",
+        "the restarted rex run to finish",
+      );
+      expect(done.status, JSON.stringify(done.steps)).toBe("completed");
+      expect(done.id).toBe(started.runId);
+      expect(done.executor).toBe("rex");
+      expect(done.steps.map((step) => `${step.id}:${step.status}:${step.attemptCount}`)).toEqual([
+        "step1:completed:1",
+        "step2:completed:1",
+      ]);
+
+      // The durability claim for rex: one `session.new_block` per step across both lifetimes,
+      // adopted by the restarted process (its snapshot plus the ledger were reloaded from disk)
+      // instead of created again.
+      const rexLedger = readRexLedger(rexDir);
+      expect(rexLedger).toHaveLength(2);
+      expect(rexLedger.map((line) => line.requestId.split(":")[2]).sort()).toEqual([
+        "step1",
+        "step2",
+      ]);
+      expect(new Set(rexLedger.map((line) => line.blockId)).size).toBe(2);
+      // One adoption key per attempt: the label carries the run, step, attempt, and a digest.
+      expect(new Set(rexLedger.map((line) => line.label)).size).toBe(2);
+      expect(rexLedger.every((line) => line.pid === firstPid)).toBe(true);
+      for (const line of rexLedger) {
+        const stepId = String(line.requestId.split(":")[2]);
+        expect(line.requestId).toBe(`argos:${started.runId}:${stepId}:1`);
+        // `argos-<runId 12>-<stepId>-<attempt>-<request digest 12 hex>`, the one adoption key.
+        expect(line.label).toMatch(/^argos-[0-9A-Za-z]+-.*-\d+-[0-9a-f]{12}$/);
+        expect(line.label).toContain(`-${stepId}-1-`);
+      }
+      // Still no Paseo agent and no herdr-core terminal, before or after the kill.
+      expect(readLedger(home)).toEqual([]);
+      expect(existsSync(join(rexDir, HC_LEDGER))).toBe(false);
+      expect(second.child.exitCode).toBeNull();
+
+      console.info(
+        `[e2e] G after restart: pid=${String(secondPid)} status=${done.status} executor=${String(done.executor)} steps=${done.steps
+          .map((step) => `${step.id}:${step.status}:${step.attemptCount}`)
+          .join(",")} rex-ledger=${rexLedger.length} (${rexLedger
+          .map((line) => `${line.requestId.split(":")[2]}@pid${line.pid}`)
           .join(",")})`,
       );
     },
