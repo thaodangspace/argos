@@ -164,5 +164,173 @@ they are the reason for three decisions in the adapter:
   the program's input verbatim, so the adapter gates the one fallback write on the program's own
   status report (and the two-poll grace) rather than sending it eagerly.
 
-The verified wire contract, the security posture, and the limitations are recorded in Phase 6 of
-the Rex executor plan.
+## The wire contract
+
+Verified against a live server (`rex_version` `0.1.0-preview.25`, `api_revision` 24). Argos speaks
+one connection, `GET /api/control` as a WebSocket with `Sec-WebSocket-Protocol: rex.control.v1`, and
+nothing else — no `rex` process is ever spawned and no Rex configuration or state file is read.
+
+```text
+→ GET /api/control        (WebSocket upgrade, Sec-WebSocket-Protocol: rex.control.v1)
+→ {"type":"hello","api_revision":24}
+← {"type":"welcome","protocol":"rex.control.v1","api_revision":24,
+   "api_server_revision":24,"limits":{"max_message_bytes":1048576},
+   "client":{"id":"…","reconnect_token":"…"}}
+→ {"type":"request","id":"1","method":"session.new_block","payload":{…}}
+← {"type":"response","id":"1","seq":0,"payload":{…}}
+← {"type":"response","id":"2","seq":1,"error":{"code":"not_found","message":"…"}}
+```
+
+- **The envelope.** `hello` asks for the newest revision the client was built for; `welcome` answers
+  the negotiated `api_revision` (the revision every later message on this connection uses), the
+  server's own newest (`api_server_revision`), and the connection limits. `request`/`response` are
+  correlated by `id`; `seq` is the server's per-connection sequence number and is ignored by the
+  client beyond parsing. Frames above `limits.max_message_bytes` are refused client-side.
+- **The range.** `api_revision` **1–24** is what this adapter was built for. Anything else (or a
+  `welcome` that never arrives, or a different `protocol`) is `executor_unavailable` at probe time,
+  naming both revisions — `argos serve` starts without `rex` rather than failing inside a step.
+- **The reconnect token never crosses the port.** `client.ts` drops it; v1 has no reconnect logic
+  (each poll re-reads state), and a secret no caller ever sees cannot be logged or checkpointed.
+- **`GET /api/help` is the capability document.** It is plain HTTP and returns the same
+  method/block-type listing `rex api list` prints, with an `http` field naming `/api/control`,
+  `/api/data`, and `/llms.txt`, so capability discovery needs no socket protocol at all.
+
+The methods Argos calls, and what each one is for:
+
+| Argos need | Rex call | Note |
+|---|---|---|
+| reachability, version | `hello` (welcome), `server.version`, `server.status` | probed once at `argos serve` start, 5 s per call |
+| the reusable session | `session.list`, `session.create` | one session labelled `argos`, created only when none exists, never destroyed |
+| adoption | `session.list` → `session.attach` → `session.list_blocks` | attach is required for `list_blocks`; exactly one label must match |
+| launch | `session.new_block` | flavor `com.superlogical.terminal.shell`, detached, `options` below |
+| prompt fallback | `com.superlogical.terminal.write` | at most once per block per server lifetime |
+| status | `com.superlogical.terminal.program_status` + `com.superlogical.terminal.process` | exactly two calls per poll tick |
+| output | `com.superlogical.terminal.format` (`text`, trimmed) | read once at settle, only when the step declares `outputs` |
+| cleanup | `block.close` | one call per settled attempt, best effort |
+
+`session.new_block` options, as Argos sends them:
+
+```json
+{
+  "shell": "",
+  "command": ["node", "/Users/me/bin/claude-step.mjs"],
+  "cwd": "/Users/me/work/api",
+  "exit": { "on_completion": false },
+  "initial_input": "<the rendered prompt, terminal mode only>"
+}
+```
+
+`idempotency_key` carries the attempt's request id (`argos:<runId>:<stepId>:<attempt>`) as defence
+in depth; see the measurements below for why nothing relies on it.
+
+## Security posture
+
+- **Same-user trust, like the hc socket.** The control socket is `0600`/peer-credentialed, and the
+  `unix://`, `npipe://`, `tcp://`, and `https://` forms are exactly as exposed as the address you
+  give them. Whoever can reach it can drive your Rex terminals — including a `tcp://` endpoint bound
+  to a non-loopback address. Argos adds no credential of its own, stores none, and never writes the
+  resolved endpoint into a log: a failed probe is reported by its errno, or by Rex's own revision
+  sentence, never by the path.
+- **Detached blocks only.** A launch never creates a window, never changes the operator's layout, and
+  never takes focus; a scheduled 03:00 run does not open a tab.
+- **Login-shell environment.** `shell: ""` means the program runs through your shell, so its startup
+  files apply: `PATH`, prompts, and anything your profile exports are visible to the program. Argos
+  forwards no environment value and stores none.
+- **There is no `env:` channel.** A step's `env:` grants are an `argos.script` feature; a Rex program
+  never receives one. So a name Argos would refuse to hand a script (an `ARGOS_*` value, a token in
+  your environment) can still be visible to a Rex agent if — and only if — your own shell exports it.
+  Your shell setup is the boundary.
+- **No prompt, screen, or transcript reaches Argos.** The prompt goes into `initial_input`, one
+  `terminal.write`, or a `0600` prompt file; the run record, `/info`, and the logs carry only a
+  target, a block id, an exit code, and Rex's own short status line.
+
+## Pointing `ARGOS_REX_SERVER` at a server
+
+The endpoint is resolved in this order: `ARGOS_REX_SERVER`, then `REX_SERVER` (what Rex sets in the
+terminals it starts), then the platform default (`$XDG_RUNTIME_DIR/rex/server.sock`, the macOS
+application-support path, the Windows named pipe). A malformed value is `executor_unreachable`, never
+reinterpreted as a different transport. `src/rex/client.ts` is the only reader.
+
+```sh
+# A Unix socket at a non-default path (percent-escapes are decoded once).
+ARGOS_REX_SERVER=unix:///var/run/rex/server.sock argos serve
+
+# A TCP endpoint (Rex started with a network listener); loopback unless you mean it.
+ARGOS_REX_SERVER=tcp://127.0.0.1:7878 argos serve
+
+# A server on another machine through an SSH local forward:
+#   ssh -N -L 7878:127.0.0.1:7878 me@build-host
+ARGOS_REX_SERVER=tcp://127.0.0.1:7878 argos serve
+
+# An `http(s)://` front end: the client upgrades it to the same WebSocket. (`ws://`/`wss://`
+# are not accepted spellings — use `http(s)://`; the control path is fixed and may not be given.)
+ARGOS_REX_SERVER=https://rex.internal.example argos serve
+```
+
+`ssh://` and `tailnet-serve://` hosts are not implemented in this iteration: forward the port
+yourself (as above) and give Argos the `tcp://` address it created.
+
+## Smoke run
+
+On a machine with Rex (the same idea as the `smoke` run in [`hc-templates.md`](hc-templates.md)):
+
+```sh
+# 1. Install an agent definition. A flag value that starts with `--` needs the `=` form.
+argos rex agents add claude \
+  --argv '["node","/abs/path/to/claude-step.mjs"]' \
+  --input file --prompt-arg=--prompt-file
+
+# 2. Prove the file and the catalog agree, without a server.
+argos rex agents ls
+
+# 3. Start the server (it reads the directory once, so restart after any edit) and run one step.
+argos serve
+argos run smoke --cwd /path/to/repo --executor rex
+argos status <runId>          # the step, its attempt, and the terminal's exit code
+```
+
+A playbook for it:
+
+```yaml
+title: rex smoke
+executor: rex
+steps:
+  - id: hello
+    agent: { provider: rex, model: claude }
+    prompt: "Print the single word: ready"
+    timeout: 2m
+```
+
+The step settles from the program's own status report (`done`/`error`) or its exit code: a program
+that does neither runs to its `timeout`. Open your Rex app while it runs — the work shows up there
+as a detached block labelled `argos-<runId>-<stepId>-<attempt>-<digest>`.
+
+## Limitations
+
+- **Label-only adoption.** Rex has no key/value labels and no server-side filter, and the measured
+  `idempotency_key` does not deduplicate. Adoption is one scan matching one label; an unreadable scan
+  or two matches is `launch_uncertain` (never a blind relaunch), and a label match whose cwd/argv
+  differ is adopted anyway with the mismatch in the attempt `detail`. The crash window is therefore
+  weaker than on `hc`.
+- **Completion is program-reported.** A program that never reports status and never exits runs to its
+  step deadline and fails `step_timeout`. A `blocked` program is reported as `running` with a
+  `blocked: <msg>` detail, never as an Argos gate.
+- **No counters.** Rex reports no provider counters, so `usage`/COST stays absent and nothing is
+  estimated.
+- **Login-shell environment, no `env:` channel.** See the security posture above: the playbook's
+  `env:` grants cannot reach a Rex program, and the operator's own shell exports can.
+- **`shell: ""`, never `"none"`.** A one-line decision with a measured reason (above); there is no
+  option to change it.
+- **A cancelled run's prompt file is swept, not deleted.** `collect` removes a `file`-mode prompt,
+  but a cancelled run never reaches `collect`; the file waits for the next launch's 24 h sweep.
+- **A rex run must pin `executor: rex`.** The server default is `hc` (else `paseo`), so a playbook
+  without an executor key and a `rex/<name>` target is `model_unavailable` before any task.
+- **Windows named pipes and a native Windows agent argv are untested** in this iteration; the
+  `npipe://` form is parsed and resolved, but the verified runs were macOS/Linux.
+
+**Test-only fake, never real work.** `ARGOS_FAKE_EXECUTOR=rex` registers a deterministic, file-backed
+port instead of a real server: `fake-rex.json` is the snapshot, `fake-rex-launches.jsonl` the
+append-only `session.new_block` ledger, and `ARGOS_FAKE_REX_BLOCK_STEP` /
+`ARGOS_FAKE_REX_RELEASE_FILE` hold one step's block `working` for a kill/restart test. It opens no
+socket and spawns no program. `ARGOS_FAKE_REX_DIR` moves its state; `ARGOS_FAKE_EXECUTOR=rex`
+registers exactly that one fake, so `hc` is absent and `paseo` is the default in that mode.

@@ -12,12 +12,12 @@ argos CLI ─────────────── HTTP ──┐
                                  ├──► argos serve (one process, one writer)
 web UI (`/ui`) ──────────────────┘        ├── $ARGOS_HOME/argos.sqlite   (pi-durable)
                                           ├── engine tasks: run / step / gate / script
-                                          └── executor registry ──► Paseo daemon / herdr-core
+                                          └── executor registry ──► Paseo daemon / herdr-core / rex
 ```
 
 | Process | Owns | Never does |
 |---|---|---|
-| `argos serve` | SQLite, the pi-durable harness, the schedule runner (one timer over durable schedule documents), the executor registry (the Paseo client plus an optional herdr-core client), the loopback RPC server, the bearer token | nothing outside its home; no agent work itself |
+| `argos serve` | SQLite, the pi-durable harness, the schedule runner (one timer over durable schedule documents), the executor registry (the Paseo client plus an optional herdr-core client and an optional rex client), the loopback RPC server, the bearer token | nothing outside its home; no agent work itself |
 | `argos` CLI | argument parsing, HTTP calls, human/JSON rendering | open SQLite, import the durable host, launch agents |
 | Web UI (`/ui`, `packages/web`) | a browser view of runs, gates, and run controls | open SQLite, hold run state, decide a gate twice, touch schedules |
 
@@ -51,8 +51,7 @@ server is created with an allow-list.
 │ playbook          discovery · schema · resolve · expand · validate · │
 │                   canonical hash · frozen JSON IR                    │
 ├──────────────────────────────────────────────────────────────────────┤
-│ adapters          Paseo port · hc port · fakes · git · script env    │
-└──────────────────────────────────────────────────────────────────────┘
+│ adapters          Paseo · hc · rex ports · fakes · git · env         │
 ```
 
 The arrows only point down. The engine imports no I/O, no timers, no durable or Paseo code, and
@@ -65,9 +64,13 @@ spawn a process.
 
 `argos serve` assembles one registry: `paseo` always, `hc` (herdr-core) when a real core answers
 its `hello`/`server.status` probe inside 5 s or when the test-only `ARGOS_FAKE_EXECUTOR=hc` selects
-the deterministic fake. `--default-executor <id>` (or `ARGOS_EXECUTOR`) picks the substrate a run
-without an override starts on; without either, `hc` is preferred as soon as its adapter registered
-and `paseo` is the fallback, so a machine with no herdr-core starts the same server it always did.
+the deterministic fake, and `rex` when a real Rex server completes its `hello`/`server.version`
+probe (and negotiates an `api_revision` Argos was built for) inside the same 5 s, or when
+`ARGOS_FAKE_EXECUTOR=rex` selects its deterministic fake. `--default-executor <id>` (or
+`ARGOS_EXECUTOR`) picks the substrate a run without an override starts on; without either, `hc` is
+preferred as soon as its adapter registered and `paseo` is the fallback, so a machine with no
+herdr-core starts the same server it always did. A fake selection registers exactly one substrate,
+never a registry of fakes.
 
 A run resolves its substrate once — request (`argos run --executor`, `POST /runs {executor}`) >
 schedule document > playbook (`executor:`, `defaults.executor`, `defaults/main.yaml`) > server
@@ -76,7 +79,7 @@ older record is byte-identical). The child `argos.step` task commits the same id
 the registry, so a restart with a different `--default-executor` cannot move an in-flight run to
 another substrate. An id the registry does not carry is `executor_unavailable` before any task, run
 index entry, or worktree exists; `GET /info` and `argos doctor` list every registered executor with
-its reachability, version, and capabilities, in registry order (`hc` first, then `paseo`), and
+its reachability, version, and capabilities, in registry order (`hc`, then `rex`, then `paseo`), and
 `argos serve` prints one startup line naming the registry.
 
 ### Playbook definition
@@ -702,14 +705,16 @@ arbitrary directory. gc only *reports* a directory that no run index entry claim
 ### Rex terminals (executor `rex`)
 
 `argos serve` probes a Rex server once at startup (`hello`, then `server.version`, both inside 5 s)
-and registers the `rex` executor only when both answer. A failed probe is one stderr warning (an
-errno or Rex's own revision sentence — never the endpoint path) and no `rex` in the registry, so a
-run or schedule pinned to it is `executor_unavailable` before any task, index entry, or worktree
-exists. The control channel is Rex's **same-user** WebSocket (a Unix socket, a named pipe, or the
-`tcp://`/`https://` endpoint `ARGOS_REX_SERVER` names): whoever can reach that socket can drive the
-operator's terminals, exactly as whoever can read `$ARGOS_HOME/token` can drive `argos serve`. Argos
-adds no credential of its own and stores none. The wire contract is in
-[`rex.md`](rex.md).
+and registers the `rex` executor only when both answer **and** the welcome's `api_revision` is inside
+the range Argos was built for (`1`–`24`; any other revision is the `hc` "refuse to advertise" rule).
+A failed probe is one stderr warning (an errno or Rex's own revision sentence — never the endpoint
+path) and no `rex` in the registry, so a run or schedule pinned to it is `executor_unavailable`
+before any task, index entry, or worktree exists. The control channel is Rex's **same-user**
+WebSocket (a Unix socket, a named pipe, or the `tcp://`/`https://` endpoint `ARGOS_REX_SERVER`
+names): whoever can reach that socket can drive the operator's terminals, exactly as whoever can read
+`$ARGOS_HOME/token` can drive `argos serve`. Argos adds no credential of its own and stores none.
+The wire contract is in [`rex.md`](rex.md). `ARGOS_FAKE_EXECUTOR=rex` registers the deterministic
+fake instead: no socket is opened and no program is spawned.
 
 - A step runs the **agent definition's** argv (`$ARGOS_HOME/rex/agents/<name>.json`) as a detached
   block, never a window: Argos work must not steal the operator's layout or focus. A placed block
@@ -725,9 +730,18 @@ adds no credential of its own and stores none. The wire contract is in
   cannot duplicate an agent; two blocks on one label, or a scan that cannot run, is
   `launch_uncertain` naming what it saw, never a blind relaunch.
 - Nothing prompts, screens, or transcripts reach Argos. The prompt goes to the terminal's input
-  channel, and the run record, `/info`, and the logs carry only a target, a block id, an exit code,
-  and Rex's own short status line. A `blocked` program is reported as `running` (a human may be
-  answering it in the terminal) and is bounded by the step deadline, never turned into a gate.
+  channel (`options.initial_input`, or at most one `com.superlogical.terminal.write`) or, for a
+  `file`-mode agent, to a `0600` file under `<home>/rex/prompts` that `collect` removes and every
+  launch sweeps after 24 h. The run record, `/info`, and the logs carry only a target, a block id,
+  an exit code, and Rex's own short status line — never the prompt text.
+- Completion is program-reported, as on `hc`: a `blocked` program is reported as `running` (a human
+  may be answering it in the terminal) and is bounded by the step deadline, never turned into a
+  gate, and a program that never reports and never exits runs to its deadline (`step_timeout`).
+  Rex reports no provider counters, so `usage` stays absent.
+- Two measured facts decide two one-line choices: `options.shell` is the **empty string**, never
+  `"none"` (`"none"` reported exit code `0` for a command that exited `7`, and printed a
+  `Last login:` banner into the screen an adopted attempt reads), and `idempotency_key` is sent but
+  never relied on (two back-to-back calls with one key created two blocks on preview.25).
 
 ### Browser session (Web UI)
 

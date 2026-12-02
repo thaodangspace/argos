@@ -382,6 +382,10 @@ packages live under the `@thaodangspace` scope. `argos` remains the command name
 | `$ARGOS_HOME/fake-paseo-launches.jsonl` | `0600` | **test-only** fake creation ledger (E2E) |
 | `$ARGOS_HOME/fake-hc.json` | `0600` | **test-only** fake herdr-core terminal snapshot (state + labels) |
 | `$ARGOS_HOME/fake-hc-launches.jsonl` | `0600` | **test-only** fake hc `terminal.run` ledger (E2E; `ARGOS_FAKE_HC_DIR` moves both) |
+| `$ARGOS_HOME/rex/agents/<name>.json` | `0600` | a rex agent definition — the argv a `rex/<name>` target runs (written by `argos rex agents`) |
+| `$ARGOS_HOME/rex/prompts/` | `0700` | **transient** `file`-mode step prompts (`<runId>.<stepId>.<attempt>.txt`, `0600`), removed on settle |
+| `$ARGOS_HOME/fake-rex.json` | `0600` | **test-only** fake rex snapshot (sessions, blocks, labels, state) |
+| `$ARGOS_HOME/fake-rex-launches.jsonl` | `0600` | **test-only** fake rex `session.new_block` ledger (E2E; `ARGOS_FAKE_REX_DIR` moves both) |
 
 `ArgosHost.open({ home?, storage?, executor, executors?, defaultExecutor?, catalogs?, executorInfo?,
 clock?, models? })` ensures the home, takes the pid file, opens the database, installs the `argos`
@@ -479,13 +483,13 @@ Every deliberate failure is an `ArgosError` with one of these codes. The HTTP co
 | `playbook_invalid` | load/validate failure; message names file + step | 422 |
 | `playbook_cycle` | dependency cycle or sub-playbook recursion | 422 |
 | `playbook_missing` | unknown playbook id or unreadable file | 400 |
-| `model_unavailable` | resolved `provider/model` absent from `providers.snapshot()` (or an `hc/<template>` absent from `templates.list`); refused before any task. When **every** missing target starts with `hc/`, the message also says `; install it with \`argos hc templates install\``; a Paseo target's message is unchanged | 422 |
-| `executor_unavailable` | the resolved executor id is not registered (or an hc core reports `incompatible`/`unsupported_generation`/`needs_update`/`hc_missing`); refused before any task | 422 |
-| `executor_unreachable` | the hc transport cannot connect/read/write (launch and poll both park to the step deadline; a launch retry keeps the request id) | 503 |
+| `model_unavailable` | resolved `provider/model` absent from `providers.snapshot()` (or an `hc/<template>` absent from `templates.list`, or a `rex/<name>` with no `$ARGOS_HOME/rex/agents/<name>.json`); refused before any task. When **every** missing target starts with `hc/`, the message also says `; install it with \`argos hc templates install\``; a Paseo or `rex/` target's message is unchanged (a rex step whose catalog carries no agent refuses again in-step, naming `argos rex agents add`) | 422 |
+| `executor_unavailable` | the resolved executor id is not registered (or an hc core reports `incompatible`/`unsupported_generation`/`needs_update`/`hc_missing`, or a rex welcome's `api_revision` is outside the built range); refused before any task | 422 |
+| `executor_unreachable` | the hc or rex transport cannot connect/read/write (launch and poll both park to the step deadline; a launch retry keeps the request id) | 503 |
 | `storage_locked` | another live process owns the home/SQLite (or host already closed) | 503 |
 | `paseo_unreachable` | Paseo client cannot connect | 503 |
-| `agent_missing` | agent archived/unknown after the one allowed handover | 409 |
-| `launch_uncertain` | crash window and the daemon cannot filter by label; never blind-relaunch | 409 |
+| `agent_missing` | agent archived/unknown after the one allowed handover (a rex block `not_found`/`method_not_found` is the same family) | 409 |
+| `launch_uncertain` | crash window the substrate cannot resolve safely — the daemon cannot filter labels, or a rex label scan cannot run or matches two blocks; never blind-relaunch | 409 |
 | `invalid_output` | schema-invalid step result after retries | 422 |
 | `readonly_violation` | read-only step changed the working tree | 409 |
 | `worktree_failed` | worktree creation/attachment failed | 409 |
@@ -513,6 +517,13 @@ Every deliberate failure is an `ArgosError` with one of these codes. The HTTP co
 Protocol-only responses (`not_found`, `method_not_allowed`, `internal_error`) are not
 `ArgosErrorCode`s; unknown codes map to HTTP 500.
 
+**Rex adds no codes.** Every Rex failure maps through the one table in `src/rex/port.ts`:
+`bad_request`/`invalid_params` → `invalid_request`; `session_not_found`/`not_found`/
+`method_not_found` → the handover family (`agent_missing` after the one relaunch); a transport
+failure → `executor_unreachable`; a welcome outside `api_revision` 1–24 → `executor_unavailable`;
+and every other Rex code → `step_failed`. The Rex code string and message never reach
+`ArgosError.code` or the database.
+
 ## Environment
 
 | Variable | Default | Meaning |
@@ -521,20 +532,26 @@ Protocol-only responses (`not_found`, `method_not_allowed`, `internal_error`) ar
 | `ARGOS_PORT` | `7676` | `argos serve` port on `127.0.0.1`; `0` picks a free port |
 | `ARGOS_UI_DIR` | `<cli package>/ui` | the built SvelteKit UI `argos serve` hosts under `/ui`; empty disables the UI, unset uses the copied build |
 | `ARGOS_EXECUTOR` | `hc` when registered, else `paseo` | `argos serve` default substrate; `--default-executor` wins |
+| `ARGOS_REX_SERVER` | the platform default | rex control endpoint: `unix://`, `npipe://`, `tcp://`, `http(s)://` (read only by `src/rex/client.ts`); `REX_SERVER` is consulted next |
 | `ARGOS_PASEO_URL` | `ws://127.0.0.1:6767/ws` | Paseo daemon URL (read only by `src/paseo/client.ts`) |
 | `ARGOS_PASEO_PASSWORD` | (unset) | daemon password; never logged, redacted from errors |
 | `ARGOS_FAKE_PASEO` | (unset) | **test-only** `1` = deterministic executor for `argos serve` |
 | `ARGOS_FAKE_PASEO_DIR` | `$ARGOS_HOME` | **test-only** fake state directory |
 | `ARGOS_FAKE_PASEO_BLOCK_STEP` | (unset) | **test-only** step id whose fake agents report `running` until released |
 | `ARGOS_FAKE_PASEO_RELEASE_FILE` | (unset) | **test-only** file whose appearance releases the blocked step (checked on every status poll) |
-| `ARGOS_FAKE_EXECUTOR` | (unset) | **test-only** `hc` = register the deterministic herdr-core port instead of probing a core |
+| `ARGOS_FAKE_EXECUTOR` | (unset) | **test-only** `hc` or `rex` = register that deterministic port instead of probing a core/server |
 | `ARGOS_FAKE_HC_DIR` | `$ARGOS_HOME` | **test-only** fake hc state directory (`fake-hc.json`, `fake-hc-launches.jsonl`) |
 | `ARGOS_FAKE_HC_BLOCK_STEP` | (unset) | **test-only** step id whose fake hc terminal reports `working` until released |
 | `ARGOS_FAKE_HC_RELEASE_FILE` | (unset) | **test-only** file whose appearance releases the blocked hc step (checked on every poll) |
+| `ARGOS_FAKE_REX_DIR` | `$ARGOS_HOME` | **test-only** fake rex state directory (`fake-rex.json`, `fake-rex-launches.jsonl`) |
+| `ARGOS_FAKE_REX_BLOCK_STEP` | (unset) | **test-only** step id whose fake rex block reports `working` until released |
+| `ARGOS_FAKE_REX_RELEASE_FILE` | (unset) | **test-only** file whose appearance releases the blocked rex step (checked on every poll) |
 
-Never use `ARGOS_FAKE_PASEO*`, `ARGOS_FAKE_EXECUTOR`, or `ARGOS_FAKE_HC_*` for real work: they
-create no real agents/terminals and report deterministic success. The hc socket itself is selected
-by hc's own `HC_SOCKET`/`HC_SESSION` (read only by `src/hc/client.ts`).
+Never use `ARGOS_FAKE_PASEO*`, `ARGOS_FAKE_EXECUTOR`, `ARGOS_FAKE_HC_*`, or `ARGOS_FAKE_REX_*` for
+real work: they create no real agents, terminals, or blocks and report deterministic success. The
+hc socket itself is selected by hc's own `HC_SOCKET`/`HC_SESSION` (read only by
+`src/hc/client.ts`), and the rex endpoint by `ARGOS_REX_SERVER`/`REX_SERVER` (read only by
+`src/rex/client.ts`).
 
 ## Playbook layer
 
@@ -680,7 +697,8 @@ the package root so the CLI and the web UI cannot open SQLite by accident.
 the run record (`#defaultExecutor` is the operator's choice — or `PREFERRED_EXECUTOR_ID` when its
 adapter registered — passed by `argos serve`; a bare host falls back to `paseo`); `#catalogFor(id)`
 drives the existing `model_unavailable` check, so an
-`hc/<template>` missing from `templates.list` is refused exactly like an unknown `provider/model`.
+`hc/<template>` missing from `templates.list`, or a `rex/<name>` with no agent definition, is
+refused exactly like an unknown `provider/model`.
 The id threads to `argos.step` (`StepTaskInput.executor`, committed by `locate`), which resolves
 `registry[checkpoint.executor ?? "paseo"]`; an unregistered id there settles the step as a failed
 task with `executor_unavailable` (a step failure, never a task crash). A retry clone keeps the
@@ -1082,6 +1100,110 @@ code `0` on the next poll; `ARGOS_FAKE_HC_BLOCK_STEP` holds one step's terminal 
 test-only server never depends on whatever core runs on the machine. `test/fakes/hc.ts` is the
 separate, call-by-call port the adapter unit suites drive.
 
+## Rex (`rex`) adapter
+
+`packages/core/src/rex/` is exposed on `@thaodangspace/argos-core/rex`, never from the package root.
+Rex is a **terminal host** reached over one HTTP WebSocket (`GET /api/control`, subprotocol
+`rex.control.v1`, plain JSON: `{"type":"hello","api_revision":N}` → `welcome`,
+then `{type:"request",id,method,payload}` → `{type:"response",id,seq,payload|error}`). `port.ts` is
+the whole seam and holds the one `code` → code table; `client.ts` is the only `node:http`/
+`node:https` user (and the only file that resolves the endpoint), upgrades by hand (masked text
+frames, ping/pong, a `limits.max_message_bytes` cap), connects lazily, and never spawns a `rex`
+process. Nothing under `src/rex` imports `node:net`.
+
+```ts
+interface RexPort {
+  hello(): Promise<RexHello>;                       // welcome: api_revision, api_server_revision, limits
+  serverVersion(): Promise<RexServerVersion>;       // server.version
+  serverStatus(): Promise<RexServerStatus>;         // server.status: pid, instance, session count
+  listSessions(): Promise<RexSession[]>;            // session.list (the adoption scan's first step)
+  createSession(input?): Promise<RexSessionCreated>; // session.create — only when none is labelled argos
+  attach(sessionId): Promise<RexSessionAttach>;     // session.attach, required before list_blocks
+  listBlocks(sessionId): Promise<RexBlock[]>;       // session.list_blocks, detached included
+  newBlock(input): Promise<RexNewBlockResult>;      // session.new_block: one detached terminal
+  blockMethod(input): Promise<unknown>;             // the escape hatch: a block method by name
+  programStatus(sessionId, blockId): Promise<RexProgramStatus>; // …terminal.program_status
+  process(sessionId, blockId): Promise<RexProcess>; // …terminal.process: last_exit, foreground
+  format(sessionId, blockId, input?): Promise<RexFormat>;       // …terminal.format: the screen
+  write(sessionId, blockId, data): Promise<RexWriteResult>;     // …terminal.write
+  closeBlock(sessionId, blockId): Promise<RexCloseBlockResult>; // block.close
+  destroySession(sessionId): Promise<void>;         // session.destroy — only a session Argos created
+}
+```
+
+| Port error | Argos code / behavior |
+|---|---|
+| `RexTransportError` (connect/read/write/close/timeout) | `executor_unreachable` (launch and poll both park to the deadline; a launch retry adopts the block a failed call created) |
+| `RexUnavailableError` (no welcome, another protocol, `api_revision` outside 1–24) | `executor_unavailable` (the registry refuses to advertise the server) |
+| codes `bad_request`, `invalid_params` | `invalid_request` (a bad call is a bug, not a step failure) |
+| codes `session_not_found`, `not_found`, `method_not_found` | the handover family: one relaunch, then `agent_missing` (`session_not_found` alone is the session-reuse path) |
+| `conflict`, `not_supported`, `refused`, `client_unavailable`, `too_large`, `revision_too_low`, `timeout`, `internal`, any unknown code | `step_failed` |
+
+**Endpoint (FR4).** `ARGOS_REX_SERVER`, then `REX_SERVER` (what Rex sets in its own terminals), then
+the platform default (`$XDG_RUNTIME_DIR/rex/server.sock`, the macOS application-support path, the
+Windows named pipe), accepting `unix://`, `npipe://`, `tcp://`, `http://`, `https://`. A malformed
+value is `executor_unreachable`, never reinterpreted, and nothing reads Rex' config or state files.
+
+**Targets (FR9–FR12).** Rex has no template roster, so a `rex` target is an operator-owned **agent
+definition**: `$ARGOS_HOME/rex/agents/<name>.json` = `{argv: string[], cwd?, input:
+"terminal"|"file", promptArg?}` (strict; `cwd` absolute; `promptArg` required for `file`), name from
+the file name, canonical target `rex/<name>`, `rex-server`/`superlogical` accepted spellings.
+`RexCatalog.load(home)` reads it once at serve start (never throws: a malformed file is one reported
+entry), and the host's existing `missingTargets` check turns an absent agent into
+`model_unavailable` before any task. The name is the file's base name, matched against
+`^[a-z0-9][a-z0-9_-]{0,31}$` (so it can never be a path), never a field inside the file.
+`ExecutorInfo.templates` publishes the roster as `rex/<name>`.
+
+**`argos rex agents` is offline** (`node:fs` only, no server, socket, or SQLite): `add|ls|rm` write
+and read that directory, refuse an existing definition without `--force`, check that `argv[0]`
+resolves to an executable regular file, and write atomically at `0600`. A flag value that starts
+with `--` needs the `=` form (`--prompt-arg=--prompt-file`), because the parser would otherwise read
+it as a second flag. `argos serve` reads the directory once at startup, so an edit needs a restart.
+
+**Prompt delivery (FR11).** Two modes, chosen per agent, behind one `deliverPrompt()`: `terminal`
+puts the rendered prompt in `options.initial_input` **byte-identical** at creation, and a `file`
+agent gets `<home>/rex/prompts/<runId>.<stepId>.<attempt>.txt` (`0600` in a `0700` directory,
+atomic write) with `promptArg` and the path appended to the argv. Neither puts the prompt in a log,
+the database, or the run record; only the **path** can appear in an attempt `detail`. `collect`
+removes the file, and every launch sweeps `*.txt` files older than 24 h (a cancelled run never
+reaches `collect`, so the sweep is what eventually removes its file).
+
+**Launch/adoption (FR13–FR15).** Launch adopts by label first — `session.list` → `session.attach` →
+`session.list_blocks`, matching exactly one `argos-<runId 12>-<stepId 24>-<attempt>-<digest 12 hex>`
+(Rex offers **no key/value labels**, so the whole identity is that one string) — then creates one
+**detached** block (`session.new_block`, flavor `com.superlogical.terminal.shell`, never a window):
+`options = {shell: "", command: argv, cwd, exit: {on_completion: false}, initial_input?}`. `shell`
+is the empty string, **never** `"none"` (measured: `"none"` loses the exit code and prints a login
+banner into the adopted screen). `idempotency_key` carries the request id as defence in depth only
+(measured: it does not deduplicate on preview.25). A scan that cannot run, or two matches, is
+`launch_uncertain` naming what it saw — never a blind create.
+
+**Status/collect (FR16–FR19).** `status()` is exactly two calls per existing poll tick:
+`…terminal.program_status` + `…terminal.process`. `working`/`idle`/an unknown word keeps the step
+running; `blocked` is `running` with a `blocked: <msg>` detail (a human may be answering in the
+terminal; the step deadline still governs — never a gate); `done`/`error`, or a `last_exit`, settles.
+A step that declares `outputs` reads the screen **once** (`…terminal.format {format:"text",
+trim:true}`) and parses it with the shared fenced-JSON fallback (`invalid_output` retries as today);
+a step with no declared outputs settles on the exit code. `collect` sends one `block.close`,
+best-effort, and never destroys the session — Rex restores sessions and an operator's session must
+never be touched. The session strategy is one lazily created, reused session labelled `argos`,
+created only when `session.list` has none, shared by every attempt of every run that instance serves,
+and re-created (or re-adopted) plus one retried call on `session_not_found`. A lost block
+(`not_found`/`method_not_found`) gets exactly one handover relaunch with a new label
+(`argos/handover` in the detail), then `agent_missing`. `usage`/COST stays absent: Rex reports no
+provider counters and nothing is estimated.
+
+**Deterministic fake (Phase 6).** `fake.ts` is used only by `ARGOS_FAKE_EXECUTOR=rex`. In-memory by
+default; file-backed when a `statePath` is passed (`argos serve` passes `ARGOS_FAKE_REX_DIR`, else
+`$ARGOS_HOME`). `fake-rex.json` is the atomically rewritten snapshot (sessions, blocks, labels, and
+each block's state, so a finished block is not re-run), `fake-rex-launches.jsonl` the append-only
+`session.new_block` ledger (the E2E counts creations there). Every block is `working` on creation
+and `done` with exit code `0` on the next poll; `ARGOS_FAKE_REX_BLOCK_STEP` holds one step's block
+`working` until `ARGOS_FAKE_REX_RELEASE_FILE` exists. It opens no socket and spawns no program.
+`ARGOS_FAKE_EXECUTOR` selects exactly one fake, so `ARGOS_FAKE_EXECUTOR=rex` registers `rex` and
+leaves `hc` absent (`paseo`, the entry the registry always carries, becomes the default).
+`test/fakes/rex.ts` is the separate, call-by-call port the adapter unit suites drive.
+
 ## Scripts, worktrees, read-only
 
 A script step is dispatched by the same `dispatchStep` effect and settles through the same
@@ -1416,7 +1538,9 @@ Fixtures: `test/fakes/clock.ts` (fake `now()`/timers), `test/fakes/executor.ts` 
 `requestId`, scripted completion, captured prompts/feedback), `test/fakes/paseo.ts` (a labelled
 daemon fake with quota, handover, and `blockCreate`), `test/fakes/hc.ts` (a call-by-call
 `HcPort`: terminals, statuses, turns, exit codes, label filtering, injectable kinds, and a
-`forget()` that models a lost terminal), `test/support/git.ts` (temp repo + local bare
+`forget()` that models a lost terminal), `test/fakes/rex.ts` (the same for `RexPort`: sessions,
+labels, `newBlock` payloads, per-block records/`last_exit`/screen, `forgetBlock()` for the handover,
+`duplicateLabel()` for an ambiguous scan), `test/support/git.ts` (temp repo + local bare
 origin), `test/fixtures/{compat,aliases,invalid,subplaybook,precedence,when,discovery,scripts}`.
 The durable suite covers home/db modes and pid single-writer, mirror-vs-checkpoint equality,
 checkpoint byte identity, diamond/reopen with one agent per step, crash inside `launch` adoption,
@@ -1445,7 +1569,16 @@ correlation/timeout/close, the `kind` table, the catalog, launch adoption (label
 prompt delivery at `turn === 0`, `blocked`/`done`/exit-code status mapping, fenced-output parsing
 and `invalid_output`, one handover then `agent_missing`, `executor_unreachable` at launch vs a parked
 poll, kill-before-`rm` on settle, the production-side fake's block/release knobs and file-backed
-restart adoption, and the adapter's isolation rules. The RPC suite
+restart adoption, and the adapter's isolation rules. The rex suite (`test/rex/`) covers the
+hand-built WebSocket client (handshake, masking, fragmentation, correlation, timeout, close, the
+message cap) over a local socket, the `code` table, the `api_revision` gate, the agent catalog,
+launch/adoption (`shell: ""`, `exit.on_completion: false`, one `newBlock`, `launch_uncertain` on an
+unreadable or ambiguous scan), status/collect (`blocked`, `done`, `error`, `last_exit`, one
+`format`, one `closeBlock`), both prompt modes and the 24 h sweep, the handover, and — through
+`test/rex/fake.test.ts` — the production fake's block/release knobs and file-backed restart
+adoption. `test/rex/docs.test.ts` reads `docs/rex.md` and `AGENTS.md` and fails when an agent name
+pattern, a directory or file name, the `api_revision` range, a prompt-file shape, an environment
+name the code reads, or an `argos rex agents` form drifts from `src/rex/`. The RPC suite
 covers auth, idempotency, SSE, retry, gates, response projection, and the `/schedules` routes
 (codes, statuses, projections); `test/rpc/db.test.ts` runs `/db/stats`, `/db/purge` (dry then
 real), `/db/vacuum`, and the 404/401 cases over a file-backed host. The web suite (`packages/web`) covers the API client (schema validation, stable codes, the 401 hook),
@@ -1513,9 +1646,19 @@ with a temp `ARGOS_HOME` and `ARGOS_FAKE_PASEO=1`:
    temp `XDG_CONFIG_HOME/herdr-core/templates`, and the plan names both programs and all five
    `.md` files. No server and no real core: the manual `smoke` run in `docs/hc-templates.md` is the
    real-machine proof.
+7. *rex restart* (`executor: rex`, `ARGOS_FAKE_EXECUTOR=rex` + `ARGOS_FAKE_REX_DIR`): a 2-step
+   playbook whose steps target `rex/claude`, with a `claude.json` agent definition in the temp home;
+   the fake holds step 2 `working`; poll `argos status --json` and the rex creation ledger
+   (`fake-rex-launches.jsonl`) until step 2's block exists; `SIGKILL`; create the release file;
+   restart on the same home and port; wait for `completed`. Asserts the same run id, the run's
+   `executor` is `rex`, exactly one `session.new_block` per step across both lifetimes (distinct
+   labels, both created by the first pid, request ids `argos:<runId>:<stepId>:1`), and that
+   `fake-hc-launches.jsonl` and `fake-paseo-launches.jsonl` were never created. The startup line is
+   `[argos] executors: rex, paseo (default)`: `ARGOS_FAKE_EXECUTOR` selects exactly one fake, so
+   `hc` is absent and `paseo` — the entry the registry always carries — is the default.
 
-All six scenarios clean up every child (`SIGTERM` then `SIGKILL`) and temp directory in
-`afterEach`; A, B, D, E, and F time out at 120 s and C at 180 s (it may wait a whole minute boundary),
+All seven scenarios clean up every child (`SIGTERM` then `SIGKILL`) and temp directory in
+`afterEach`; A, B, D, E, F, and G time out at 120 s and C at 180 s (it may wait a whole minute boundary),
 with 60 s per wait.
 
 ## Pinned dependency versions
@@ -1649,6 +1792,32 @@ installed copy is still the old one.
   default posture: install herdr-core only where you want its terminals to do the work, and run
   `argos serve --default-executor paseo` where you do not. The server can be pinned per run, per
   playbook, or per schedule (see `docs/architecture.md#security`).
+- **A rex run must pin `executor: rex`.** The server default is `hc` (else `paseo`), so a playbook
+  with no `executor:` key anywhere starts on the server's substrate and a `rex/<name>` target is then
+  `model_unavailable` before any task. Pin `executor: rex`, `defaults.executor: rex`, or start the
+  server with `--default-executor rex`. `ARGOS_FAKE_EXECUTOR=rex` registers only that substrate,
+  never a registry of fakes (so `hc` is absent in that mode and `paseo` is the default).
+- **Rex adoption is label-only.** Rex has no key/value labels and no server-side filter: adoption is
+  one `session.list` → `session.attach` → `session.list_blocks` scan matching the single label
+  `argos-<runId 12>-<stepId 24>-<attempt>-<digest 12 hex>`, and the measured `idempotency_key` is a
+  no-op on preview.25 (two back-to-back calls with one key created two blocks). The crash window is
+  therefore weaker than on `hc`: a scan that cannot run, or two blocks on one label, is
+  `launch_uncertain` naming what it saw, never a blind relaunch, and a label match whose cwd/argv
+  differ is adopted anyway with the mismatch named in the attempt `detail`.
+- **Rex completion is program-reported.** A program that never reports status (`done`/`error`) and
+  never exits runs to its step deadline and fails `step_timeout`, exactly as on `hc`. A `blocked`
+  program is reported as `running` with a `blocked: <msg>` detail, never as a gate, so the step
+  deadline is the bound.
+- **Rex reports no provider counters**, so `usage`/COST stays absent for a rex step (the `hc` rule)
+  and nothing is estimated.
+- **A Rex program runs in the operator's login-shell environment.** `shell: ""` — never `"none"`,
+  which loses the exit code and prints a login banner into the adopted screen — means the user's
+  startup files apply, so `PATH`, prompts, and any exported variable are the shell's. A step's
+  `env:` grants belong to `argos.script` and cannot reach a Rex program (there is no env channel at
+  all), so what a Rex agent sees is the login shell's environment, not the playbook's grants.
+- **A cancelled rex run's prompt file is swept by the next launch.** `collect` removes a `file`-mode
+  prompt file, but a cancelled run never reaches `collect`; the file stays (`0600`, unreadable to
+  anyone but the operator) until the next launch removes `*.txt` files older than 24 h.
 - **A pack upgrade affects only terminals created afterwards; a run is never pinned to a program
   hash.** Unlike a script step (which stores `{path, sha256}` and fails `script_changed`), an hc run
   names a template, and the template names a program path — a terminal that is already running keeps

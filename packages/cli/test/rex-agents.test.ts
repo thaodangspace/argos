@@ -25,7 +25,11 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
-import { RexCatalog } from "@thaodangspace/argos-core/rex";
+import {
+  RexCatalog,
+  createFakeRexPort,
+  createRexStepExecutor,
+} from "@thaodangspace/argos-core/rex";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { rexCheck } from "../src/commands/doctor.js";
@@ -590,6 +594,62 @@ describe("parity with the core catalog (FR9)", () => {
       expect(result.stderr, argv.join(" ")).toContain("agent_invalid");
     }
     expect(existsSync(definitionFile("new"))).toBe(false);
+  });
+
+  it("launches and settles the agent the CLI wrote, through the production fake port", async () => {
+    // The whole chain in one test, with no server and no socket: the CLI writes the file, the
+    // catalog `argos serve` loads reads it, and the executor launches that argv on the
+    // deterministic port `ARGOS_FAKE_EXECUTOR=rex` selects.
+    const added = await invoke([
+      "rex", "agents", "add", "claude", "--argv", JSON.stringify([nodeBin, "step.mjs"]),
+    ]);
+    expect(added.code).toBe(0);
+
+    const catalog = RexCatalog.load(workspace.argos);
+    const port = createFakeRexPort();
+    const executor = createRexStepExecutor({ port, catalog, home: workspace.argos });
+
+    const context = {
+      requestId: "argos:run-1:build:1",
+      label: "argos/run=run-1,argos/step=build,argos/attempt=1",
+      runId: "run-1",
+      stepId: "build",
+      attempt: 1,
+      cwd: workspace.root,
+      target: "rex/claude",
+      targets: ["rex/claude"],
+      prompt: "Do the work.",
+      outcomes: [],
+      outputs: [],
+      outputDefs: {},
+    };
+
+    const launched = await executor.launch(context);
+    expect(launched.target).toBe("rex/claude");
+
+    // The insertion options are exactly what the adapter documents: the CLI's argv, `shell: ""`
+    // (never `"none"`), the step cwd, and the attempt's request id as the idempotency key.
+    const blocks = port.blocks();
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toMatchObject({
+      requestId: "argos:run-1:build:1",
+      shell: "",
+      command: [nodeBin, "step.mjs"],
+      cwd: workspace.root,
+    });
+    expect(blocks[0]?.label).toMatch(/^argos-run-1-build-1-[0-9a-f]{12}$/);
+    // `terminal` mode puts the prompt in the creation; nothing is ever typed afterwards.
+    expect(port.writes).toEqual([]);
+
+    const status = await executor.status({ ...context, agentId: launched.agentId });
+    expect(status.state).toBe("done");
+    expect(status).not.toHaveProperty("errorCode");
+    const collect = executor.collect;
+    if (collect === undefined) throw new Error("the rex executor must implement collect");
+    await expect(collect({ ...context, agentId: launched.agentId, status })).resolves.toEqual({});
+    // One close per settled attempt, and the session is left for the operator.
+    expect(port.closes).toHaveLength(1);
+    expect(port.sessions()).toHaveLength(1);
   });
 
   it("runs the exact command shape `argos doctor` prints", async () => {

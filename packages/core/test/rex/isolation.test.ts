@@ -51,6 +51,9 @@ const NODE_MODULE_PINS: Readonly<Record<string, readonly string[]>> = {
   // Phase 5: `agent-step.ts` owns the `file`-mode prompt file (`<home>/rex/prompts`, 0600 in a 0700
   // directory, swept after 24 h). No other module it loads touches the filesystem.
   "agent-step.ts": ["node:fs", "node:path"],
+  // Phase 6: the production-side fake persists its snapshot and creation ledger in a state
+  // directory (`fake-rex.json`, `fake-rex-launches.jsonl`). It never opens a socket.
+  "fake.ts": ["node:fs", "node:path"],
 };
 
 function sourceFiles(directory: string): string[] {
@@ -201,8 +204,9 @@ describe("rex isolation (FR4)", () => {
   });
 
   it("pins the Node built-ins of every file that touches the system", () => {
-    // `client.ts` owns the socket, `catalog.ts` owns the agent directory, and `agent-step.ts` owns
-    // the prompt file; each is pinned above so a new filesystem/socket call is a deliberate edit.
+    // `client.ts` owns the socket, `catalog.ts` owns the agent directory, `agent-step.ts` owns the
+    // prompt file, and `fake.ts` owns its test-only state directory; each is pinned above so a new
+    // filesystem/socket call is a deliberate edit.
     const byFile: Record<string, string[]> = {};
     for (const file of rexFiles()) {
       const relative = file.slice(SRC.length + "/rex/".length);
@@ -252,6 +256,12 @@ describe("rex isolation (FR4)", () => {
     const reexports = [...index.matchAll(/^export \* from "([^"]+)";$/gm)].map((match) => match[1]);
     // Phase 1 owns port+client; Phase 2 adds the catalog and the step executor; Phase 6 adds the
     // production fake. The list is pinned so a stray module is a deliberate edit here too.
-    expect(reexports).toEqual(["./port.js", "./client.js", "./catalog.js", "./agent-step.js"]);
+    expect(reexports).toEqual([
+      "./port.js",
+      "./client.js",
+      "./catalog.js",
+      "./agent-step.js",
+      "./fake.js",
+    ]);
   });
 });

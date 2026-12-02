@@ -3,7 +3,8 @@
  *
  * It builds the executor registry (`paseo` always, `hc` when a real herdr-core answers inside the
  * 5 s probe or when the test-only `ARGOS_FAKE_EXECUTOR=hc` selects the deterministic fake, `rex`
- * when a real Rex server answers inside the same probe), opens `ArgosHost` (pid file + SQLite +
+ * when a real Rex server answers inside the same probe or when `ARGOS_FAKE_EXECUTOR=rex` selects its
+ * fake), opens `ArgosHost` (pid file + SQLite +
  * `resume()`), ensures the bearer token, starts the loopback RPC server, prints one stderr line
  * naming the registry, and waits for SIGINT/SIGTERM to close both gracefully. The host is retried
  * once on a transient open failure; `storage_locked` and `executor_unavailable` are never retried
@@ -50,9 +51,11 @@ import {
   type HcHerdrLabels,
 } from "@thaodangspace/argos-core/hc";
 import {
+  FAKE_REX_VERSION,
   RexCatalog,
   RexTransportError,
   RexUnavailableError,
+  createFakeRexPort,
   createRexClient,
   createRexStepExecutor,
   type RexClient,
@@ -339,9 +342,11 @@ export interface RexProbeClient {
  * FR8: whether this process may probe a real Rex server at all.
  *
  * A test-only server is hermetic: with `ARGOS_FAKE_PASEO=1` (the Paseo fake) or any
- * `ARGOS_FAKE_EXECUTOR` selection, `rex` is neither probed nor registered, so `npm test` and the
- * E2E suite never depend on whatever Rex happens to run on the machine — the same rule `hc`
- * follows for `ARGOS_FAKE_PASEO=1`.
+ * `ARGOS_FAKE_EXECUTOR` selection, the **real** `rex` client is neither probed nor registered, so
+ * `npm test` and the E2E suite never depend on whatever Rex happens to run on the machine — the
+ * same rule `hc` follows for `ARGOS_FAKE_PASEO=1`. `ARGOS_FAKE_EXECUTOR=rex` is not a probe at all:
+ * {@link buildRexRegistration} registers the deterministic fake before this check, so a test-only
+ * server can run a rex playbook while `ARGOS_FAKE_PASEO=1` is set too.
  */
 export function shouldProbeRex(env: Readonly<Record<string, string | undefined>>): boolean {
   if (env["ARGOS_FAKE_PASEO"] === "1") return false;
@@ -423,12 +428,17 @@ export function rexInfo(probe: RexProbe, catalog: RexCatalog): RexRegistration["
 /**
  * FR8/FR9: the `rex` half of the executor registry.
  *
- * A real server is probed once ({@link probeRex}), its `$ARGOS_HOME/rex/agents` catalog read once,
- * and a `StepExecutor` built over the same live control connection. A failed probe — or an endpoint
- * that cannot even be resolved (a malformed `ARGOS_REX_SERVER`, a platform with no default) — is a
- * **warning**, never a startup failure: the registry does not advertise `rex`, and a run or
- * schedule pinned to it is `executor_unavailable` naming the registered set. A test-only server
- * never probes at all ({@link shouldProbeRex}).
+ * - `ARGOS_FAKE_EXECUTOR=rex` (test only) registers the deterministic fake port, file-backed under
+ *   `ARGOS_FAKE_REX_DIR` (else `$ARGOS_HOME`) so a restarted `argos serve` adopts the blocks its
+ *   predecessor created. No socket is opened, no program is spawned, and the check runs **before**
+ *   {@link shouldProbeRex}, so the fake still registers on a server that is otherwise test-only
+ *   (`ARGOS_FAKE_PASEO=1`, which the E2E needs). `hc` stays absent in that mode: the fake selection
+ *   is one substrate, never a registry of fakes.
+ * - Otherwise a real server is probed once ({@link probeRex}), its `$ARGOS_HOME/rex/agents` catalog
+ *   read once, and a `StepExecutor` built over the same live control connection. A failed probe —
+ *   or an endpoint that cannot even be resolved (a malformed `ARGOS_REX_SERVER`, a platform with no
+ *   default) — is a **warning**, never a startup failure: the registry does not advertise `rex`, and
+ *   a run or schedule pinned to it is `executor_unavailable` naming the registered set.
  *
  * Exported so the failure path can be pinned without a socket (the `hcTemplatesCheck` precedent).
  */
@@ -436,6 +446,21 @@ export async function buildRexRegistration(
   home: string,
   io: CliIo,
 ): Promise<RexRegistration | undefined> {
+  if (process.env["ARGOS_FAKE_EXECUTOR"] === "rex") {
+    io.stderr(
+      "[argos] ARGOS_FAKE_EXECUTOR=rex: using the deterministic rex test executor\n",
+    );
+    const fakeDir = process.env["ARGOS_FAKE_REX_DIR"];
+    const port = createFakeRexPort({ statePath: resolve(fakeDir ?? home) });
+    const catalog = RexCatalog.load(home);
+    return {
+      // `home` is what a `file`-mode agent's prompt file lives under (`<home>/rex/prompts`, FR11).
+      executor: createRexStepExecutor({ port, catalog, home }),
+      catalog,
+      info: rexInfo({ version: FAKE_REX_VERSION, hello: await port.hello() }, catalog),
+      close: async () => undefined,
+    };
+  }
   if (!shouldProbeRex(process.env)) return undefined;
   let client: RexClient;
   try {
