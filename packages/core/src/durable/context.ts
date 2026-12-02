@@ -166,11 +166,29 @@ export type StepAgentStatus =
       readonly detail?: string;
       /** Raw provider result; `collect` re-validates it with the step schema. */
       readonly raw?: RawStepOutput;
+      /**
+       * Why a failed attempt is worth continuing in the same session instead of starting over
+       * (FR18/FR19). An enum, never text: `outage` means the adapter matched a provider outage
+       * *and* the turn reported usage. The step task decides; absent reproduces today's failure.
+       */
+      readonly continueReason?: "outage";
     };
 
 /** Input of the optional final collection pass (structured-output parsing lives here in Phase 6). */
 export interface CollectInput extends AgentStatusInput {
   readonly status: StepAgentStatus;
+}
+
+/**
+ * Input of one continue-in-the-same-agent send (FR20/FR24): the prompt of the agent's own session
+ * is re-entered instead of creating a new agent. `text` is the adapter's **constant**; the durable
+ * layer never interpolates an input, a run id, or a worktree path into it, and it is never persisted.
+ */
+export interface ContinueInput extends AgentStatusInput {
+  /** The adapter's constant prompt. Never stored, logged, or published. */
+  readonly text: string;
+  /** 1-based; the `messageId` suffix, so a resend of the same continue is the same key. */
+  readonly sendIndex: number;
 }
 
 /** The refined result of a finished attempt. Collect may override the polled status. */
@@ -200,12 +218,19 @@ export interface CollectResult {
  * playbook's archive policy says the session no longer needs a person (`ArchiveIR`). It must be
  * idempotent (a restart can call it again) and must not be needed by `collect`, which runs first
  * and may run again after it. An executor without it simply leaves its sessions in place.
+ *
+ * `continue` is optional as well (FR20): it re-enters the **same** agent's session with the
+ * adapter's constant text after a failed attempt the adapter marked `continueReason: "outage"`.
+ * The step task commits its counter before calling it, so an executor may throw and the send is
+ * never issued twice by the same commit; an executor without it cannot be continued at all
+ * (FR27 refuses the policy at start). Nothing calls it until the durable protocol lands.
  */
 export interface StepExecutor {
   launch(input: LaunchInput): Promise<AgentLaunch>;
   status(input: AgentStatusInput): Promise<StepAgentStatus>;
   collect?(input: CollectInput): Promise<CollectResult>;
   archive?(input: AgentStatusInput): Promise<void>;
+  continue?(input: ContinueInput): Promise<void>;
 }
 
 // ------------------------------------------------------------------ task results

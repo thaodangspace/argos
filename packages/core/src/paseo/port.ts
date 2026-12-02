@@ -127,6 +127,25 @@ export interface PaseoPort {
   refresh(agentId: string): Promise<AgentInfo | null>;
   waitForFinish(agentId: string, timeoutMs: number): Promise<FinishResult>;
   /**
+   * Send one message into the agent's live session and resolve once the daemon accepted it.
+   *
+   * Measured (Phase 3 spike, Paseo daemon 0.18.2 + `@getpaseo/client` 0.15.4):
+   *
+   * - A send to an agent whose status is `error` revives the turn with **no** `reload()` and no
+   *   `resumeAgent(handle)`: `error -> running -> idle|error`, a new `activeTurn.turnId`, and a
+   *   timeline entry for the `user_message` carrying this `messageId` plus its reply.
+   * - The daemon dedupes by `messageId`, per agent, across connections: an identical resend is a
+   *   silent no-op, while the same id with different text throws `agent_request_key_conflict` and
+   *   delivers nothing. That dedupe is defence in depth only — the step task's commit-before-send
+   *   is the at-most-once guarantee.
+   * - Omitting `activeTurnBehavior` interrupts a running turn and starts a fresh turn on a
+   *   settled agent, which is exactly what a continue needs, so the port never sends that option.
+   *
+   * A transport failure is classified like every other port call (`paseo_unreachable`); a reused
+   * key is left non-transient, never an outage or a quota error ({@link isRequestKeyConflict}).
+   */
+  send(agentId: string, text: string, options?: { readonly messageId?: string }): Promise<void>;
+  /**
    * Archive the agent. The production port also archives the agent's workspace (its Paseo sidebar
    * row) when the agent is that workspace's only live agent and the workspace is not a Paseo-owned
    * worktree; otherwise only the agent. Idempotent.
@@ -316,6 +335,52 @@ export function isQuotaNotice(text: string | null | undefined): boolean {
   return QUOTA_MESSAGE_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
+/** An agent error longer than this is a real failure report, never a bare outage notice. */
+export const OUTAGE_NOTICE_MAX_LENGTH = 1_000;
+
+/**
+ * Outage phrasings, in the order the adapter cares about: provider overload, then an HTTP 5xx,
+ * then a connection failure. Each is a short fragment a provider writes into the agent's
+ * `lastError` when a turn died for a reason that is not the step's fault — never an answer, a
+ * quota, or a schema-invalid result.
+ */
+const OUTAGE_MESSAGE_PATTERNS: readonly RegExp[] = [
+  // Overloaded.
+  /\boverloaded\b/i,
+  /\bover capacity\b/i,
+  /\b(temporarily|currently) (unavailable|overloaded)\b/i,
+  /\bprovider (is )?(down|unavailable)\b/i,
+  // A 5xx: "HTTP 503", "500 Internal Server Error", "bad gateway", "gateway timeout".
+  /\b5\d{2}\b/,
+  /\binternal server error\b/i,
+  /\bbad gateway\b/i,
+  /\bgateway time-?out\b/i,
+  // Connection failure.
+  /\b(connection|network) (error|reset|refused|closed|lost|failed|failure)\b/i,
+  /\bsocket hang up\b/i,
+  /\b(econnreset|econnrefused|etimedout|epipe|enotfound|ehostunreach|enetunreach)\b/i,
+  /\bfailed to connect\b/i,
+  /\bunable to connect\b/i,
+];
+
+/**
+ * True when an agent's `lastError` is a provider **outage** (FR18): overloaded, an HTTP 5xx, or a
+ * connection failure — the one class of failure a continue can resume in the same session.
+ *
+ * Shaped like {@link isQuotaNotice}: an absent, empty, or over-long text is never an outage (a
+ * real failure report is long), and a text the quota predicate already claims is never one either
+ * — the adapter asks about quota first, and quota keeps its meaning for an ambiguous message
+ * ("503 ... rate limit"). A false negative costs today's retry; a false positive costs at most one
+ * bounded send.
+ */
+export function isOutageNotice(text: string | null | undefined): boolean {
+  if (text === null || text === undefined) return false;
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || trimmed.length > OUTAGE_NOTICE_MAX_LENGTH) return false;
+  if (isQuotaNotice(trimmed)) return false;
+  return OUTAGE_MESSAGE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 /** True when the daemon rejected a label filter as unsupported. */
 export function isLabelFilterUnsupported(error: unknown): boolean {
   if (error instanceof LabelFilterUnsupportedError) return true;
@@ -340,6 +405,24 @@ export function isAgentMissing(error: unknown): boolean {
   return MISSING_MESSAGE_PATTERNS.some((pattern) => pattern.test(message));
 }
 
+/**
+ * The daemon's measured refusal when one `messageId` arrives with different text (Phase 3 spike,
+ * daemon 0.18.2; the string is what the SDK surfaces verbatim as an `Error` message).
+ */
+const REQUEST_KEY_CONFLICT = "agent_request_key_conflict";
+
+/**
+ * True when the daemon refused a reused `messageId` (`agent_request_key_conflict`, measured on
+ * 0.18.2: the same id with different text, which delivers nothing). A caller bug, never a
+ * transient condition: it says nothing about the provider, so it must never be read as an outage,
+ * a quota error, `paseo_unreachable`, or `launch_uncertain`, and a send that hits it settles the
+ * attempt instead of being retried. `classifyPaseoFailure` leaves it untouched for that reason.
+ */
+export function isRequestKeyConflict(error: unknown): boolean {
+  const { message, code } = errorFacts(error);
+  return code === REQUEST_KEY_CONFLICT || message.includes(REQUEST_KEY_CONFLICT);
+}
+
 /** Classification context: the target helps attribute a quota failure to a provider. */
 export interface ClassifyContext {
   readonly target?: string;
@@ -362,6 +445,9 @@ export function classifyPaseoFailure(error: unknown, context: ClassifyContext = 
     return error;
   }
   const { message, code } = errorFacts(error);
+  // A reused `messageId` is a caller bug, never a transient failure: check it before the pattern
+  // table so no future phrasing can turn it into an outage, a quota error, or `paseo_unreachable`.
+  if (isRequestKeyConflict(error)) return error;
   if (isQuotaError(error)) {
     return new QuotaError(message, {
       cause: error,

@@ -49,6 +49,15 @@ export interface FakePaseoResult {
   readonly usage?: Readonly<Record<string, number>>;
 }
 
+/** One `send` the adapter asked the daemon to deliver into an agent's live session. */
+export interface FakePaseoSend {
+  readonly agentId: string;
+  readonly text: string;
+  readonly messageId?: string;
+  /** 1-based ordinal of this send for its agent (the daemon's per-agent message order). */
+  readonly sendIndex: number;
+}
+
 export interface FakePaseoOptions {
   readonly supportsLabelFilter?: boolean;
   /** Default catalog: claude/opus and codex/gpt are known. */
@@ -99,6 +108,8 @@ export class FakePaseoPort implements PaseoPort {
   readonly listCalls: Readonly<Record<string, string>>[] = [];
   readonly archiveCalls: string[] = [];
   readonly waitCalls: { readonly agentId: string; readonly timeoutMs: number }[] = [];
+  /** Every `send` call, in order (the continue protocol's message id and prompt). */
+  readonly sends: FakePaseoSend[] = [];
   readonly quotaTargets = new Set<string>();
   /** Agents whose refresh should throw `AgentMissingError` once (then behave normally). */
   readonly missingAgents = new Set<string>();
@@ -128,6 +139,10 @@ export class FakePaseoPort implements PaseoPort {
     readonly lastMessage?: string | null;
     readonly status?: PaseoAgentStatus;
     readonly archived?: boolean;
+    /** The agent's `lastError` (an error status): the outage/quota heuristic reads this. */
+    readonly errorText?: string | null;
+    /** The turn's reported usage; its presence is what makes an outage continuable (FR18). */
+    readonly usage?: Readonly<Record<string, number>>;
   }): FakePaseoAgent {
     const id = `paseo-agent-${this.#nextAgent}`;
     this.#nextAgent += 1;
@@ -141,6 +156,8 @@ export class FakePaseoPort implements PaseoPort {
       ...(input.output === undefined ? {} : { output: input.output }),
       lastMessage: input.lastMessage ?? null,
       polls: 0,
+      ...(input.errorText === undefined ? {} : { error: input.errorText }),
+      ...(input.usage === undefined ? {} : { usage: input.usage }),
     };
     this.agents.set(id, agent);
     return agent;
@@ -276,6 +293,32 @@ export class FakePaseoPort implements PaseoPort {
       ...(agent.output === undefined ? {} : { output: agent.output }),
       ...(agent.usage === undefined ? {} : { usage: agent.usage }),
     };
+  }
+
+  /**
+   * Deliver one message into the agent's session. Measured daemon behaviour, modelled minimally: a
+   * send to a settled (`error` or `idle`) agent revives the turn (`running`) and clears the last
+   * error, so the next `refresh`/`waitForFinish` sees the new turn instead of the old failure.
+   * A `messageId` is recorded verbatim; the fake does not dedupe (the daemon's key is defence in
+   * depth only — commit-before-send is the guarantee).
+   */
+  async send(
+    agentId: string,
+    text: string,
+    options: { readonly messageId?: string } = {},
+  ): Promise<void> {
+    const agent = this.agents.get(agentId);
+    if (agent === undefined || agent.archived) throw new AgentMissingError(agentId);
+    const sendIndex = this.sends.filter((send) => send.agentId === agentId).length + 1;
+    this.sends.push({
+      agentId,
+      text,
+      ...(options.messageId === undefined ? {} : { messageId: options.messageId }),
+      sendIndex,
+    });
+    agent.status = "running";
+    agent.error = null;
+    agent.lastMessage = null;
   }
 
   async archive(agentId: string): Promise<void> {

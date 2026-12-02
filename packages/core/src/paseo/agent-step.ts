@@ -18,6 +18,9 @@
  * 4. **archive** — when the playbook's archive policy releases the finished attempt, archive the
  *    agent (and its workspace when it is alone there) so the Paseo sidebar keeps only sessions a
  *    person still has to look at.
+ * 5. **continue** — re-enter the same agent's session with one constant prompt after an attempt
+ *    the adapter classified as a provider outage (`continueReason: "outage"`), instead of throwing
+ *    the conversation away. No input, id, or path is ever interpolated into that text (FR24).
  *
  * No LLM ever decides control flow: outcomes are validated against the step's declared enum and
  * the engine routes them.
@@ -30,6 +33,7 @@ import type {
   AgentStepConfig,
   CollectInput,
   CollectResult,
+  ContinueInput,
   ExhaustedTarget,
   LaunchInput,
   StepAgentStatus,
@@ -48,6 +52,7 @@ import {
   isAgentMissing,
   isConnectionError,
   isLabelFilterUnsupported,
+  isOutageNotice,
   isQuotaError,
   isQuotaNotice,
   LabelFilterUnsupportedError,
@@ -97,6 +102,15 @@ export class ProviderExhaustedError extends ArgosError {
 const DEFAULT_HANDOVER_NOTE =
   "Your previous agent session was archived mid-step. A new session has been started for you. " +
   "Continue the same task from the current workspace state; do not restart work that is already done.";
+
+/**
+ * FR24: the one text a continue sends back into the agent's own session. A constant — never
+ * interpolated with an input, a run or step id, a worktree path, or feedback — because it must
+ * never be able to carry a secret anywhere, and it must never reach the run record, the history,
+ * the checkpoint, an error message, a log, or RPC. Exported so a test can compare it byte for byte.
+ */
+export const CONTINUE_PROMPT =
+  "The previous turn ended in a provider outage. Continue from where you stopped; do not repeat finished work.";
 
 /** Render the only template variable the adapter owns (`{{ feedback }}`). */
 function renderFeedback(prompt: string, feedback: string | undefined): string {
@@ -433,6 +447,13 @@ export function createAgentStepExecutor(options: AgentStepExecutorOptions): Step
           state: "done",
           errorCode: "step_failed",
           ...(info.error === null || info.error === undefined ? {} : { feedback: info.error }),
+          // FR18/FR19: only a provider outage *after* a turn that reported usage may be continued
+          // in the same session — usage proves the turn actually reached the provider, so an agent
+          // that never started gains nothing. Quota keeps priority above (it relaunches a target),
+          // and a no-usage / unmatched error keeps today's plain failure. The step task decides.
+          ...(info.usage !== undefined && isOutageNotice(info.error)
+            ? { continueReason: "outage" as const }
+            : {}),
         };
       }
 
@@ -461,6 +482,24 @@ export function createAgentStepExecutor(options: AgentStepExecutorOptions): Step
       const validated = validateFinish(input, finish, info);
       if (validated !== null) return validated;
       return quotaRelaunch(input, (finish.lastMessage ?? info.lastMessage ?? "").trim() || undefined);
+    },
+
+    /**
+     * Re-enter the agent's own session with {@link CONTINUE_PROMPT} after an attempt the adapter
+     * marked `continueReason: "outage"` (FR20/FR22/FR24). The `messageId` is
+     * `<requestId>#<sendIndex>`, so a resend of one continue is the same daemon key (defence in
+     * depth; commit-before-send is the guarantee). A transport failure becomes
+     * `paseo_unreachable` so the step task parks to the deadline; a reused key stays
+     * `step_failed` ({@link isRequestKeyConflict}). Nothing calls this until Phase 5.
+     */
+    async continue(input: ContinueInput): Promise<void> {
+      try {
+        await port.send(input.agentId, input.text, {
+          messageId: `${input.requestId}#${input.sendIndex}`,
+        });
+      } catch (error) {
+        throw toArgosError(error, input.target);
+      }
     },
 
     /**
