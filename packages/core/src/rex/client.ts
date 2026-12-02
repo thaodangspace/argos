@@ -413,6 +413,18 @@ function asRecord(value: unknown, method: string): Record<string, unknown> {
   return value;
 }
 
+/**
+ * FR6: the frame cap a welcome advertises.
+ *
+ * An absent `limits` block, an absent field, and a non-finite or non-positive value all mean "no
+ * limit from the server", which is bounded by Argos' own {@link REX_DEFAULT_MAX_MESSAGE_BYTES} —
+ * never by `0`, which would refuse every frame the server itself sends.
+ */
+function messageLimit(value: unknown): number {
+  const limit = numberOr(value, REX_DEFAULT_MAX_MESSAGE_BYTES);
+  return limit > 0 ? limit : REX_DEFAULT_MAX_MESSAGE_BYTES;
+}
+
 function toHello(value: Record<string, unknown>): RexHello {
   const limits = isRecord(value["limits"]) ? value["limits"] : {};
   const client = isRecord(value["client"]) ? value["client"] : undefined;
@@ -420,7 +432,7 @@ function toHello(value: Record<string, unknown>): RexHello {
     protocol: stringOr(value["protocol"], ""),
     api_revision: numberOr(value["api_revision"], 0),
     api_server_revision: numberOr(value["api_server_revision"], 0),
-    limits: { max_message_bytes: numberOr(limits["max_message_bytes"], 0) },
+    limits: { max_message_bytes: messageLimit(limits["max_message_bytes"]) },
     client:
       client === undefined
         ? null

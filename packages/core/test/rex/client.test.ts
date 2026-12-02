@@ -78,6 +78,8 @@ class TestServer {
   endpoint = "";
   /** The welcome's `max_message_bytes`. */
   maxMessageBytes = 1_048_576;
+  /** Whether the welcome carries a `limits` block at all (a server may advertise no ceiling). */
+  sendLimits = true;
   handler: RequestHandler = (request, server, socket) => {
     server.reply(socket, request.id, { echo: request.method });
   };
@@ -177,7 +179,7 @@ class TestServer {
     this.writeJson(socket, {
       type: "welcome",
       protocol: REX_PROTOCOL,
-      limits: { max_message_bytes: this.maxMessageBytes },
+      ...(this.sendLimits ? { limits: { max_message_bytes: this.maxMessageBytes } } : {}),
       client: { id: "client:test", reconnect_token: "tok_test" },
       api_revision: REX_API_REVISION_MAX,
       api_server_revision: REX_API_REVISION_MAX,
@@ -583,6 +585,28 @@ describe("rex calls (FR6)", () => {
     const error = await rejection(rex.serverVersion());
     expect(isRexTransportError(error)).toBe(true);
     expect((error as RexTransportError).message).toContain("masked");
+  });
+
+  it("treats a welcome with no limits block as Argos' own cap, never a zero-byte cap", async () => {
+    const server = await startServer();
+    server.sendLimits = false;
+    const rex = client(server);
+    expect((await rex.hello()).limits.max_message_bytes).toBe(REX_DEFAULT_MAX_MESSAGE_BYTES);
+    // The round trip is the assertion that matters: this response frame is far above zero bytes,
+    // so a `0` here would have failed the connection as "above the 0-byte limit".
+    expect(await rex.serverStatus()).toMatchObject({ pid: 0 });
+  });
+
+  it("treats a non-positive advertised max_message_bytes as no ceiling at all", async () => {
+    for (const advertised of [0, -1]) {
+      const server = await startServer();
+      server.maxMessageBytes = advertised;
+      const rex = client(server);
+      expect((await rex.hello()).limits.max_message_bytes, String(advertised)).toBe(
+        REX_DEFAULT_MAX_MESSAGE_BYTES,
+      );
+      expect(await rex.serverStatus()).toBeDefined();
+    }
   });
 
   it("refuses a frame above the advertised max_message_bytes before decoding it", async () => {

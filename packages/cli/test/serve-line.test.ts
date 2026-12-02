@@ -8,15 +8,18 @@
 
 import { describe, expect, it } from "vitest";
 
+import { type HcClient } from "@thaodangspace/argos-core/hc";
 import { RexCatalog, RexTransportError, RexUnavailableError } from "@thaodangspace/argos-core/rex";
 
 import {
+  buildHcRegistration,
   buildRexRegistration,
   formatExecutorLine,
   formatScheduleFireLine,
   probeRex,
   resolveDefaultExecutor,
   rexInfo,
+  shouldProbeHc,
   shouldProbeRex,
   type ScheduleFireEvent,
 } from "../src/commands/serve.js";
@@ -138,6 +141,75 @@ describe("argos serve executor startup (FR9, FR16, FR20)", () => {
     expect(resolveDefaultExecutor("paseo", true)).toBe("paseo");
     expect(resolveDefaultExecutor("hc", false)).toBe("hc");
     expect(resolveDefaultExecutor("rex", true)).toBe("rex");
+  });
+
+  it("probes herdr-core only on a server that is not test-only", async () => {
+    // The real path: no test executor was selected (an empty value is no selection).
+    expect(shouldProbeHc({})).toBe(true);
+    expect(shouldProbeHc({ ARGOS_FAKE_EXECUTOR: "" })).toBe(true);
+    // Any fake selection is hermetic — including a fake that is another substrate entirely, so a
+    // `ARGOS_FAKE_EXECUTOR=rex` server can never have a real core become its default.
+    expect(shouldProbeHc({ ARGOS_FAKE_PASEO: "1" })).toBe(false);
+    expect(shouldProbeHc({ ARGOS_FAKE_EXECUTOR: "hc" })).toBe(false);
+    expect(shouldProbeHc({ ARGOS_FAKE_EXECUTOR: "rex" })).toBe(false);
+    expect(shouldProbeHc({ ARGOS_FAKE_PASEO: "1", ARGOS_FAKE_EXECUTOR: "rex" })).toBe(false);
+
+    const home = makeTempHome();
+    const restore = withEnv({ ARGOS_FAKE_EXECUTOR: "rex", ARGOS_FAKE_REX_DIR: home.home });
+    let probes = 0;
+    try {
+      const captured = capture();
+      // A factory that refuses is the proof that no probe was attempted: it is never called.
+      const hc = await buildHcRegistration(home.home, captured.io, () => {
+        probes += 1;
+        throw new Error("a test-only server must not probe herdr-core");
+      });
+      expect(hc).toBeUndefined();
+      expect(probes).toBe(0);
+      expect(captured.stderr()).toBe("");
+      // So the registry is the selected fake plus `paseo`, and nothing is marked `hc (default)`.
+      expect(
+        formatExecutorLine([
+          { ...REX_EXECUTOR, default: false },
+          { ...PASEO_EXECUTOR, default: true },
+        ]),
+      ).toBe("[argos] executors: rex, paseo (default)\n");
+    } finally {
+      restore();
+      home.cleanup();
+    }
+  });
+
+  it("still probes a real core when no test executor was selected", async () => {
+    const home = makeTempHome();
+    // Empty means unset: neither the Paseo fake nor a fake substrate is selected.
+    const restore = withEnv({ ARGOS_FAKE_EXECUTOR: "", ARGOS_FAKE_PASEO: "" });
+    let probes = 0;
+    try {
+      const captured = capture();
+      const hc = await buildHcRegistration(home.home, captured.io, () => {
+        probes += 1;
+        return {
+          hello: async () => {
+            throw new Error("no herdr-core on this machine");
+          },
+          serverStatus: async () => {
+            throw new Error("must not be called");
+          },
+          templatesList: async () => {
+            throw new Error("must not be called");
+          },
+          close: async () => undefined,
+        } as unknown as HcClient;
+      });
+      // The guard is what skips the probe, not an unconditional skip: the real path still tries.
+      expect(probes).toBe(1);
+      expect(hc).toBeUndefined();
+      expect(captured.stderr()).toContain("herdr-core is not available");
+    } finally {
+      restore();
+      home.cleanup();
+    }
   });
 
   it("only probes rex on a server that is not test-only", () => {

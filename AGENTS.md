@@ -1096,8 +1096,11 @@ default; file-backed when a `statePath` is passed (`argos serve` passes `ARGOS_F
 finished terminal is not re-run), `fake-hc-launches.jsonl` the append-only `terminal.run` ledger
 (the E2E counts creations there). Every terminal is `working` on creation and `finished` with exit
 code `0` on the next poll; `ARGOS_FAKE_HC_BLOCK_STEP` holds one step's terminal `working` until
-`ARGOS_FAKE_HC_RELEASE_FILE` exists. `ARGOS_FAKE_PASEO=1` alone does **not** register hc, so a
-test-only server never depends on whatever core runs on the machine. `test/fakes/hc.ts` is the
+`ARGOS_FAKE_HC_RELEASE_FILE` exists. `ARGOS_FAKE_PASEO=1` — and every other fake selection, such as
+`ARGOS_FAKE_EXECUTOR=rex` — leaves hc unregistered, because a real core is probed only when
+`ARGOS_FAKE_EXECUTOR` is unset/empty and `ARGOS_FAKE_PASEO` is not `1` (`shouldProbeHc`, the same
+rule `shouldProbeRex` applies); a test-only server therefore never depends on whatever core runs on
+the machine. `test/fakes/hc.ts` is the
 separate, call-by-call port the adapter unit suites drive.
 
 ## Rex (`rex`) adapter
@@ -1166,7 +1169,9 @@ agent gets `<home>/rex/prompts/<runId>.<stepId>.<attempt>.txt` (`0600` in a `070
 atomic write) with `promptArg` and the path appended to the argv. Neither puts the prompt in a log,
 the database, or the run record; only the **path** can appear in an attempt `detail`. `collect`
 removes the file, and every launch sweeps `*.txt` files older than 24 h (a cancelled run never
-reaches `collect`, so the sweep is what eventually removes its file).
+reaches `collect`, so the sweep is what eventually removes its file). An interrupted write leaves a
+`<name>.txt.argos-tmp-<pid>-<n>` sibling behind instead of the `.txt` file, so the sweep matches that
+shape too — it holds a prompt either way.
 
 **Launch/adoption (FR13–FR15).** Launch adopts by label first — `session.list` → `session.attach` →
 `session.list_blocks`, matching exactly one `argos-<runId 12>-<stepId 24>-<attempt>-<digest 12 hex>`
@@ -1817,7 +1822,8 @@ installed copy is still the old one.
   all), so what a Rex agent sees is the login shell's environment, not the playbook's grants.
 - **A cancelled rex run's prompt file is swept by the next launch.** `collect` removes a `file`-mode
   prompt file, but a cancelled run never reaches `collect`; the file stays (`0600`, unreadable to
-  anyone but the operator) until the next launch removes `*.txt` files older than 24 h.
+  anyone but the operator) until the next launch removes `*.txt` files older than 24 h. The same
+  sweep collects the `.txt.argos-tmp-<pid>-<n>` sibling an interrupted write leaves behind.
 - **A pack upgrade affects only terminals created afterwards; a run is never pinned to a program
   hash.** Unlike a script step (which stores `{path, sha256}` and fails `script_changed`), an hc run
   names a template, and the template names a program path — a terminal that is already running keeps

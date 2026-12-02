@@ -144,7 +144,9 @@ the block's next poll. The file is removed by `collect`, which covers success, f
 `invalid_output` retry, and the `step_timeout` collection. **A cancelled run never reaches
 `collect`** (the durable cancel path has no executor hook), so its file stays until the next launch's
 sweep: every launch removes `*.txt` files in `<home>/rex/prompts` older than 24 h, best effort, and
-a sweep failure never fails a launch. A `file`-mode agent with no `home` (a hand-built executor in a
+a sweep failure never fails a launch. An interrupted write leaves a `<name>.txt.argos-tmp-<pid>-<n>
+sibling behind instead, so the sweep matches that shape too (it holds a prompt either way). A
+`file`-mode agent with no `home` (a hand-built executor in a
 test) is refused with `step_failed` naming the agent, before any block is created.
 
 ## Measured on `0.1.0-preview.25`
@@ -185,7 +187,9 @@ nothing else — no `rex` process is ever spawned and no Rex configuration or st
   the negotiated `api_revision` (the revision every later message on this connection uses), the
   server's own newest (`api_server_revision`), and the connection limits. `request`/`response` are
   correlated by `id`; `seq` is the server's per-connection sequence number and is ignored by the
-  client beyond parsing. Frames above `limits.max_message_bytes` are refused client-side.
+  client beyond parsing. Frames above `limits.max_message_bytes` are refused client-side; a
+  `welcome` that advertises no limit (an absent `limits` block, or a non-finite/non-positive value)
+  is bounded by Argos' own `REX_DEFAULT_MAX_MESSAGE_BYTES`, never by a `0`-byte cap.
 - **The range.** `api_revision` **1–24** is what this adapter was built for. Anything else (or a
   `welcome` that never arrives, or a different `protocol`) is `executor_unavailable` at probe time,
   naming both revisions — `argos serve` starts without `rex` rather than failing inside a step.

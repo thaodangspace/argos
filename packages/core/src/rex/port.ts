@@ -69,7 +69,11 @@ export const REX_API_REVISION_MAX = 24;
  */
 export const REX_DEFAULT_TIMEOUT_MS = 10_000;
 
-/** Default message cap, until the welcome's `limits.max_message_bytes` replaces it (FR6). */
+/**
+ * Default message cap, until the welcome's `limits.max_message_bytes` replaces it (FR6). A welcome
+ * that advertises no limit (an absent block, or a non-finite/non-positive value) leaves this cap in
+ * place rather than narrowing it to zero.
+ */
 export const REX_DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024;
 
 /** The block creator and the flavor a step's terminal is created from (FR13). */
@@ -111,6 +115,11 @@ export interface RexHello {
   readonly api_revision: number;
   readonly api_server_revision: number;
   readonly limits: {
+    /**
+     * The frame cap for both directions: the welcome's own `max_message_bytes`, or
+     * {@link REX_DEFAULT_MAX_MESSAGE_BYTES} when the server advertised none (an absent, non-finite,
+     * or non-positive value is never a `0`-byte cap).
+     */
     readonly max_message_bytes: number;
   };
   readonly client: RexClientInfo | null;

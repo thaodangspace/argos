@@ -48,6 +48,7 @@ import {
   createFakeHcPort,
   createHcClient,
   createHcStepExecutor,
+  type HcClient,
   type HcHerdrLabels,
 } from "@thaodangspace/argos-core/hc";
 import {
@@ -122,6 +123,21 @@ export function resolveDefaultExecutor(
 ): ExecutorId {
   if (requested !== undefined) return requested;
   return hcRegistered ? PREFERRED_EXECUTOR_ID : DEFAULT_EXECUTOR_ID;
+}
+
+/**
+ * FR9: whether this process may probe a real herdr-core at all.
+ *
+ * A test-only server is hermetic: with `ARGOS_FAKE_PASEO=1` (the Paseo fake) or any
+ * `ARGOS_FAKE_EXECUTOR` selection (`hc`, `rex`, …), the **real** `hc` client is neither probed nor
+ * registered, so `npm test` and the E2E suite never depend on whatever core happens to run on the
+ * machine — the same rule {@link shouldProbeRex} applies to `rex`. An empty `ARGOS_FAKE_EXECUTOR` is
+ * no selection, so a real core is probed.
+ */
+export function shouldProbeHc(env: Readonly<Record<string, string | undefined>>): boolean {
+  if (env["ARGOS_FAKE_PASEO"] === "1") return false;
+  const fake = env["ARGOS_FAKE_EXECUTOR"];
+  return fake === undefined || fake.trim().length === 0;
 }
 
 function configuredPort(value: string | undefined): number {
@@ -238,17 +254,23 @@ export function herdrLabels(): HcHerdrLabels | undefined {
  * - `ARGOS_FAKE_EXECUTOR=hc` (test only) registers the deterministic fake port, file-backed under
  *   `ARGOS_FAKE_HC_DIR` (else `$ARGOS_HOME`) so a restarted `argos serve` adopts the terminals its
  *   predecessor created. No socket is opened and no real core is probed.
- * - Otherwise a real core is probed inside {@link PROBE_TIMEOUT_MS}: `hello` (protocol
- *   generation 1) then `server.status`, then `templates.list` for the `hc/<template>` catalog. A
- *   down/incompatible/missing core is a **warning**, never a startup failure: the registry simply
- *   does not advertise `hc`, and every other substrate keeps working.
+ * - Otherwise, on a server that is not test-only ({@link shouldProbeHc}), a real core is probed
+ *   inside {@link PROBE_TIMEOUT_MS}: `hello` (protocol generation 1) then `server.status`, then
+ *   `templates.list` for the `hc/<template>` catalog. A down/incompatible/missing core is a
+ *   **warning**, never a startup failure: the registry simply does not advertise `hc`, and every
+ *   other substrate keeps working.
  *
- * With `ARGOS_FAKE_PASEO=1` and no `ARGOS_FAKE_EXECUTOR`, `hc` is deliberately absent: a test-only
- * server must not depend on whatever core happens to run on the machine.
+ * Any other fake selection (`ARGOS_FAKE_PASEO=1`, `ARGOS_FAKE_EXECUTOR=rex`, …) leaves `hc`
+ * deliberately absent: a test-only server must not depend on whatever core happens to run on the
+ * machine.
+ *
+ * Exported, with the client injectable, so the probe rule can be pinned without a socket (the
+ * `buildRexRegistration` precedent).
  */
-async function buildHcRegistration(
+export async function buildHcRegistration(
   home: string,
   io: CliIo,
+  createClient: () => HcClient = createHcClient,
 ): Promise<HcRegistration | undefined> {
   const herdr = herdrLabels();
   if (process.env["ARGOS_FAKE_EXECUTOR"] === "hc") {
@@ -270,9 +292,9 @@ async function buildHcRegistration(
       close: async () => undefined,
     };
   }
-  if (process.env["ARGOS_FAKE_PASEO"] === "1") return undefined;
+  if (!shouldProbeHc(process.env)) return undefined;
 
-  const client = createHcClient();
+  const client = createClient();
   try {
     const hello = await within(client.hello(), PROBE_TIMEOUT_MS);
     if (hello.generation !== HC_PROTOCOL_GENERATION) {
@@ -344,7 +366,7 @@ export interface RexProbeClient {
  * A test-only server is hermetic: with `ARGOS_FAKE_PASEO=1` (the Paseo fake) or any
  * `ARGOS_FAKE_EXECUTOR` selection, the **real** `rex` client is neither probed nor registered, so
  * `npm test` and the E2E suite never depend on whatever Rex happens to run on the machine — the
- * same rule `hc` follows for `ARGOS_FAKE_PASEO=1`. `ARGOS_FAKE_EXECUTOR=rex` is not a probe at all:
+ * same rule {@link shouldProbeHc} applies to `hc`. `ARGOS_FAKE_EXECUTOR=rex` is not a probe at all:
  * {@link buildRexRegistration} registers the deterministic fake before this check, so a test-only
  * server can run a rex playbook while `ARGOS_FAKE_PASEO=1` is set too.
  */

@@ -45,6 +45,7 @@ import {
 } from "../../src/rex/agent-step.js";
 import { RexCatalog } from "../../src/rex/catalog.js";
 import type { RexPort } from "../../src/rex/port.js";
+import { RexTransportError } from "../../src/rex/port.js";
 import { FakeRexPort } from "../fakes/rex.js";
 
 const PROMPT = "Implement the change.";
@@ -149,6 +150,25 @@ function seedAdopted(
   return { blockId, sessionId };
 }
 
+/**
+ * A Rex server whose `terminal.write` cannot be reached while every other call still answers: the
+ * shape of a transport failure on the fallback write alone (the two status calls come first).
+ */
+class FlakyWriteRexPort extends FakeRexPort {
+  down = true;
+  attempts = 0;
+
+  override async write(sessionId: string, blockId: string, data: string) {
+    this.attempts += 1;
+    if (this.down) {
+      throw new RexTransportError("cannot reach the rex server at unix:///fake/rex/server.sock", {
+        endpoint: "unix:///fake/rex/server.sock",
+      });
+    }
+    return super.write(sessionId, blockId, data);
+  }
+}
+
 // ------------------------------------------------------------------ terminal mode (FR11)
 
 describe("rex prompt delivery — terminal mode (FR11)", () => {
@@ -211,6 +231,30 @@ describe("rex prompt delivery — terminal mode (FR11)", () => {
       await executor.status(statusInput(blockId, input));
     }
     expect(port.writes).toHaveLength(1);
+  });
+
+  it("maps a fallback write's failure like every other port call, still at most one write", async () => {
+    const port = new FlakyWriteRexPort();
+    const { executor } = subject(port);
+    const input = plainInput();
+    const { blockId } = seedAdopted(port, input);
+    await executor.launch({ ...input, priorCreateAttempt: true });
+
+    // A transport failure on the write is `executor_unreachable`, exactly as a failed poll is, so
+    // `argos.step` parks the step instead of failing the attempt — and nothing was delivered.
+    const error = await rejected(executor.status(statusInput(blockId, input)));
+    expectCode(error, "executor_unreachable");
+    expect(port.attempts).toBe(1);
+    expect(port.writes).toEqual([]);
+    expect(port.blockFor(blockId)?.delivered).toBe(false);
+
+    // The retry poll is that one permitted successful write; the poll after it is silent again.
+    port.down = false;
+    await executor.status(statusInput(blockId, input));
+    await executor.status(statusInput(blockId, input));
+    expect(port.attempts).toBe(2);
+    expect(port.writes).toHaveLength(1);
+    expect(port.blockFor(blockId)?.delivered).toBe(true);
   });
 
   it("waits the two-poll idle grace for a program that never reports idle", async () => {
@@ -403,6 +447,31 @@ describe("rex prompt delivery — file mode (FR11)", () => {
 
       expect(existsSync(stale)).toBe(false);
       expect(existsSync(fresh)).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("sweeps an interrupted write's temp prompt file and keeps a fresh one", async () => {
+    const home = tempHome();
+    try {
+      const dir = join(home, REX_PROMPTS_DIR);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      // The shape a process killed between `writeFileSync` and `renameSync` leaves behind.
+      const staleTemp = join(dir, "01ARZ3NDEKTSV4RRFFQ69G5FAV.gone.1.txt.argos-tmp-4242-0");
+      const freshTemp = join(dir, "01ARZ3NDEKTSV4RRFFQ69G5FAV.kept.1.txt.argos-tmp-4242-1");
+      writeFileSync(staleTemp, "half a prompt", { mode: 0o600 });
+      writeFileSync(freshTemp, "half a prompt", { mode: 0o600 });
+      const longAgo = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      utimesSync(staleTemp, longAgo, longAgo);
+
+      const port = new FakeRexPort();
+      const { executor } = subject(port, home);
+      await executor.launch(fileInput());
+
+      // It is a prompt at rest with no other cleanup path, so the 24 h sweep matches it too.
+      expect(existsSync(staleTemp)).toBe(false);
+      expect(existsSync(freshTemp)).toBe(true);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

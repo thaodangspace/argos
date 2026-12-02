@@ -144,6 +144,13 @@ const PROMPT_IDLE_GRACE_POLLS = 2;
 let promptTmpCounter = 0;
 
 /**
+ * The marker of the temp sibling `writePromptFile` renames into place. The sweep matches it as well
+ * as `.txt`: a process killed between the write and the rename leaves one of these behind, and it
+ * holds a prompt, so a plain `.txt` filter would never collect it.
+ */
+const PROMPT_TMP_MARKER = ".argos-tmp-";
+
+/**
  * A block that is gone. `session_not_found` is **not** in this set: it is the session-reuse path
  * (`withSession`), and only `not_found`/`method_not_found` mean the block itself was lost (FR18).
  */
@@ -429,6 +436,9 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
    * cancelled while the step was live (a cancelled run never reaches `collect`, so nothing else can
    * remove that file). A failure here never fails a launch: the file is unreadable to anyone but
    * this user and the next launch tries again.
+   *
+   * An interrupted write leaves `<file>.argos-tmp-<pid>-<n>` behind rather than `<file>`, so both
+   * shapes are swept, under the same 24 h TTL.
    */
   function sweepPromptFiles(dir: string): void {
     const cutoff = Date.now() - PROMPT_FILE_TTL_MS;
@@ -439,7 +449,7 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
       return;
     }
     for (const entry of entries) {
-      if (!entry.endsWith(".txt")) continue;
+      if (!entry.endsWith(".txt") && !entry.includes(PROMPT_TMP_MARKER)) continue;
       const path = join(dir, entry);
       try {
         if (statSync(path).mtimeMs < cutoff) rmSync(path, { force: true });
@@ -480,7 +490,7 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
     }
     sweepPromptFiles(dir);
     const file = join(dir, promptFileName(input));
-    const temporary = `${file}.argos-tmp-${process.pid}-${promptTmpCounter}`;
+    const temporary = `${file}${PROMPT_TMP_MARKER}${process.pid}-${promptTmpCounter}`;
     promptTmpCounter += 1;
     try {
       writeFileSync(temporary, prompt, { mode: 0o600 });
@@ -522,8 +532,10 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
    *   (`idle` is the program saying it is waiting for input), or on the first poll after
    *   {@link PROMPT_IDLE_GRACE_POLLS} polls when it never reports `idle` at all.
    *
-   * Returns the bounded note for that poll's `detail` (never the prompt). A transient write failure
-   * throws, so the step parks and the next poll retries — still at most one successful write.
+   * Returns the bounded note for that poll's `detail` (never the prompt). A write failure is mapped
+   * like every other port call (`executor_unreachable` for a transport failure), so the step parks
+   * and the next poll retries — still at most one successful write, because the delivery record is
+   * only settled after a write succeeds.
    */
   async function deliverPrompt(
     input: AgentStatusInput,
@@ -549,7 +561,15 @@ export function createRexStepExecutor(options: RexStepExecutorOptions): StepExec
       deliveries.set(input.agentId, { state: "pending", polls });
       return undefined;
     }
-    await withSession((sessionId) => port.write(sessionId, input.agentId, prompt));
+    try {
+      await withSession((sessionId) => port.write(sessionId, input.agentId, prompt));
+    } catch (error) {
+      // Mapped exactly like the `programStatus`/`process` calls above (and outside `withSession`, so
+      // that call's `session_not_found` recovery still runs): a transport failure reaches `argos.step`
+      // as `executor_unreachable`, which parks the step for the next poll. The delivery record is
+      // only settled after a successful write, so that poll is still the one permitted write.
+      throw toArgosError(error, input.target);
+    }
     deliveries.set(input.agentId, { state: "written" });
     return bounded(`typed the prompt into rex block ${input.agentId} (no initial_input)`);
   }
