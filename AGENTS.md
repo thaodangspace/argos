@@ -471,7 +471,8 @@ read model's schema): `run_started`, `select`, `dispatch`, `settle`, `gate`, `ga
 `script_repinned` (FR3.4 — one line per re-pinned script, `detail` = `<name>: <from> -> <to>`), and
 `forked_from` (the first event after `run_started` on a forked run; `stepId` is the fork point and
 `detail` = `<parentRunId>@<stepId>`; the hashes live in `RunRecord.forkedFrom`), and `continue`
-(one line per same-agent send; `detail` = `outage -> <n>`, `at` = the send's own instant, written
+(one line per same-agent send; `detail` = `outage -> <n>`, `at` = the send's own instant,
+`attempt` = the step task's attempt, written
 by the run task in the settle commit from the step receipt). Adding an event is
 two edits, not one: the list in `src/history.ts` and the shared `historyText`/`historyTone`
 switches in `view/step-log.ts` (the compiler requires the second).
@@ -809,16 +810,23 @@ id. `done` creates `auto` after-task children and commits the terminal outcome.
    false`, and the send's instant in `continueAt` **before** calling `executor.continue`, then
    parks; a `running` poll sets `continueObservedRunning: true`, and a later continue needs it, so
    a dead send cannot burn the budget. A thrown `paseo_unreachable`/`executor_unreachable` parks
-   to the step deadline; every other throw settles the attempt. `attempt`, `requestId`, `agentId`,
-   `label`, `deadlineAt`, and `retries` never move, so a continue is not a retry.
+   **without spending the budget** — the pre-send checkpoint is committed, so the resend reuses the
+   same `<requestId>#<n>`, which the daemon dedupes by `messageId` + text — while a crash fires no
+   catch and still loses one send. Every other throw settles the attempt. `attempt`, `requestId`,
+   `agentId`, `label`, `deadlineAt`, and `retries` never move, so a continue is not a retry.
 4. `collect` optionally calls `collect()`, normalizes outputs to scalars (`invalid_output` on a
    non-scalar), applies the readonly comparison, and commits a terminal completed task carrying
    `{ stepId, attempt, requestId, outcome?, outputs?, errorCode?, agentId?, target?, usage?,
    continues?: [{n, at}] }`. A failed step is a completed task with an `errorCode`. The receipt's
-   `continues` list is numbers only and bounded at 10; the run task turns it into one `continue`
-   history event per entry in the settle commit (the step task never writes the run's history),
-   and the engine stores the count as `AttemptRecord.continues` (absent when zero) for the read
-   model.
+   `continues` list is numbers only and bounded at 10, with `n` the send's position in the step's
+   ledger; the run task turns it into one `continue` history event per entry in the settle commit
+   (the step task never writes the run's history), and the engine stores the count as
+   `AttemptRecord.continues` (absent when zero) for the read model.
+
+`continues` on the `argos.step` checkpoint is the **current local attempt's** continue budget, while
+`continueAt` is the send ledger of the step's whole attempt chain (numbers only, 1-based position).
+A local retry resets the budget — a retry is a fresh attempt with a fresh budget — and deliberately
+keeps the ledger, so a send that already happened still reaches the history and the count.
 
 Errors are explicit: `startAfterTask` is recorded as `after_queued` and executed by `done`;
 `decisionRejected` is logged as `effect_skipped` (the host validates first, so it is a bug
@@ -851,14 +859,19 @@ most `max` sends (1..10, default 2), one `requestId`/`agentId`/attempt, and one 
 event per send. The step commits the counter, the observation flag, and the send's instant **before**
 calling `executor.continue` (the `launchAttempted` pattern), so a crash loses one send and never
 prompts a live agent twice; a repeated outage without a `running` poll in between does not consume
-the budget. A continue never extends `deadlineAt` and never consumes `retries`; a spent budget, an
+the budget. A **transient throw** from the send parks without spending the budget: the pre-send
+checkpoint is committed and the resend reuses the same `<requestId>#<n>`, deduped by the daemon,
+while a crash still loses one send. The send ledger is carried across a local retry while the budget
+resets, so "one history event per send" holds for the whole attempt chain. A continue never extends
+`deadlineAt` and never consumes `retries`; a spent budget, an
 absent `continueReason`, or a substrate that cannot continue falls back to today's retry and
 `step_failed` path. The IR keeps `continue` only when the key is present (canonical `{ max }`,
 default 2), so a playbook without it keeps its bytes and hash; the key is refused on a
 `gate`/`script`/`delay` step at load time (`playbook_invalid` naming the step and the key), and a
 substrate without a `continue` method is refused `executor_unavailable` **before any task, index
 entry, or worktree** at every path that creates one: `#prepareRun` (so `argos schedule add|edit`'s
-dry check inherits it), `forkRun`, `retryStep`, and the after-task child.
+dry check inherits it, and its scan of `ir.after` covers the `auto` after-task children the run
+task's `done` phase creates), `forkRun`, `retryStep`, and `startAfterTask` (the manual path).
 
 ### Gates and after-tasks
 
@@ -1831,9 +1844,10 @@ installed copy is still the old one.
 - **`continue` is Paseo-only today.** `StepExecutor.continue` and the durable protocol are
   executor-neutral, but only the Paseo adapter implements the send; an `hc` or `rex` step that
   declares `continue` is refused `executor_unavailable` **before any task** (start, schedule dry
-  check, fork, retry, after-task child), never a silent no-op. A spent budget, an absent
-  `continueReason`, or a substrate refusal falls back to today's retry/`step_failed` path, and a
-  continue never extends the step deadline or consumes `retries`.
+  check, fork, retry, and `startAfterTask`; an `auto` after-task child has no check of its own and is
+  covered transitively by the start's scan of `ir.after`), never a silent no-op. A spent budget, an
+  absent `continueReason`, or a substrate refusal falls back to today's retry/`step_failed` path, and
+  a continue never extends the step deadline or consumes `retries`.
 - **A down herdr-core is omitted from the registry, not retried.** `argos serve` probes once at
   startup: when the core is unreachable or speaks another protocol generation, `hc` is not
   registered and a run pinned to `hc` (or a schedule that pins it) is refused

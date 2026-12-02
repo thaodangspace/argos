@@ -176,6 +176,8 @@ function createFileState(directory: string) {
   const register = (record: FakePaseoAgent): MutableAgent => {
     const existing = byRequest.get(record.requestId);
     if (existing !== undefined) return existing;
+    // `sends` is derived from the persisted ledger once it is loaded (see `load`), so a restarted
+    // executor resumes the scripted outage sequence instead of starting it over.
     const agent: MutableAgent = { ...record, polls: 0, sends: 0, pollsAfterSend: 0 };
     byRequest.set(agent.requestId, agent);
     byAgent.set(agent.agentId, agent);
@@ -207,6 +209,17 @@ function createFileState(directory: string) {
       } catch {
         // A corrupt snapshot is not fatal: the ledger is authoritative for agents.
       }
+    }
+    // Every agent's send count is its own newest `n` in the persisted ledger, so a `SIGKILL` in the
+    // middle of a continue resumes the sequence (`outage` → send → running → next outage) rather
+    // than replaying the first outage the agent already survived.
+    for (const agent of byRequest.values()) {
+      agent.sends = 0;
+      agent.pollsAfterSend = 0;
+    }
+    for (const entry of sends) {
+      const agent = byRequest.get(entry.requestId);
+      if (agent !== undefined && entry.n > agent.sends) agent.sends = entry.n;
     }
   };
 

@@ -248,6 +248,59 @@ describe("executor_ignored reports a sub-playbook's own pin (FR6)", () => {
       tree.cleanup();
     }
   });
+
+  it("warns once per distinct block step when one sub-playbook is used twice", () => {
+    const tree = tempTree();
+    try {
+      const childFile = tree.write(".argos/playbooks/child.yaml", childYaml("executor: hc\n"));
+      tree.write(
+        ".argos/playbooks/parent.yaml",
+        [
+          "title: Parent",
+          "steps:",
+          "  - id: first",
+          "    use: child",
+          "  - id: second",
+          "    use: child",
+          "",
+        ].join("\n"),
+      );
+
+      const warnings: LoadWarning[] = [];
+      loadPlaybook(tree.root, "parent", { warnings });
+      // Two distinct blocks are two distinct reaching paths: one line each, naming its block.
+      expect(warnings.map((warning) => warning.code)).toStrictEqual([
+        "executor_ignored",
+        "executor_ignored",
+      ]);
+      expect(warnings.map((warning) => warning.stepId)).toStrictEqual(["first", "second"]);
+      expect(new Set(warnings.map((warning) => warning.file))).toStrictEqual(new Set([childFile]));
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  it("does not duplicate the warning when a diamond reaches the same sub-playbook", () => {
+    const tree = tempTree();
+    try {
+      // What `argos validate` sees when two playbooks use one sub-playbook through identically
+      // named blocks: one sink, one `(file, stepId, code)` — so one line, not two.
+      tree.write(".argos/playbooks/child.yaml", childYaml("executor: hc\n"));
+      const parent = ["title: Parent", "steps:", "  - id: delegate", "    use: child", ""].join(
+        "\n",
+      );
+      tree.write(".argos/playbooks/alpha.yaml", parent);
+      tree.write(".argos/playbooks/beta.yaml", parent);
+
+      const warnings: LoadWarning[] = [];
+      loadPlaybook(tree.root, "alpha", { warnings });
+      loadPlaybook(tree.root, "beta", { warnings });
+      expect(warnings.map((warning) => warning.code)).toStrictEqual(["executor_ignored"]);
+      expect(warnings[0]?.stepId).toBe("delegate");
+    } finally {
+      tree.cleanup();
+    }
+  });
 });
 
 describe("warnings never contain a YAML value (FR7.3)", () => {

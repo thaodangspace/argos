@@ -104,6 +104,7 @@ export function settlementFrom(
       ...(result.usage === undefined ? {} : { usage: result.usage }),
       ...(result.feedback === undefined ? {} : { feedback: result.feedback }),
       ...(result.exhausted === undefined ? {} : { exhausted: result.exhausted }),
+      ...(result.attempt === undefined ? {} : { attempt: result.attempt }),
       ...(continues === undefined ? {} : { continues }),
       // FR2/FR3: copied by name like every field above, so a new receipt key never leaks in
       // unnoticed; the engine normalizes `detail` and enforces FR10 on the attempt.
@@ -163,7 +164,9 @@ export function historyForEffects(effects: readonly Effect[]): NewHistoryEvent {
 /**
  * FR26: one `continue` history event per send, in order, from the settlements of the commit that
  * applies them. The event's own `at` is the send's commit instant, so the order stays truthful
- * even though the lines land at settle; the run task writes them, never the step task.
+ * even though the lines land at settle; `attempt` names the step task invocation that made the
+ * sends, so two attempts of one step are distinguishable. The run task writes them, never the step
+ * task.
  */
 export function continueHistoryEvents(
   settlements: readonly StepSettlement[],
@@ -174,6 +177,7 @@ export function continueHistoryEvents(
       events.push({
         type: "continue",
         stepId: settlement.stepId,
+        ...(settlement.attempt === undefined ? {} : { attempt: settlement.attempt }),
         detail: `outage -> ${send.n}`,
         at: send.at,
       });

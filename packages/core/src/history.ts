@@ -28,7 +28,7 @@ export const HISTORY_EVENT_TYPES = [
   // `<parentRunId>@<stepId>` (the hashes live in `RunRecord.forkedFrom`).
   "forked_from",
   // FR26: one per continue send (the same agent re-entered after an outage); `detail` holds
-  // `outage -> <n>` and `at` is the send's own instant.
+  // `outage -> <n>`, `at` is the send's own instant, and `attempt` is the step task's attempt.
   "continue",
 ] as const;
 

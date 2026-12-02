@@ -104,10 +104,14 @@ const DEFAULT_HANDOVER_NOTE =
   "Continue the same task from the current workspace state; do not restart work that is already done.";
 
 /**
- * FR24: the one text a continue sends back into the agent's own session. A constant — never
- * interpolated with an input, a run or step id, a worktree path, or feedback — because it must
- * never be able to carry a secret anywhere, and it must never reach the run record, the history,
- * the checkpoint, an error message, a log, or RPC. Exported so a test can compare it byte for byte.
+ * FR24: pinned test data mirroring the one text a continue sends back into the agent's own session.
+ * The **durable** layer owns the actual text (`CONTINUE_TEXT` in `durable/tasks/step.ts`) and passes
+ * it as `ContinueInput.text`, which {@link createAgentStepExecutor}'s `continue` forwards byte for
+ * byte; this constant is never read by the adapter. It exists so a test can compare the two without
+ * importing a task module, and `test/durable/continue.test.ts` asserts they are byte-identical. A
+ * constant — never interpolated with an input, a run or step id, a worktree path, or feedback —
+ * because it must never be able to carry a secret anywhere, and it must never reach the run record,
+ * the history, the checkpoint, an error message, a log, or RPC.
  */
 export const CONTINUE_PROMPT =
   "The previous turn ended in a provider outage. Continue from where you stopped; do not repeat finished work.";
@@ -485,12 +489,12 @@ export function createAgentStepExecutor(options: AgentStepExecutorOptions): Step
     },
 
     /**
-     * Re-enter the agent's own session with {@link CONTINUE_PROMPT} after an attempt the adapter
-     * marked `continueReason: "outage"` (FR20/FR22/FR24). The `messageId` is
-     * `<requestId>#<sendIndex>`, so a resend of one continue is the same daemon key (defence in
-     * depth; commit-before-send is the guarantee). A transport failure becomes
-     * `paseo_unreachable` so the step task parks to the deadline; a reused key stays
-     * `step_failed` ({@link isRequestKeyConflict}). Nothing calls this until Phase 5.
+     * Re-enter the agent's own session with the durable layer's continue text
+     * (`ContinueInput.text`) after an attempt the adapter marked `continueReason: "outage"`
+     * (FR20/FR22/FR24). The `messageId` is `<requestId>#<sendIndex>`, so a resend of one continue
+     * is the same daemon key (defence in depth; commit-before-send is the guarantee). A transport
+     * failure becomes `paseo_unreachable` so the step task parks and resends; a reused key stays
+     * `step_failed` ({@link isRequestKeyConflict}).
      */
     async continue(input: ContinueInput): Promise<void> {
       try {

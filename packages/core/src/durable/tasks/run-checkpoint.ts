@@ -63,6 +63,12 @@ export interface StepSettlement {
   /** Quota-exhausted targets observed by the attempt (FR24). */
   readonly exhausted?: readonly ExhaustedRecord[];
   /**
+   * The step task's own attempt number (a local retry advances it), copied from the receipt. Not the
+   * engine's dispatch counter: it is what a `continue` history line names, so two attempts of one
+   * step are distinguishable. Optional, so a settlement written before it existed hydrates as-is.
+   */
+  readonly attempt?: number;
+  /**
    * FR26: the attempt's continue sends, in order (numbers only). The run task appends one
    * `continue` history event per entry in the settle commit; absent when the attempt never
    * continued, so a receipt written before this field existed hydrates unchanged.
@@ -142,6 +148,7 @@ const StepSettlementSchema = z.strictObject({
   usage: z.record(z.string(), z.number()).optional(),
   feedback: z.string().optional(),
   exhausted: z.array(z.strictObject({ target: z.string().min(1), at: z.number() })).optional(),
+  attempt: z.number().int().positive().optional(),
   // FR26: numbers only, so the settlement can never smuggle prompt text into the checkpoint.
   continues: z
     .array(z.strictObject({ n: z.number().int().positive(), at: z.number() }))

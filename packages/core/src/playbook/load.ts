@@ -653,7 +653,26 @@ export function loadPlaybook(repoDir: string, id: string, options: LoadOptions =
   const home = options.home === undefined ? undefined : resolve(options.home);
   const sink = options.warnings;
   const warn: WarningSink | undefined =
-    sink === undefined ? undefined : (warning) => sink.push(warning);
+    sink === undefined
+      ? undefined
+      : (warning) => {
+          // A diamond — the same sub-playbook reached twice through blocks with the same step id
+          // (two `use` blocks of one parent, or two playbooks validated into one sink) — would
+          // otherwise report one identical `executor_ignored` line per reaching path. Dedupe on
+          // `(file, stepId, code)`; every other code keeps the loader's existing emission.
+          if (
+            warning.code === "executor_ignored" &&
+            sink.some(
+              (existing) =>
+                existing.code === "executor_ignored" &&
+                existing.file === warning.file &&
+                existing.stepId === warning.stepId,
+            )
+          ) {
+            return;
+          }
+          sink.push(warning);
+        };
   const entry = resolveEntry(base, id, options, home, warn);
   const ctx: LoadContext = {
     repoDir: base,

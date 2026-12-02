@@ -223,7 +223,8 @@ export interface CollectResult {
  * adapter's constant text after a failed attempt the adapter marked `continueReason: "outage"`.
  * The step task commits its counter before calling it, so an executor may throw and the send is
  * never issued twice by the same commit; an executor without it cannot be continued at all
- * (FR27 refuses the policy at start). Nothing calls it until the durable protocol lands.
+ * (FR27 refuses the policy at start). The `argos.step` task's `await` phase is what calls it, and
+ * `durable/tasks/step.ts` owns the text (`CONTINUE_TEXT`), which it passes as `input.text`.
  */
 export interface StepExecutor {
   launch(input: LaunchInput): Promise<AgentLaunch>;

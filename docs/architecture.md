@@ -225,10 +225,16 @@ later continue is allowed only after that observation, so a dead send never burn
 send carries `<requestId>#<n>` as its `messageId` (the daemon dedupes it per agent, which is
 defence in depth, never the guarantee), `attempt`/`requestId`/`agentId`/`label` never change,
 `retries` is untouched, and `deadlineAt` is never recomputed — the operator's `timeout` is still
-the only wall clock. A thrown `paseo_unreachable`/`executor_unreachable` parks to that deadline;
-every other throw settles the attempt. On settle the receipt's bounded, numbers-only
-`continues: [{n, at}]` becomes one `continue` history event per entry (`detail = "outage -> <n>"`,
-`at` = the send's own instant) in the run task's commit, and the engine stores the count as
+the only wall clock. A thrown `paseo_unreachable`/`executor_unreachable` parks **without spending
+the budget**: the pre-send checkpoint is committed, so the poll loop resends the same
+`<requestId>#<n>`, which the daemon dedupes by `messageId` + text, and a crash (which fires no
+catch) still loses one send; every other throw settles the attempt. A send already made also
+survives a local retry: the ledger (`continueAt`) is carried across it, while the budget (`continues`)
+starts over for the fresh attempt. On settle the receipt's bounded, numbers-only
+`continues: [{n, at}]` — `n` being the send's position in that ledger — becomes one `continue`
+history event per entry (`detail = "outage -> <n>"`,
+`at` = the send's own instant, `attempt` = the step task's attempt) in the run task's commit, and the
+engine stores the count as
 `AttemptRecord.continues`. That count is the read model's: `argos status --json` publishes it as
 `StepAttemptSummary.continues` (absent when zero), the shared step log renders one `Continues: <n>`
 line inside the attempt's block — so "Copy step log" carries it and the web UI shows it without a
@@ -236,7 +242,8 @@ change — and `argos status` appends `(n continues)` to the step line. The prom
 is never interpolated, never stored in the record, checkpoint, history, receipt, or a log, and never
 crosses RPC. A substrate without a
 `continue` method refuses the policy `executor_unavailable` **before any task, index entry, or
-worktree** (start, fork, retry, and after-task child, so a schedule's dry check inherits it), and a
+worktree** (start — which also scans `ir.after`, so a schedule's dry check and the `auto` after-task
+children inherit it — fork, retry, and `startAfterTask`), and a
 spent budget or absent `continueReason` falls back to the retry/`step_failed` path above.
 
 ### Fork at a step

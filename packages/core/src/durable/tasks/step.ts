@@ -76,16 +76,18 @@ const MIN_QUOTA_WAIT_MS = 30_000;
  * FR24/FR26: the one text a continue sends. It is a **constant** — never interpolated with an
  * input, a run or step id, a worktree path, or feedback — because it must never be able to carry a
  * secret anywhere, and it must never reach the run record, the history, the checkpoint, an error
- * message, a log, or RPC. It mirrors the Paseo adapter's exported `CONTINUE_PROMPT` byte for byte
- * (the durable layer cannot import an adapter's prompt); `test/durable/continue.test.ts` asserts
- * the bytes the executor received equal that constant, so the two cannot drift unnoticed.
+ * message, a log, or RPC. This module owns the text: `ContinueInput.text` carries it to whichever
+ * adapter runs the step (the Paseo adapter sends it verbatim). The adapter's exported
+ * `CONTINUE_PROMPT` is pinned test data mirroring this constant; `test/durable/continue.test.ts`
+ * asserts the bytes the executor received equal that constant, so the two cannot drift unnoticed.
  */
 const CONTINUE_TEXT =
   "The previous turn ended in a provider outage. Continue from where you stopped; do not repeat finished work.";
 
 /**
  * FR26: a receipt reports at most this many continue sends (`{n, at}`). The policy's own `max` is
- * at most 10, so the cap is a defensive bound, never a silent truncation of real sends.
+ * at most 10 per attempt, so the cap is a defensive bound on a child-produced value; the ledger in
+ * the checkpoint is never truncated, which is what keeps `n` the send's true position.
  */
 const CONTINUE_SEND_LIMIT = 10;
 
@@ -207,15 +209,18 @@ export interface StepCheckpointFields {
   /** When this step first parked on `provider_exhausted` (the `max_wait` clock). */
   readonly quotaWaitSince?: number;
   /**
-   * FR16/FR21: how many continue sends this **attempt** has committed. A separate counter from
-   * `attempt`, `retries`, and `quotaRelaunches`; it is compared against `continue.max`. Absent
-   * means zero (the key is only written when a continue is taken).
+   * FR16/FR21: how many continue sends **this local attempt** has committed. A separate counter
+   * from `attempt`, `retries`, and `quotaRelaunches`; it is compared against `continue.max` and
+   * resets with a fresh local attempt (a retry is a fresh attempt with a fresh budget). Absent
+   * means zero (the key is only written when a continue is taken). The *chain* of sends lives in
+   * {@link continueAt}, which a retry deliberately keeps.
    */
   readonly continues?: number;
   /**
    * FR25: the last reason a finished attempt was worth continuing (`outage`). An enum, never text;
-   * written only for a step whose definition declares `continue`, so a step without the policy
-   * keeps today's checkpoint bytes.
+   * written only on the terminal checkpoint of a step whose definition declares `continue`, and the
+   * polled status is stripped of it otherwise, so a step without the policy keeps today's
+   * checkpoint bytes.
    */
   readonly continueReason?: "outage";
   /**
@@ -225,9 +230,11 @@ export interface StepCheckpointFields {
    */
   readonly continueObservedRunning?: boolean;
   /**
-   * FR26: the commit instant of each continue send, oldest first (1-based `n` is the index + 1).
-   * Numbers only; the terminal receipt turns it into the `{n, at}` list the run task records as one
-   * `continue` history event per entry. Bounded by {@link CONTINUE_SEND_LIMIT}.
+   * FR26: the commit instant of every continue send of the step's **attempt chain**, oldest first
+   * (1-based `n` is the index + 1). Numbers only; the terminal receipt turns it into the `{n, at}`
+   * list the run task records as one `continue` history event per entry. It is carried across a
+   * local retry — the sends really happened, so history and the read-model count must cover them —
+   * while `continues` (the budget) starts over. Never truncated, so `n` stays the send's position.
    */
   readonly continueAt?: readonly number[];
 }
@@ -307,13 +314,14 @@ function buildResult(
   if (collected.feedback !== undefined) result["feedback"] = collected.feedback;
   if (collected.detail !== undefined) result["detail"] = collected.detail;
   if (exhausted.length > 0) result["exhausted"] = exhausted;
-  // FR26: the receipt reports the attempt's sends as a bounded, numbers-only list; the run task
-  // turns each entry into one `continue` history event in its own commit.
+  // FR26: the receipt reports every send of the step's attempt chain as a bounded, numbers-only
+  // list; the run task turns each entry into one `continue` history event in its own commit. `n` is
+  // the send's 1-based position in the ledger, which is why it stays global across a local retry.
   const sends = checkpoint.continueAt ?? [];
   if (sends.length > 0) {
     result["continues"] = sends
-      .slice(-CONTINUE_SEND_LIMIT)
-      .map((at, index) => ({ n: index + 1, at }));
+      .map((at, index) => ({ n: index + 1, at }))
+      .slice(-CONTINUE_SEND_LIMIT);
   }
   return result as unknown as StepTaskResult;
 }
@@ -412,21 +420,34 @@ function statusInput(
   };
 }
 
+/**
+ * The polled status as this step is allowed to store it. `continueReason` is the continue policy's
+ * evidence, not a fact about the attempt: a step that does not declare `continue` keeps exactly the
+ * checkpoint bytes it wrote before the field existed, an outage included (FR25).
+ */
+function withoutContinueReason(status: StepAgentStatus): StepAgentStatus {
+  if (status.state !== "done" || status.continueReason === undefined) return status;
+  const { continueReason: _continueReason, ...rest } = status;
+  return rest;
+}
+
 /** Commit a "step done" checkpoint that `collect` turns into a terminal result. */
 function doneCheckpoint(
   checkpoint: StepCheckpoint,
   status: StepAgentStatus,
+  keepContinueReason = false,
 ): StepCheckpoint {
+  const stored = keepContinueReason ? status : withoutContinueReason(status);
   return {
     ...checkpoint,
     phase: "collect",
-    status,
+    status: stored,
     exhausted: mergeExhausted(
       checkpoint.exhausted,
-      status.exhausted ?? [],
+      stored.exhausted ?? [],
     ),
-    ...(status.state === "running" && status.agentId !== undefined
-      ? { agentId: status.agentId }
+    ...(stored.state === "running" && stored.agentId !== undefined
+      ? { agentId: stored.agentId }
       : {}),
   };
 }
@@ -472,6 +493,9 @@ function retryCheckpoint(
     ...(checkpoint.target === undefined ? {} : { target: checkpoint.target }),
     ...(checkpoint.quotaRelaunches === undefined ? {} : { quotaRelaunches: checkpoint.quotaRelaunches }),
     ...(checkpoint.quotaWaitSince === undefined ? {} : { quotaWaitSince: checkpoint.quotaWaitSince }),
+    // FR26: the send ledger survives a local retry (those sends really happened and must reach the
+    // history), while `continues` — this attempt's budget — deliberately starts over (FR16).
+    ...(checkpoint.continueAt === undefined ? {} : { continueAt: checkpoint.continueAt }),
   };
 }
 
@@ -796,8 +820,7 @@ export function createStepTaskDefinition(options: StepTaskOptions) {
               ...checkpoint,
               continues: sent + 1,
               continueObservedRunning: false,
-              continueReason: "outage",
-              continueAt: [...(checkpoint.continueAt ?? []), now].slice(-CONTINUE_SEND_LIMIT),
+              continueAt: [...(checkpoint.continueAt ?? []), now],
               polls: 0,
             };
             await runtime.commit(() => ({ status: "running", checkpoint: sending }), context);
@@ -817,9 +840,14 @@ export function createStepTaskDefinition(options: StepTaskOptions) {
               const code: ArgosErrorCode = isArgosError(error) ? error.code : "step_failed";
               if (TRANSIENT_EXECUTOR_CODES.has(code)) {
                 // FR23: a transport failure parks like every other transient outage — the poll loop
-                // retries and the step deadline bounds it. The send is never refunded (FR21).
+                // retries and the step deadline bounds it. The send reaches nothing, so the
+                // **pre-send** checkpoint is committed: the budget is not spent and the ledger does
+                // not grow, and the resend on re-entry reuses `<requestId>#<n>`. The daemon dedupes
+                // an identical `messageId` + text per agent, so the ambiguous case ("the write
+                // landed, the reply was lost") cannot deliver twice. A crash still loses one send:
+                // no catch runs, and the committed increment stands (the at-most-once guarantee).
                 await runtime.commit(
-                  () => ({ status: "sleeping", until: now + task.input.pollMs, checkpoint: sending }),
+                  () => ({ status: "sleeping", until: now + task.input.pollMs, checkpoint }),
                   context,
                 );
                 return;
@@ -858,11 +886,13 @@ export function createStepTaskDefinition(options: StepTaskOptions) {
             );
             return;
           }
-          // FR25: for a step with the policy, keep the outage classification as evidence; a step
-          // without it writes nothing new, so its checkpoint stays byte-identical to before.
-          const settled = doneCheckpoint(checkpoint, status);
+          // FR25: for a step with the policy, keep the outage classification as evidence on the
+          // terminal checkpoint; a step without it stores a status with no `continueReason`, so its
+          // checkpoint stays byte-identical to one written before the field existed.
+          const hasPolicy = policy !== undefined;
+          const settled = doneCheckpoint(checkpoint, status, hasPolicy);
           const finished =
-            policy !== undefined && status.continueReason !== undefined
+            hasPolicy && status.continueReason !== undefined
               ? { ...settled, continueReason: status.continueReason }
               : settled;
           await runtime.commit(

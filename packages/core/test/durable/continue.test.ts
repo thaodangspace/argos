@@ -3,16 +3,18 @@
  *
  * A step that declares `continue: { max }` re-enters the **same** agent after the adapter reports
  * an outage (`continueReason: "outage"`), instead of settling the failed attempt. The contract the
- * nine cases below pin is deliberately executor-neutral:
+ * cases below pin is deliberately executor-neutral:
  *
  * - commit-before-send: the counter (`continues`), the `running`-observation flag, and the send's
  *   timestamp land **before** `executor.continue`, so a crash can lose one send but never prompt a
- *   live agent twice;
+ *   live agent twice; a **transient throw** instead restores the pre-send checkpoint (the budget is
+ *   not spent and the resend reuses the same send index, which the daemon dedupes);
  * - budget: at most `max` sends, and a later send needs a `running` observation after the previous
  *   one (a dead send cannot burn the budget);
  * - one attempt: `requestId`, `agentId`, `attempt`, `label`, `deadlineAt`, and `retries` never move;
  * - audit without text: the receipt carries `{n, at}` and the run task writes one `continue`
- *   history event per entry (`detail = "outage -> <n>"`) in the settle commit;
+ *   history event per entry (`detail = "outage -> <n>"`, `attempt` = the step task's attempt) in
+ *   the settle commit; the ledger survives a local retry while the budget restarts;
  * - refusal before work: a substrate without `continue` refuses the policy
  *   (`executor_unavailable`) at every path that creates a task.
  */
@@ -27,6 +29,7 @@ import { ArgosHost } from "../../src/durable/host.js";
 import type {
   AgentLaunch,
   AgentStatusInput,
+  CollectResult,
   StepAgentStatus,
   StepExecutor,
 } from "../../src/durable/context.js";
@@ -78,12 +81,19 @@ async function codeOf(promise: Promise<unknown>): Promise<string | undefined> {
 }
 
 const OUTAGE: FakeAgentResult = { errorCode: "step_failed", continueReason: "outage" };
+/** The adapter's classification only exists on a turn that reported usage (FR18/FR19). */
+const OUTAGE_WITH_USAGE: FakeAgentResult = {
+  errorCode: "step_failed",
+  continueReason: "outage",
+  usage: { inputTokens: 1_200, outputTokens: 640 },
+};
 const SUCCESS: FakeAgentResult = { outcome: "success" };
 
 /** One agent step named `a`, with the continue policy under test. */
 function continuePlaybook(options: {
   readonly max?: number;
   readonly pollMs?: number;
+  readonly retries?: number;
 } = {}): PlaybookIR {
   return playbook({
     id: "continue",
@@ -92,6 +102,7 @@ function continuePlaybook(options: {
         id: "a",
         pollMs: options.pollMs ?? 1_000,
         continue: { max: options.max ?? 2 },
+        ...(options.retries === undefined ? {} : { retries: options.retries }),
       }),
     ],
   });
@@ -116,6 +127,40 @@ async function open(options: { readonly home?: string; readonly executor?: FakeE
 
 const homes: Array<{ cleanup(): void }> = [];
 const repos: TempRepo[] = [];
+
+/**
+ * A `StepExecutor` whose `collect` parks on a gate. A terminal task keeps no checkpoint, so holding
+ * the phase open is the only way to observe the `collect` checkpoint a step commits before settling
+ * (used to prove a policy-less step keeps its bytes on an outage).
+ */
+class BlockedCollectExecutor implements StepExecutor {
+  readonly fake = new FakeExecutor();
+  readonly #gate: Promise<void>;
+  #release: () => void = () => undefined;
+
+  constructor() {
+    this.#gate = new Promise<void>((resolve) => {
+      this.#release = resolve;
+    });
+  }
+
+  launch(input: Parameters<StepExecutor["launch"]>[0]): Promise<AgentLaunch> {
+    return this.fake.launch(input);
+  }
+
+  status(input: AgentStatusInput): Promise<StepAgentStatus> {
+    return this.fake.status(input);
+  }
+
+  async collect(): Promise<CollectResult> {
+    await this.#gate;
+    return {};
+  }
+
+  release(): void {
+    this.#release();
+  }
+}
 
 function tempHome(): string {
   const home = makeTempHome();
@@ -172,7 +217,6 @@ describe("continue in the same agent (FR16/FR17/FR21/FR23/FR26)", () => {
         phase: "await",
         continues: 1,
         continueObservedRunning: false,
-        continueReason: "outage",
         polls: 0,
         requestId,
         agentId: agent.agentId,
@@ -254,13 +298,64 @@ describe("continue in the same agent (FR16/FR17/FR21/FR23/FR26)", () => {
       );
       expect(continues.map((event) => event.detail)).toEqual(["outage -> 1", "outage -> 2"]);
       expect(continues.every((event) => event.stepId === "a")).toBe(true);
+      expect(continues.map((event) => event.attempt)).toEqual([1, 1]);
       expect(continues[1]?.at).toBeGreaterThanOrEqual(continues[0]?.at ?? 0);
     } finally {
       await host.close();
     }
   });
 
-  it("parks to the deadline when the send is transiently unreachable and lands when it clears", async () => {
+  it("keeps every send of the attempt chain across a local retry", async () => {
+    const { host, executor, clock } = await open();
+    try {
+      const runId = "run-continue-retry";
+      const first = `argos:${runId}:a:1`;
+      const retried = `${first}.1`;
+      await host.startRun({
+        ir: continuePlaybook({ retries: 1 }),
+        inputs: {},
+        cwd: "/tmp/argos-continue",
+        id: runId,
+      });
+      await drive(clock, () => executor.agents.size === 1, { stepMs: 1_000 });
+      // One continue, then a schema-invalid result: the retry starts a fresh attempt with a fresh
+      // budget but must keep the ledger of sends that already happened.
+      executor.scriptStatus(first, [OUTAGE, "running", { errorCode: "invalid_output" }]);
+
+      await drive(clock, () => executor.agents.size === 2, { stepMs: 1_000, maxRounds: 30 });
+      expect(executor.callsForStep("a")).toEqual([first, retried]);
+      executor.scriptStatus(retried, [OUTAGE, "running", SUCCESS]);
+
+      await drive(clock, async () => (await runStatus(host, runId)) === "completed", {
+        stepMs: 1_000,
+        maxRounds: 40,
+      });
+
+      const record = (await host.getRun(runId))?.record;
+      expect(record?.status).toBe("completed");
+      // One dispatch: the local retry is not a second `attempts[]` entry, but both sends count.
+      expect(record?.steps["a"]?.attempts).toHaveLength(1);
+      expect(record?.steps["a"]?.attempts[0]?.continues).toBe(2);
+      // A retry's budget restarts at 1 (a new agent's `messageId` key), while the ledger keeps the
+      // step-wide position.
+      expect(executor.continueCalls.map((call) => [call.requestId, call.sendIndex])).toEqual([
+        [first, 1],
+        [retried, 1],
+      ]);
+
+      const continues = ((await host.getHistory(runId))?.events ?? []).filter(
+        (event) => event.type === "continue",
+      );
+      expect(continues.map((event) => event.detail)).toEqual(["outage -> 1", "outage -> 2"]);
+      // FR26: the event names the step task's attempt — the settlement carries the local attempt
+      // that reported the receipts (the second one, after the `invalid_output` retry).
+      expect(continues.map((event) => event.attempt)).toEqual([2, 2]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("parks without spending the budget when the send is unreachable, then resends the same index", async () => {
     const { host, executor, clock } = await open();
     try {
       const runId = "run-continue-3";
@@ -273,24 +368,84 @@ describe("continue in the same agent (FR16/FR17/FR21/FR23/FR26)", () => {
       });
       await drive(clock, () => executor.agents.size === 1, { stepMs: 1_000 });
       executor.failContinue(requestId, "paseo_unreachable", 1);
-      executor.scriptStatus(requestId, [OUTAGE, "running", SUCCESS]);
+      // The agent still reports the outage after the lost send, so a resend is what recovers it.
+      executor.scriptStatus(requestId, [OUTAGE, OUTAGE, "running", SUCCESS]);
 
       await drive(clock, () => executor.continueCalls.length === 1, { stepMs: 1_000 });
-      // The throw is not a step failure and the send is not refunded.
+      // The throw is not a step failure and the send spends nothing: the pre-send checkpoint stands,
+      // so the budget and the ledger are exactly what they were before the call.
+      await drive(
+        clock,
+        async () => {
+          const current = await stepState(host, "a");
+          return executor.continueCalls.length === 1 && current?.checkpoint?.continues === undefined;
+        },
+        { stepMs: 1, maxRounds: 40 },
+      );
       const parked = await stepState(host, "a");
       expect(parked?.status).toBe("sleeping");
-      expect(parked?.checkpoint?.continues).toBe(1);
-      expect(parked?.checkpoint?.continueObservedRunning).toBe(false);
+      expect(parked?.checkpoint?.continues).toBeUndefined();
+      expect(parked?.checkpoint?.continueAt).toBeUndefined();
+      expect(parked?.checkpoint?.continueObservedRunning).toBeUndefined();
       expect(await runStatus(host, runId)).toBe("running");
       expect((await host.getRun(runId))?.record.steps["a"]?.status).toBe("running");
 
       await drive(clock, async () => (await runStatus(host, runId)) === "completed", {
         stepMs: 1_000,
-        maxRounds: 30,
+        maxRounds: 40,
       });
-      // One attempted send, one continue; the recovery was a running observation, not a resend.
-      expect(executor.continueCalls).toHaveLength(1);
-      expect((await host.getRun(runId))?.record.steps["a"]?.attempts[0]?.continues).toBe(1);
+      // One logical send, retried with the *same* index and text: the daemon dedupes
+      // `<requestId>#1` + text, so the ambiguous "write landed, reply lost" case cannot double-send.
+      expect(executor.continueCalls.map((call) => call.sendIndex)).toEqual([1, 1]);
+      expect(executor.continueCalls.map((call) => call.text)).toEqual([
+        CONTINUE_PROMPT,
+        CONTINUE_PROMPT,
+      ]);
+      const record = (await host.getRun(runId))?.record;
+      expect(record?.status).toBe("completed");
+      expect(record?.steps["a"]?.attempts).toHaveLength(1);
+      expect(record?.steps["a"]?.attempts[0]).toMatchObject({ continues: 1, outcome: "completed" });
+      const continues = ((await host.getHistory(runId))?.events ?? []).filter(
+        (event) => event.type === "continue",
+      );
+      expect(continues).toHaveLength(1);
+      expect(continues[0]).toMatchObject({ stepId: "a", attempt: 1, detail: "outage -> 1" });
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("completes with max: 1 when one transient send failure is followed by a successful resend", async () => {
+    // The regression this rule exists for: before the pre-send rollback, the lost send spent the
+    // whole budget and the still-outageing agent ended in `step_failed`.
+    const { host, executor, clock } = await open();
+    try {
+      const runId = "run-continue-max-retry";
+      const requestId = `argos:${runId}:a:1`;
+      await host.startRun({
+        ir: continuePlaybook({ max: 1 }),
+        inputs: {},
+        cwd: "/tmp/argos-continue",
+        id: runId,
+      });
+      await drive(clock, () => executor.agents.size === 1, { stepMs: 1_000 });
+      executor.failContinue(requestId, "executor_unreachable", 1);
+      executor.scriptStatus(requestId, [OUTAGE, OUTAGE, "running", SUCCESS]);
+
+      await drive(clock, async () => (await runStatus(host, runId)) === "completed", {
+        stepMs: 1_000,
+        maxRounds: 40,
+      });
+      const record = (await host.getRun(runId))?.record;
+      expect(record?.status).toBe("completed");
+      expect(record?.steps["a"]?.errorCode).toBeUndefined();
+      expect(record?.steps["a"]?.attempts).toHaveLength(1);
+      expect(record?.steps["a"]?.attempts[0]?.continues).toBe(1);
+      expect(executor.continueCalls.map((call) => call.sendIndex)).toEqual([1, 1]);
+      expect(executor.creationsByStep()).toEqual({ a: 1 });
+      expect(
+        ((await host.getHistory(runId))?.events ?? []).filter((event) => event.type === "continue"),
+      ).toHaveLength(1);
     } finally {
       await host.close();
     }
@@ -432,6 +587,56 @@ describe("continue in the same agent (FR16/FR17/FR21/FR23/FR26)", () => {
         ((await host.getHistory(runId))?.events ?? []).filter((event) => event.type === "continue"),
       ).toEqual([]);
     } finally {
+      await host.close();
+    }
+  });
+
+  it("stores no continue field on a policy-less step's terminal checkpoint", async () => {
+    // The adapter now classifies an outage with `continueReason`; a step that did not opt in must
+    // keep exactly the checkpoint bytes it wrote before the field existed (FR25).
+    const executor = new BlockedCollectExecutor();
+    const clock = new FakeClock();
+    const host = await ArgosHost.open({ storage: new MemoryStorage(), clock, executor });
+    try {
+      const runId = "run-continue-absent-checkpoint";
+      const requestId = `argos:${runId}:a:1`;
+      await host.startRun({
+        ir: singleStepPlaybook({ pollMs: 1_000 }),
+        inputs: {},
+        cwd: "/tmp/argos-continue",
+        id: runId,
+      });
+      await drive(clock, () => executor.fake.agents.size === 1, { stepMs: 1_000 });
+      executor.fake.scriptStatus(requestId, [OUTAGE_WITH_USAGE]);
+
+      // `collect` parks, so the committed done checkpoint is still readable.
+      await drive(
+        clock,
+        async () => (await stepState(host, "a"))?.checkpoint?.phase === "collect",
+        { stepMs: 1_000, maxRounds: 20 },
+      );
+      const checkpoint = (await stepState(host, "a"))?.checkpoint;
+      expect(checkpoint?.status).toMatchObject({ state: "done", errorCode: "step_failed" });
+      expect(checkpoint?.continues).toBeUndefined();
+      expect(checkpoint?.continueAt).toBeUndefined();
+      expect(checkpoint?.continueReason).toBeUndefined();
+      // The classification was not copied into the stored status either.
+      expect(JSON.stringify(checkpoint)).not.toContain("continueReason");
+
+      executor.release();
+      await drive(clock, async () => (await runStatus(host, runId)) === "failed", {
+        stepMs: 1_000,
+        maxRounds: 20,
+      });
+      const record = (await host.getRun(runId))?.record;
+      expect(record?.status).toBe("failed");
+      expect(record?.steps["a"]?.errorCode).toBe("step_failed");
+      expect(record?.steps["a"]?.attempts[0]?.continues).toBeUndefined();
+      expect(
+        ((await host.getHistory(runId))?.events ?? []).filter((event) => event.type === "continue"),
+      ).toEqual([]);
+    } finally {
+      executor.release();
       await host.close();
     }
   });
