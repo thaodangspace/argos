@@ -595,6 +595,15 @@ function resolveBranch(raw: RawStep["branch"]): { readonly cases: readonly Branc
   };
 }
 
+/** FR13: `continue.max` defaults to 2. The schema already bounds it to an integer `1..10`. */
+const DEFAULT_CONTINUE_MAX = 2;
+
+/** FR13/FR15: canonical continue policy, present only when declared (an absent key moves no hash). */
+function resolveContinue(raw: RawStep["continue"]): { readonly max: number } | undefined {
+  if (raw === undefined) return undefined;
+  return { max: raw.max ?? DEFAULT_CONTINUE_MAX };
+}
+
 // ------------------------------------------------------------------ steps
 
 /** Whole-value input template, the same shape `engine/timeouts.ts` resolves at use time. */
@@ -618,6 +627,7 @@ const DELAY_REJECTS = [
   "poll",
   "use",
   "playbook",
+  "continue",
 ] as const satisfies readonly (keyof RawStep)[];
 
 /**
@@ -816,6 +826,17 @@ function resolveStep(
   }
 
   if (kind === "delay") checkDelayStep(raw, location, playbook.inputs);
+  // FR14: `continue` re-enters an agent's own session, so a gate, script, or delay step (which has
+  // none) refuses the key instead of silently ignoring it. The delay list above already names it.
+  if (
+    raw.continue !== undefined &&
+    (kind === "gate" || kind === "script" || kind === "delay")
+  ) {
+    invalid(
+      location,
+      `a ${kind} step does not take \`continue\` (only an agent step continues its own session)`,
+    );
+  }
 
   const pollMs =
     raw.pollMs ??
@@ -853,6 +874,7 @@ function resolveStep(
     pollMs,
     timeout: raw.timeout,
     retries: raw.retries ?? 0,
+    continue: resolveContinue(raw.continue),
     agent: withLabels(resolvedAgent.core, labels),
     role,
     fallbacks: fallbacks.length > 0 ? fallbacks : undefined,

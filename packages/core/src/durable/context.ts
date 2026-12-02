@@ -271,6 +271,12 @@ export interface StepTaskResult {
   /** The bounded **tail** of the script's stderr; same rules as `stdout`. */
   readonly stderr?: string;
   /**
+   * FR26: the continue sends this attempt made, in order — numbers only (`{n, at}`), at most 10.
+   * The run task turns each entry into one `continue` history event (the step task never writes the
+   * run's history). Absent when the attempt never continued.
+   */
+  readonly continues?: readonly { readonly n: number; readonly at: number }[];
+  /**
    * Why this attempt ended, in one bounded line: a script's reason, or an agent executor's own note
    * (hc's exit code or signal, FR23). Never a transcript, a prompt, or terminal text.
    */

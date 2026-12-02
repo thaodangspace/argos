@@ -110,6 +110,12 @@ export interface AttemptRecord {
   readonly exitCode?: number;
   /** FR2/FR10: the bounded output tails, kept for the newest `ATTEMPT_STREAM_KEEP` attempts. */
   readonly streams?: AttemptStreams;
+  /**
+   * FR16/FR26: how many times this attempt continued its own agent session after an outage
+   * (`continue: { max }`). Absent when zero, so an attempt that never continued stays
+   * byte-identical to before this field existed.
+   */
+  readonly continues?: number;
 }
 
 export interface StepRecord {
@@ -326,6 +332,8 @@ const AttemptSchema = z.strictObject({
   detail: z.string().max(500).optional(),
   exitCode: z.number().int().optional(),
   streams: AttemptStreamsSchema.optional(),
+  // FR16/FR26: a count, absent when zero (the reducer never stores `0`).
+  continues: z.number().int().min(1).optional(),
 });
 
 const StepRecordSchema = z.strictObject({

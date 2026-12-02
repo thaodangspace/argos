@@ -39,7 +39,7 @@ import type {
   StepSettlement,
 } from "./run-checkpoint.js";
 import { IDLE_POLL_MS } from "./run-checkpoint.js";
-import { historyForEffects } from "./run-events.js";
+import { continueHistoryEvents, historyForEffects } from "./run-events.js";
 import type { ScriptTaskDefinition, ScriptTaskInput } from "./script.js";
 import type { StepTaskDefinition, StepTaskInput } from "./step.js";
 
@@ -220,6 +220,12 @@ export async function planNext(
     ...(finished === undefined ? {} : { finished }),
   };
 
+  // FR26: one `continue` history event per send, in order, inside the settle commit. `previous`
+  // still carries the settlements of this commit's `await` (the caller passes the checkpoint
+  // unchanged); the step task never writes the run's history.
+  for (const event of continueHistoryEvents(previous.settles)) {
+    await appendRunHistory(tx, record.id, record, event);
+  }
   await writeRunState(tx, plan.runTaskId, record, historyForEffects(effects));
   for (const event of recorded) {
     // Same commit: the skip/queue record lands with the checkpoint it describes.
@@ -290,6 +296,9 @@ function stepInputFor(record: RunRecord, effect: Extract<Effect, { type: "dispat
     pollMs: definition.pollMs,
     timeoutMs: stepTimeoutMs(definition, record.inputs),
     retries: definition.retries,
+    // FR13/FR16: the policy travels with the child; absent stays absent, so the task input (and
+    // the checkpoint/record of a playbook without the key) is byte-identical to before.
+    ...(definition.continue === undefined ? {} : { continue: definition.continue }),
     outcomes: definition.outcomes,
     outputs: Object.keys(definition.outputs),
     outputDefs: definition.outputs,

@@ -16,6 +16,7 @@ import type { Scalar } from "../../src/playbook/ir.js";
 import type {
   AgentLaunch,
   AgentStatusInput,
+  ContinueInput,
   LaunchInput,
   StepAgentStatus,
   StepExecutor,
@@ -26,6 +27,19 @@ export interface FakeAgentResult {
   readonly outputs?: Readonly<Record<string, Scalar>>;
   readonly errorCode?: ArgosErrorCode;
   readonly usage?: Readonly<Record<string, number>>;
+  /** FR19: the adapter's outage classification (`status()` reports it on a failed turn). */
+  readonly continueReason?: "outage";
+}
+
+/** One scripted status poll: a `running` observation, or a result that finishes the attempt. */
+export type FakePoll = "running" | FakeAgentResult;
+
+/** One `continue()` send the step task made (the at-most-once ledger the tests assert on). */
+export interface FakeContinueCall {
+  readonly requestId: string;
+  readonly agentId: string;
+  readonly sendIndex: number;
+  readonly text: string;
 }
 
 export interface FakeAgent {
@@ -43,6 +57,8 @@ export interface FakeAgent {
   readonly feedback?: string;
   status: "running" | "done";
   result: FakeAgentResult;
+  /** Poll outcomes consumed before the manual `complete`/`completeAfterPolls` logic runs. */
+  script: FakePoll[];
   polls: number;
 }
 
@@ -83,9 +99,13 @@ export class FakeExecutor implements StepExecutor {
   readonly launchCalls: string[] = [];
   /** Request ids that actually created an agent (exactly once per step). */
   readonly creations: string[] = [];
+  /** Every `continue()` invocation, in order (FR21's at-most-once ledger). */
+  readonly continueCalls: FakeContinueCall[] = [];
   readonly #gates = new Map<string, LaunchGate>();
+  readonly #continueGates = new Map<string, LaunchGate>();
   readonly #launchFailures = new Map<string, LaunchFailure>();
   readonly #launchFailuresAfterCreate = new Map<string, LaunchFailure>();
+  readonly #continueFailures = new Map<string, LaunchFailure>();
   readonly #options: FakeExecutorOptions;
   #nextAgent = 1;
 
@@ -119,6 +139,7 @@ export class FakeExecutor implements StepExecutor {
         ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
         status: "running",
         result: {},
+        script: [],
         polls: 0,
       };
       this.#nextAgent += 1;
@@ -149,7 +170,17 @@ export class FakeExecutor implements StepExecutor {
     const agent = this.agents.get(input.requestId);
     if (agent === undefined) return { state: "running" };
     agent.polls += 1;
-    if (agent.status === "running" && this.#options.completeAfterPolls !== undefined) {
+    // A scripted poll wins over the poll-count/manual completion paths: it is how a test scripts
+    // an outage, the `running` observation that proves a continue landed, and the final result.
+    const polled = agent.script.shift();
+    if (polled === "running") {
+      agent.status = "running";
+      return { state: "running" };
+    }
+    if (polled !== undefined) {
+      agent.status = "done";
+      agent.result = { outcome: this.#options.defaultOutcome ?? "success", ...polled };
+    } else if (agent.status === "running" && this.#options.completeAfterPolls !== undefined) {
       if (agent.polls >= this.#options.completeAfterPolls) {
         agent.status = "done";
         agent.result = { outcome: this.#options.defaultOutcome ?? "success" };
@@ -169,7 +200,34 @@ export class FakeExecutor implements StepExecutor {
       ...(agent.result.outputs === undefined ? {} : { outputs: agent.result.outputs }),
       ...(agent.result.errorCode === undefined ? {} : { errorCode: agent.result.errorCode }),
       ...(agent.result.usage === undefined ? {} : { usage: agent.result.usage }),
+      ...(agent.result.continueReason === undefined
+        ? {}
+        : { continueReason: agent.result.continueReason }),
     };
+  }
+
+  /**
+   * FR16/FR20: re-enter the same agent's session. Records the send **before** any scripted failure
+   * or block, so a crash mid-send still shows exactly one attempted send (the at-most-once ledger).
+   */
+  async continue(input: ContinueInput): Promise<void> {
+    this.continueCalls.push({
+      requestId: input.requestId,
+      agentId: input.agentId,
+      sendIndex: input.sendIndex,
+      text: input.text,
+    });
+    const failure = this.#continueFailures.get(input.requestId);
+    if (failure !== undefined && failure.remaining > 0) {
+      failure.remaining -= 1;
+      if (failure.remaining === 0) this.#continueFailures.delete(input.requestId);
+      throw new ArgosError(
+        failure.code,
+        `FakeExecutor: ${failure.code} while continuing ${input.requestId}`,
+      );
+    }
+    const blocked = this.#continueGates.get(input.requestId);
+    if (blocked !== undefined) await blocked.promise;
   }
 
   /** Mark one attempt done with an optional result. */
@@ -219,6 +277,33 @@ export class FakeExecutor implements StepExecutor {
   releaseLaunch(requestId: string): void {
     this.#gates.get(requestId)?.release();
     this.#gates.delete(requestId);
+  }
+
+  /**
+   * Script the next status polls of one attempt, in order. Each entry is either `"running"` (the
+   * observation that proves a continue landed) or a result that finishes the attempt — including
+   * `{ errorCode: "step_failed", continueReason: "outage" }` for a provider outage.
+   */
+  scriptStatus(requestId: string, script: readonly FakePoll[]): void {
+    const agent = this.agents.get(requestId);
+    if (agent === undefined) throw new Error(`FakeExecutor: unknown requestId ${requestId}`);
+    agent.script = [...script];
+  }
+
+  /** Refuse the next `times` (default 1) `continue()` calls for this id with `code` (FR23). */
+  failContinue(requestId: string, code: ArgosErrorCode, times = 1): void {
+    this.#continueFailures.set(requestId, { code, remaining: times });
+  }
+
+  /** Hold `continue()` for this id (the process "crashes" between the commit and the send). */
+  blockContinue(requestId: string): void {
+    if (!this.#continueGates.has(requestId)) this.#continueGates.set(requestId, gate());
+  }
+
+  /** Release a blocked continue (the send then returns normally). */
+  releaseContinue(requestId: string): void {
+    this.#continueGates.get(requestId)?.release();
+    this.#continueGates.delete(requestId);
   }
 
   /** Request ids of one step, in call order. */

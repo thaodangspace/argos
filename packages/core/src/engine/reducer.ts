@@ -75,6 +75,11 @@ export type EngineEvent =
       readonly exitCode?: number;
       /** FR2: the bounded output tails; only non-empty sides are stored (FR10 bounds how many). */
       readonly streams?: AttemptStreams;
+      /**
+       * FR16/FR26: how many times this attempt continued its own agent session. Absent or zero
+       * stores nothing; the reducer is the only writer of `AttemptRecord.continues`.
+       */
+      readonly continues?: number;
       readonly endedAt: number;
       readonly now?: number;
     }
@@ -310,6 +315,9 @@ function onSettled(
   if (event.exitCode !== undefined) attempt.exitCode = event.exitCode;
   const streams = normalizeAttemptStreams(event.streams);
   if (streams !== undefined) attempt.streams = streams;
+  // FR16: the durable home of the per-attempt continue counter. Zero (or absent) writes nothing, so
+  // an attempt that never continued is byte-identical to before this field existed.
+  if (event.continues !== undefined && event.continues > 0) attempt.continues = event.continues;
   delete step.notBefore;
   delete step.feedback;
 

@@ -43,6 +43,12 @@ export interface RunTaskInput {
   readonly after?: AfterTaskLink;
 }
 
+/** One continue send of an attempt (FR26): the 1-based send number and its commit instant. */
+export interface ContinueSend {
+  readonly n: number;
+  readonly at: number;
+}
+
 /** One child settlement, mapped from a terminal `argos.step` outcome. */
 export interface StepSettlement {
   readonly taskId: TaskId;
@@ -56,6 +62,12 @@ export interface StepSettlement {
   readonly feedback?: string;
   /** Quota-exhausted targets observed by the attempt (FR24). */
   readonly exhausted?: readonly ExhaustedRecord[];
+  /**
+   * FR26: the attempt's continue sends, in order (numbers only). The run task appends one
+   * `continue` history event per entry in the settle commit; absent when the attempt never
+   * continued, so a receipt written before this field existed hydrates unchanged.
+   */
+  readonly continues?: readonly ContinueSend[];
   /**
    * FR2: the settlement carries the attempt's reason, exit code, and bounded output tails from the
    * task receipt into the engine. All three are optional, so a checkpoint written before they
@@ -130,6 +142,10 @@ const StepSettlementSchema = z.strictObject({
   usage: z.record(z.string(), z.number()).optional(),
   feedback: z.string().optional(),
   exhausted: z.array(z.strictObject({ target: z.string().min(1), at: z.number() })).optional(),
+  // FR26: numbers only, so the settlement can never smuggle prompt text into the checkpoint.
+  continues: z
+    .array(z.strictObject({ n: z.number().int().positive(), at: z.number() }))
+    .optional(),
   // FR2: strict, because a settlement is a checkpoint contract; the engine's `AttemptSchema` pins
   // the same shapes, so both move together or a streamed settlement fails to hydrate. `detail` is
   // deliberately **not** capped here: a receipt's reason is raw (an agent executor bounds its own,

@@ -173,6 +173,13 @@ export interface StepIR {
   readonly pollMs: number;
   readonly timeout?: string | number;
   readonly retries: number;
+  /**
+   * FR13/FR15: the opt-in continue-in-the-same-agent policy (`continue: { max }` in YAML).
+   * Canonical (`max` always present, default 2) and **present only when declared**, so a playbook
+   * without the key keeps its IR bytes and hash. An agent step continues its own session after an
+   * adapter-reported outage at most `max` times; gate/script/delay steps refuse the key.
+   */
+  readonly continue?: { readonly max: number };
   /** Fully resolved; absent when no layer names a provider/model. */
   readonly agent?: AgentSettingsIR;
   readonly role?: RoleIR;

@@ -187,6 +187,16 @@ export const RawStepSchema = z.strictObject({
   poll: z.string().min(1).optional(),
   timeout: DurationSchema.optional(),
   retries: z.number().int().min(0).optional(),
+  /**
+   * FR13: opt-in policy that re-enters the **same** agent session after a provider outage instead
+   * of settling the attempt. The key's presence enables it; absent means today's behaviour.
+   * `max` is the send budget, `1..10`, default `2`. Strict, like every other step block.
+   */
+  continue: z
+    .strictObject({
+      max: z.number().int().min(1).max(10).optional(),
+    })
+    .optional(),
   agent: RawAgentSchema.optional(),
   labels: z.record(z.string(), z.string()).optional(),
   env: z.array(z.string().min(1)).optional(),

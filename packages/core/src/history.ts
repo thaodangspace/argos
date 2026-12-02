@@ -27,6 +27,9 @@ export const HISTORY_EVENT_TYPES = [
   // Fork: the first event of a forked run; `stepId` is the fork point and `detail` holds
   // `<parentRunId>@<stepId>` (the hashes live in `RunRecord.forkedFrom`).
   "forked_from",
+  // FR26: one per continue send (the same agent re-entered after an outage); `detail` holds
+  // `outage -> <n>` and `at` is the send's own instant.
+  "continue",
 ] as const;
 
 export type HistoryEventType = (typeof HISTORY_EVENT_TYPES)[number];

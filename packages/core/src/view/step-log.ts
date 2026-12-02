@@ -81,6 +81,7 @@ function historyTone(type: HistoryEvent["type"]): StatusTone {
     case "retry":
     case "script_repinned":
     case "forked_from":
+    case "continue":
       return "accent";
     case "finish":
     case "after_start":
@@ -128,6 +129,8 @@ export function historyText(event: HistoryEvent): string {
       return `Script repinned${suffix}`;
     case "forked_from":
       return `Forked${suffix}`;
+    case "continue":
+      return `Continued${suffix}`;
   }
 }
 

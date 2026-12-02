@@ -213,6 +213,28 @@ Every other launch failure is terminal on the first throw, and a `launch()` that
 throwing is still unbounded — only a thrown transient failure parks. Poll-time unreachability
 keeps its old rule: the attempt exists, so it parks and ends in `step_timeout` after `retries`.
 
+**Continue in the same agent.** A step that declares `continue: { max }` (1..10, default 2; refused
+on `gate`/`script`/`delay` and absent from every playbook that does not spell it, so its IR bytes
+and hash do not move) records one extra option on its child task. When `status()` returns `done`
+with `continueReason: "outage"` — the adapter matched a provider outage **and** the turn reported
+usage — `argos.step` re-enters the same session instead of settling the failure: it commits
+`continues: n + 1`, `continueObservedRunning: false`, and the send's instant in `continueAt`
+**before** calling `executor.continue` (the `launchAttempted` pattern, and the whole at-most-once
+guarantee), then parks for `pollMs`. A `running` poll sets `continueObservedRunning: true`, and a
+later continue is allowed only after that observation, so a dead send never burns the budget. The
+send carries `<requestId>#<n>` as its `messageId` (the daemon dedupes it per agent, which is
+defence in depth, never the guarantee), `attempt`/`requestId`/`agentId`/`label` never change,
+`retries` is untouched, and `deadlineAt` is never recomputed — the operator's `timeout` is still
+the only wall clock. A thrown `paseo_unreachable`/`executor_unreachable` parks to that deadline;
+every other throw settles the attempt. On settle the receipt's bounded, numbers-only
+`continues: [{n, at}]` becomes one `continue` history event per entry (`detail = "outage -> <n>"`,
+`at` = the send's own instant) in the run task's commit, and the engine stores the count as
+`AttemptRecord.continues`. The prompt is a constant: it is never interpolated, never stored in the
+record, checkpoint, history, receipt, or a log, and never crosses RPC. A substrate without a
+`continue` method refuses the policy `executor_unavailable` **before any task, index entry, or
+worktree** (start, fork, retry, and after-task child, so a schedule's dry check inherits it), and a
+spent budget or absent `continueReason` falls back to the retry/`step_failed` path above.
+
 ### Fork at a step
 
 `argos fork <runId> <stepId>` is the iterate loop: edit a step's prompt, branch the finished run at

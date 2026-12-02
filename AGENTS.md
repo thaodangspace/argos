@@ -467,7 +467,9 @@ read model's schema): `run_started`, `select`, `dispatch`, `settle`, `gate`, `ga
 `finish`, `effect_skipped`, `task_error`, `after_queued`, `after_start`, `retry`, and
 `script_repinned` (FR3.4 — one line per re-pinned script, `detail` = `<name>: <from> -> <to>`), and
 `forked_from` (the first event after `run_started` on a forked run; `stepId` is the fork point and
-`detail` = `<parentRunId>@<stepId>`; the hashes live in `RunRecord.forkedFrom`). Adding an event is
+`detail` = `<parentRunId>@<stepId>`; the hashes live in `RunRecord.forkedFrom`), and `continue`
+(one line per same-agent send; `detail` = `outage -> <n>`, `at` = the send's own instant, written
+by the run task in the settle commit from the step receipt). Adding an event is
 two edits, not one: the list in `src/history.ts` and the shared `historyText`/`historyTone`
 switches in `view/step-log.ts` (the compiler requires the second).
 
@@ -484,7 +486,7 @@ Every deliberate failure is an `ArgosError` with one of these codes. The HTTP co
 | `playbook_cycle` | dependency cycle or sub-playbook recursion | 422 |
 | `playbook_missing` | unknown playbook id or unreadable file | 400 |
 | `model_unavailable` | resolved `provider/model` absent from `providers.snapshot()` (or an `hc/<template>` absent from `templates.list`, or a `rex/<name>` with no `$ARGOS_HOME/rex/agents/<name>.json`); refused before any task. When **every** missing target starts with `hc/`, the message also says `; install it with \`argos hc templates install\``; a Paseo or `rex/` target's message is unchanged (a rex step whose catalog carries no agent refuses again in-step, naming `argos rex agents add`) | 422 |
-| `executor_unavailable` | the resolved executor id is not registered (or an hc core reports `incompatible`/`unsupported_generation`/`needs_update`/`hc_missing`, or a rex welcome's `api_revision` is outside the built range); refused before any task | 422 |
+| `executor_unavailable` | the resolved executor id is not registered (or a step declares `continue` and the adapter has no `continue` method; or an hc core reports `incompatible`/`unsupported_generation`/`needs_update`/`hc_missing`, or a rex welcome's `api_revision` is outside the built range); refused before any task | 422 |
 | `executor_unreachable` | the hc or rex transport cannot connect/read/write (launch and poll both park to the step deadline; a launch retry keeps the request id) | 503 |
 | `storage_locked` | another live process owns the home/SQLite (or host already closed) | 503 |
 | `paseo_unreachable` | Paseo client cannot connect | 503 |
@@ -760,6 +762,7 @@ argos.step v1: "locate" | "launch" | "await" | "collect"
   { phase, requestId, attempt, label, deadlineAt, polls,
     agentId?, target?, executor?, launchedAt?, status?, errorCode?,
     launchAttempted, launchFailures?, launchErrorCode?, handoverAttempted?,
+    continues?, continueReason?, continueObservedRunning?, continueAt?,
     exhausted, snapshotBefore?, readonlyViolation?, detail? }
 
 argos.script v1: "prepare" | "run" | "collect"
@@ -795,11 +798,22 @@ id. `done` creates `auto` after-task children and commits the terminal outcome.
    `requestId`, never create twice), and commits `agentId`. A transient refusal parks the step and
    re-enters this phase with the same intent ("Retries/timeouts deviation" below).
 3. `await` calls `status()` and parks in `sleeping { until: now + pollMs }` while running (D3 step
-   default 3000). The first call happens on entry, then on every wake.
+   default 3000). The first call happens on entry, then on every wake. A `done` status carrying
+   `continueReason: "outage"` and a `continue: { max }` policy *continues the same agent* instead
+   of settling the attempt: the step commits `continues` (`n + 1`), `continueObservedRunning:
+   false`, and the send's instant in `continueAt` **before** calling `executor.continue`, then
+   parks; a `running` poll sets `continueObservedRunning: true`, and a later continue needs it, so
+   a dead send cannot burn the budget. A thrown `paseo_unreachable`/`executor_unreachable` parks
+   to the step deadline; every other throw settles the attempt. `attempt`, `requestId`, `agentId`,
+   `label`, `deadlineAt`, and `retries` never move, so a continue is not a retry.
 4. `collect` optionally calls `collect()`, normalizes outputs to scalars (`invalid_output` on a
    non-scalar), applies the readonly comparison, and commits a terminal completed task carrying
-   `{ stepId, attempt, requestId, outcome?, outputs?, errorCode?, agentId?, target?, usage? }`.
-   A failed step is a completed task with an `errorCode`.
+   `{ stepId, attempt, requestId, outcome?, outputs?, errorCode?, agentId?, target?, usage?,
+   continues?: [{n, at}] }`. A failed step is a completed task with an `errorCode`. The receipt's
+   `continues` list is numbers only and bounded at 10; the run task turns it into one `continue`
+   history event per entry in the settle commit (the step task never writes the run's history),
+   and the engine stores the count as `AttemptRecord.continues` (absent when zero) for the read
+   model.
 
 Errors are explicit: `startAfterTask` is recorded as `after_queued` and executed by `done`;
 `decisionRejected` is logged as `effect_skipped` (the host validates first, so it is a bug
@@ -825,6 +839,21 @@ failed <n> time(s); last: <code>; step deadline reached`; the checkpoint keeps `
 drops `launchErrorCode` once a retry succeeds. Every other launch code stays terminal on the first
 throw, and a `launch()` that hangs without throwing is still unbounded — only a thrown transient
 failure parks.
+
+A step that declares `continue: { max }` re-enters its **own** agent session after the adapter
+reports a provider outage (`continueReason: "outage"`), instead of settling the failed attempt: at
+most `max` sends (1..10, default 2), one `requestId`/`agentId`/attempt, and one `continue` history
+event per send. The step commits the counter, the observation flag, and the send's instant **before**
+calling `executor.continue` (the `launchAttempted` pattern), so a crash loses one send and never
+prompts a live agent twice; a repeated outage without a `running` poll in between does not consume
+the budget. A continue never extends `deadlineAt` and never consumes `retries`; a spent budget, an
+absent `continueReason`, or a substrate that cannot continue falls back to today's retry and
+`step_failed` path. The IR keeps `continue` only when the key is present (canonical `{ max }`,
+default 2), so a playbook without it keeps its bytes and hash; the key is refused on a
+`gate`/`script`/`delay` step at load time (`playbook_invalid` naming the step and the key), and a
+substrate without a `continue` method is refused `executor_unavailable` **before any task, index
+entry, or worktree** at every path that creates one: `#prepareRun` (so `argos schedule add|edit`'s
+dry check inherits it), `forkRun`, `retryStep`, and the after-task child.
 
 ### Gates and after-tasks
 
@@ -1787,6 +1816,12 @@ installed copy is still the old one.
 - **hc has no structured-output channel or provider counters.** A step that declares `outputs`
   relies on the appended "end with one fenced JSON block" instruction, and `usage`/COST stays
   absent for hc steps.
+- **`continue` is Paseo-only today.** `StepExecutor.continue` and the durable protocol are
+  executor-neutral, but only the Paseo adapter implements the send; an `hc` or `rex` step that
+  declares `continue` is refused `executor_unavailable` **before any task** (start, schedule dry
+  check, fork, retry, after-task child), never a silent no-op. A spent budget, an absent
+  `continueReason`, or a substrate refusal falls back to today's retry/`step_failed` path, and a
+  continue never extends the step deadline or consumes `retries`.
 - **A down herdr-core is omitted from the registry, not retried.** `argos serve` probes once at
   startup: when the core is unreachable or speaks another protocol generation, `hc` is not
   registered and a run pinned to `hc` (or a schedule that pins it) is refused
