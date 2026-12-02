@@ -210,7 +210,8 @@ function detailHuman(schedule: ScheduleDetail): string {
     `  policy    overlap ${schedule.overlap}; catch-up ${catchUpLabel(schedule.catchUp)};` +
       ` keep ${keepLabel(schedule.keep)}` +
       (schedule.isolation === undefined ? "" : `; isolation ${schedule.isolation}`) +
-      // FR10: only a non-default pin is named, so a plain schedule's line is unchanged.
+      // FR10: a stored pin is named (`paseo` included); an unpinned schedule omits the key, so a
+      // plain schedule's line is unchanged.
       (schedule.executor === undefined ? "" : `; executor ${schedule.executor}`),
     `  failures  ${schedule.consecutiveFailures}`,
     `  fires     ${schedule.fires.length}; recent runs ` +

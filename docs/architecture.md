@@ -484,7 +484,12 @@ version?, capabilities}`), which is what `argos doctor`'s `executors` line and t
 `paseo`.
 
 The scheduler's operator surface is `argos schedule add|ls|show|edit|pause|resume|run|rm` and
-`argos ls --schedule <id>`. A schedule's `cwd` (resolved `--cwd`, else the CLI's cwd) and `tz`
+`argos ls --schedule <id>`. `ScheduleSummary.executor` publishes the stored pin whenever the
+document holds one — `paseo` included — because it is the operator's pin, never the effective
+substrate: a read route does not resolve a playbook, so an unpinned schedule omits the key and the
+fire re-resolves the playbook then the server default. `RunSummary.executor` keeps the opposite
+rule (absent for `paseo`), which is what keeps every run golden byte-identical. A schedule's `cwd`
+(resolved `--cwd`, else the CLI's cwd) and `tz`
 (`--tz`, else the CLI process zone) come from that invocation, never from the server, so an
 unattended run means the same thing after a restart or from another machine; the RPC layer
 requires `cwd` in the body for the same reason.

@@ -801,7 +801,10 @@ export const ScheduleSummarySchema = z.strictObject({
   /** Schedule inputs with secret-looking names removed (SECRET_INPUT_NAME_PATTERN). */
   inputs: z.record(z.string(), ScalarSchema),
   isolation: ScheduleIsolationModeSchema.optional(),
-  /** FR10: present only for a non-default pinned substrate (a paseo/absent schedule omits it). */
+  /**
+   * FR10: the operator's stored pin, `paseo` included — never the effective substrate (a read
+   * route does not resolve a playbook). An unpinned schedule omits the key.
+   */
   executor: ExecutorIdSchema.optional(),
   cron: z.string().min(1),
   tz: z.string().min(1),

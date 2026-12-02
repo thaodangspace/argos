@@ -924,7 +924,11 @@ strict-hydrated (a hand-edited value is refused, never fired), set by `argos sch
 `edit` run the same dry check, so an executor the server cannot run is refused at add time; a fire
 whose resolved executor is unregistered commits a `refused` entry with `executor_unavailable` and
 starts no run. A schedule without `executor` re-resolves the playbook then the server default at
-every fire, so pin it to keep a nightly run on one substrate.
+every fire, so pin it to keep a nightly run on one substrate. `ScheduleSummary.executor` publishes
+that stored pin whenever the document holds one — `paseo` included — because it is the operator's
+**pin**, never the effective substrate: a read route does not resolve a playbook, so an unpinned
+schedule omits the key instead of guessing. `RunSummary.executor` keeps its own rule (omit absent
+and `paseo`), which is what keeps every run golden byte-identical.
 
 ## Paseo adapter
 

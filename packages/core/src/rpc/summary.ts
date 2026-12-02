@@ -332,12 +332,11 @@ export function toScheduleSummary(doc: ScheduleDoc): ScheduleSummary {
     cwd: doc.cwd,
     inputs: publicInputs(doc.inputs),
     ...(doc.isolation === undefined ? {} : { isolation: doc.isolation }),
-    // FR10: only a non-default pin is named, the same rule a run summary applies — a schedule
-    // without the key (and one that pinned `paseo`) keeps the existing golden JSON unchanged. The
-    // document still stores an explicit `paseo` pin, so the flag keeps its meaning at every fire.
-    ...(doc.executor === undefined || doc.executor === DEFAULT_EXECUTOR_ID
-      ? {}
-      : { executor: doc.executor }),
+    // FR10: the field is the operator's **pin**, never the effective substrate — a read route must
+    // not resolve a playbook, so a schedule with no pin omits the key (absent = re-resolve at every
+    // fire, playbook then server default). A stored `paseo` pin is therefore published, unlike a
+    // run summary's (which omits `paseo` so every run golden stays byte-identical).
+    ...(doc.executor === undefined ? {} : { executor: doc.executor }),
     cron: doc.cron,
     tz: doc.tz,
     overlap: doc.overlap,
