@@ -28,6 +28,7 @@ import { createRunRecord, hydrateRunRecord } from "../../src/engine/index.js";
 import { playbook, step } from "../../src/engine/test-util.js";
 import { isArgosError } from "../../src/errors.js";
 import {
+  DEFAULT_EXECUTOR_CAPABILITIES,
   DEFAULT_EXECUTOR_ID,
   EXECUTOR_IDS,
   ExecutorInfoSchema,
@@ -37,6 +38,7 @@ import {
 } from "../../src/executor/model.js";
 import type { TargetCatalog } from "../../src/paseo/model-catalog.js";
 import type { PlaybookIR } from "../../src/playbook/ir.js";
+import { toRunSummary } from "../../src/rpc/summary.js";
 import { FakeClock } from "../fakes/clock.js";
 import { FakeExecutor } from "../fakes/executor.js";
 import {
@@ -107,6 +109,11 @@ describe("executor ids (FR1)", () => {
     expect(normalizeExecutorId("herdr")).toBe("hc");
     expect(normalizeExecutorId("herdr-core")).toBe("hc");
     expect(normalizeExecutorId("  Herdr-Core ")).toBe("hc");
+    // The three spellings an operator reaches for all mean one substrate (FR1).
+    expect(normalizeExecutorId("rex")).toBe("rex");
+    expect(normalizeExecutorId("rex-server")).toBe("rex");
+    expect(normalizeExecutorId("superlogical")).toBe("rex");
+    expect(normalizeExecutorId(" REX-Server ")).toBe("rex");
     expect(executorIdFor("nope")).toBeUndefined();
   });
 
@@ -115,13 +122,12 @@ describe("executor ids (FR1)", () => {
     expect(isArgosError(error) && error.code).toBe("invalid_request");
   });
 
-  it("lists hc first and keeps the two meanings of \"default\" apart", () => {
+  it("lists hc first, rex second, paseo last, and keeps the two meanings of \"default\" apart", () => {
     // Registry order: the preferred substrate is what an operator reads first (`/info`, doctor,
-    // the startup line).
-    expect([...EXECUTOR_IDS]).toEqual(["hc", "paseo"]);
+    // the startup line). `paseo` stays last because it is the entry every registry carries.
+    expect([...EXECUTOR_IDS]).toEqual(["hc", "rex", "paseo"]);
+    // Adding `rex` moved neither meaning of "default": a record may still only omit `paseo`.
     expect(PREFERRED_EXECUTOR_ID).toBe("hc");
-    // FR5 is untouched by that preference: the id a record may omit is still `paseo`, so an older
-    // record's absent key cannot be reinterpreted.
     expect(DEFAULT_EXECUTOR_ID).toBe("paseo");
   });
 });
@@ -448,12 +454,17 @@ describe("executor registry (FR2, FR6, FR7)", () => {
 
       // An id nobody knows, and a known id whose adapter this host never registered: both are
       // `executor_unavailable` at the host boundary (the 400/422 split is the RPC surface's job).
-      for (const executor of ["nope", "hc"]) {
+      // `rex` is a known id too (FR1), so it must read exactly like an unregistered `hc` (FR3).
+      for (const executor of ["nope", "hc", "rex"]) {
         const error = await errorOf(
           host.startRun({ ...args, id: `run-${executor}`, executor }),
         );
         expect(isArgosError(error) && error.code, executor).toBe("executor_unavailable");
-        if (isArgosError(error)) expect(error.message).toContain("paseo");
+        if (isArgosError(error)) {
+          // The refusal names the id it was asked for and the set this host actually carries.
+          expect(error.message, executor).toContain(`executor ${JSON.stringify(executor)}`);
+          expect(error.message, executor).toContain("registered executors: paseo");
+        }
         // The dry check (`argos schedule add|edit`) inherits the same refusal.
         const dry = await errorOf(host.checkRunStart({ ...args, executor }));
         expect(isArgosError(dry) && dry.code, executor).toBe("executor_unavailable");
@@ -526,6 +537,96 @@ describe("executor registry (FR2, FR6, FR7)", () => {
 });
 
 /**
+ * FR1–FR3/FR12: `rex` as a third registered executor. Nothing in the host is rex-specific — the
+ * point is that the generic machinery carries it: the id is accepted, the record freezes it, the
+ * read model publishes it, and its descriptor is the documented `rex` capability row with the agent
+ * roster as `templates`.
+ */
+describe("rex as a registered executor (FR1–FR3, FR12)", () => {
+  const REX_VERSION = "0.1.0-preview.25";
+
+  it("freezes rex in the record and publishes it in the summary and /info", async () => {
+    const clock = new FakeClock();
+    const paseo = new RecordingExecutor(new FakeExecutor());
+    const rex = new RecordingExecutor(new FakeExecutor());
+    const host = await ArgosHost.open({
+      storage: new MemoryStorage(),
+      clock,
+      executor: paseo,
+      executors: { rex },
+      executorInfo: { rex: { reachable: true, version: REX_VERSION, templates: ["rex/claude"] } },
+    });
+    try {
+      const runId = "run-rex-registered";
+      await host.startRun({
+        ir: singleStepPlaybook(),
+        inputs: {},
+        cwd: "/tmp/argos-rex-registered",
+        id: runId,
+        // The alias spelling a caller may send; the record stores the canonical id (FR1).
+        executor: "rex-server",
+      });
+      await drive(clock, () => rex.fake.agentsForStep("a").length === 1);
+
+      const run = await host.getRun(runId);
+      if (run === undefined) throw new Error("expected the run document");
+      expect(run.record.executor).toBe("rex");
+      expect(paseo.calls.launches).toBe(0);
+      expect(paseo.fake.agents.size).toBe(0);
+
+      // FR3: the public read model carries the id, so `argos ls --json` and the UI show it.
+      expect(toRunSummary(run).executor).toBe("rex");
+
+      // FR12: the descriptor `GET /info` publishes — version, roster, documented capabilities.
+      const published = host.executors.find((entry) => entry.id === "rex");
+      expect(published).toMatchObject({
+        id: "rex",
+        default: false,
+        reachable: true,
+        version: REX_VERSION,
+        templates: ["rex/claude"],
+      });
+      expect(published?.capabilities).toEqual(DEFAULT_EXECUTOR_CAPABILITIES.rex);
+      // Like `hc`: no `outputSchema` channel, so declared outputs use the fenced fallback.
+      expect(published?.capabilities.structuredOutput).toBe(false);
+      expect(() => ExecutorInfoSchema.parse(published)).not.toThrow();
+      // Registry order, and `rex` is never the default (the server's default is not rex).
+      expect(host.executors.map((entry) => entry.id)).toEqual(["rex", "paseo"]);
+      expect(host.executors.find((entry) => entry.default)?.id).toBe("paseo");
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("honours the request and playbook the same way it does for hc", async () => {
+    const clock = new FakeClock();
+    const rex = new RecordingExecutor(new FakeExecutor());
+    const host = await ArgosHost.open({
+      storage: new MemoryStorage(),
+      clock,
+      executor: new RecordingExecutor(new FakeExecutor()),
+      executors: { rex },
+      defaultExecutor: "rex",
+    });
+    try {
+      // A server whose default is rex starts a plain run on it and freezes the id.
+      const runId = "run-rex-default";
+      await host.startRun({
+        ir: singleStepPlaybook(),
+        inputs: {},
+        cwd: "/tmp/argos-rex-default",
+        id: runId,
+      });
+      await drive(clock, () => rex.fake.agentsForStep("a").length === 1);
+      expect((await host.getRun(runId))?.record.executor).toBe("rex");
+      expect(host.executors.find((entry) => entry.default)?.id).toBe("rex");
+    } finally {
+      await host.close();
+    }
+  });
+});
+
+/**
  * FR16: `ExecutorInfo.templates` is the live roster of an executor whose catalog *is* a roster.
  * Additive on the wire (an older server omits it, and `paseo` never carries it), sorted and capped
  * where it is published — never rejected.
@@ -587,6 +688,53 @@ describe("GET /info templates (FR16)", () => {
       // Registry order (`hc` first), and a roster never leaks onto paseo's provider/model matrix.
       expect(paseoInfo?.id).toBe("paseo");
       expect(paseoInfo).not.toHaveProperty("templates");
+    } finally {
+      await host.close();
+    }
+  });
+});
+
+/**
+ * FR20: `ExecutorInfo.revisions` is the negotiated protocol revision pair. Additive like the roster:
+ * an executor with no revisioned protocol — and an older server — omits it, and a consumer reads
+ * absent as "cannot tell".
+ */
+describe("GET /info revisions (FR20)", () => {
+  it("keeps the revisions optional on the schema", () => {
+    const without = ExecutorInfoSchema.parse({
+      id: "paseo",
+      default: true,
+      reachable: true,
+      capabilities: DEFAULT_EXECUTOR_CAPABILITIES.paseo,
+    });
+    expect(Object.hasOwn(without, "revisions")).toBe(false);
+
+    const negotiated = ExecutorInfoSchema.parse({
+      id: "rex",
+      default: false,
+      reachable: true,
+      capabilities: DEFAULT_EXECUTOR_CAPABILITIES.rex,
+      revisions: { api: 24, server: 25 },
+    });
+    expect(negotiated.revisions).toEqual({ api: 24, server: 25 });
+  });
+
+  it("publishes a descriptor's revisions and omits the key for an executor that reports none", async () => {
+    const clock = new FakeClock();
+    const host = await ArgosHost.open({
+      storage: new MemoryStorage(),
+      clock,
+      executor: new RecordingExecutor(new FakeExecutor()),
+      executors: { rex: new RecordingExecutor(new FakeExecutor()) },
+      // `api` is what calls are made with; `server` is the server's own newest.
+      executorInfo: { rex: { reachable: true, revisions: { api: 24, server: 25 } } },
+    });
+    try {
+      const [rexInfo, paseoInfo] = host.executors;
+      expect(rexInfo?.revisions).toEqual({ api: 24, server: 25 });
+      expect(() => ExecutorInfoSchema.parse(rexInfo)).not.toThrow();
+      expect(paseoInfo?.id).toBe("paseo");
+      expect(paseoInfo).not.toHaveProperty("revisions");
     } finally {
       await host.close();
     }

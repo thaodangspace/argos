@@ -6,12 +6,10 @@
  * port fake, the run record freezes `executor: "rex"`, and a host that restarts mid-step adopts the
  * block its earlier lifetime created (no second `session.new_block` for that step).
  *
- * **Gated on `EXECUTOR_IDS`.** `rex` is not an executor id yet: Phase 3 adds it
- * (`src/executor/model.ts`, `EXECUTOR_IDS = ["hc", "rex", "paseo"]`), and until then the host
- * refuses any request that asks for `rex` (`executorIdFor`), and `ExecutorIdSchema` refuses to
- * hydrate a record that carries it. Rather than modify the durable layer from this phase — it is
- * frozen for exactly this reason — the suite skips itself and turns green the moment Phase 3 lands
- * that one line. Nothing here is weakened: every assertion below runs as soon as the id exists.
+ * **No longer gated.** Phase 2 wrote this suite with `describe.skipIf` because `rex` was not an
+ * executor id yet; Phase 3 added it (`src/executor/model.ts`), so the body runs for real: the host
+ * resolves the id, `ExecutorIdSchema` hydrates a record that carries it, and the registry order it
+ * relies on is pinned in `executor-registry.test.ts`.
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -22,7 +20,6 @@ import { describe, expect, it } from "vitest";
 import type { StepExecutor } from "../../src/durable/context.js";
 import { ArgosHost } from "../../src/durable/host.js";
 import { playbook, step } from "../../src/engine/test-util.js";
-import { EXECUTOR_IDS, type ExecutorId } from "../../src/executor/model.js";
 import type { TargetCatalog } from "../../src/paseo/model-catalog.js";
 import type { PlaybookIR } from "../../src/playbook/ir.js";
 import { createRexStepExecutor } from "../../src/rex/agent-step.js";
@@ -32,9 +29,6 @@ import { FakeExecutor } from "../fakes/executor.js";
 import { FakeRexPort } from "../fakes/rex.js";
 import { drive, makeTempHome } from "./support.js";
 
-/** Phase 3 flips this to `true` by adding `rex` to `EXECUTOR_IDS`. */
-const REX_REGISTERED = (EXECUTOR_IDS as readonly string[]).includes("rex");
-
 /** `a → b`, both plain rex steps: nothing is declared, so each settles on the exit code. */
 function rexPlaybook(): PlaybookIR {
   const agent = { provider: "rex", model: "claude", labels: {} };
@@ -43,7 +37,7 @@ function rexPlaybook(): PlaybookIR {
     steps: [step({ id: "a", agent }), step({ id: "b", needs: ["a"], agent })],
   });
   // The playbook pins its own substrate, which is how the loader renders `executor: rex`.
-  return { ...ir, executor: "rex" as ExecutorId };
+  return { ...ir, executor: "rex" };
 }
 
 /** Write the one agent definition the playbook targets into a temp `$ARGOS_HOME`. */
@@ -57,16 +51,16 @@ function installAgent(home: string): RexCatalog {
   return RexCatalog.load(home);
 }
 
-/** The two option maps, widened: `rex` is not a member of `ExecutorId` until Phase 3. */
-function rexRegistry(executor: StepExecutor): Partial<Record<ExecutorId, StepExecutor>> {
-  return { rex: executor } as unknown as Partial<Record<ExecutorId, StepExecutor>>;
+/** The two registry maps, narrowed to the one id this suite registers. */
+function rexRegistry(executor: StepExecutor): { readonly rex: StepExecutor } {
+  return { rex: executor };
 }
 
-function rexCatalogs(catalog: TargetCatalog): Partial<Record<ExecutorId, TargetCatalog>> {
-  return { rex: catalog } as unknown as Partial<Record<ExecutorId, TargetCatalog>>;
+function rexCatalogs(catalog: TargetCatalog): { readonly rex: TargetCatalog } {
+  return { rex: catalog };
 }
 
-describe.skipIf(!REX_REGISTERED)("rex through the durable host (Phase 2)", () => {
+describe("rex through the durable host (Phase 2)", () => {
   it("runs a two-step playbook on rex and resumes on the frozen substrate", async () => {
     // A reopen needs a storage that outlives `close()`: `MemoryStorage` refuses use once closed,
     // and every other reopen test in this suite uses a temp `$ARGOS_HOME` for the same reason.

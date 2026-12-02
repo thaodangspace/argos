@@ -699,6 +699,36 @@ paths are invisible). Worktree cleanup is manual (`argos worktree rm`, `argos wo
 `<home>/worktrees/<runId>` and `argos/<runId>`, so an API caller cannot point removal at an
 arbitrary directory. gc only *reports* a directory that no run index entry claims.
 
+### Rex terminals (executor `rex`)
+
+`argos serve` probes a Rex server once at startup (`hello`, then `server.version`, both inside 5 s)
+and registers the `rex` executor only when both answer. A failed probe is one stderr warning (an
+errno or Rex's own revision sentence — never the endpoint path) and no `rex` in the registry, so a
+run or schedule pinned to it is `executor_unavailable` before any task, index entry, or worktree
+exists. The control channel is Rex's **same-user** WebSocket (a Unix socket, a named pipe, or the
+`tcp://`/`https://` endpoint `ARGOS_REX_SERVER` names): whoever can reach that socket can drive the
+operator's terminals, exactly as whoever can read `$ARGOS_HOME/token` can drive `argos serve`. Argos
+adds no credential of its own and stores none. The wire contract is in
+[`rex.md`](rex.md).
+
+- A step runs the **agent definition's** argv (`$ARGOS_HOME/rex/agents/<name>.json`) as a detached
+  block, never a window: Argos work must not steal the operator's layout or focus. A placed block
+  would follow the operator's screen, so every launch is detached.
+- The program runs in Rex's **login-shell environment**, not Argos'. A step's `env:` grants belong to
+  `argos.script` and are inert here, so a secret Argos would refuse to hand a script can still be
+  visible to a Rex agent whose login shell exports it. The operator's own shell setup is the
+  boundary; the adapter never forwards an environment value itself and never stores one.
+- Adopting a launch runs before every create and matches exactly **one** label, because Rex offers no
+  label map: `session.list` → `session.attach` → `session.list_blocks`, keeping the block whose single
+  label equals `argos-<runId 12>-<stepId 24>-<attempt>-<digest 12 hex>` (Rex has no key/value labels,
+  so the whole identity is that one string; `rexBlockLabel()` in `src/rex/agent-step.ts`). So a crash
+  cannot duplicate an agent; two blocks on one label, or a scan that cannot run, is
+  `launch_uncertain` naming what it saw, never a blind relaunch.
+- Nothing prompts, screens, or transcripts reach Argos. The prompt goes to the terminal's input
+  channel, and the run record, `/info`, and the logs carry only a target, a block id, an exit code,
+  and Rex's own short status line. A `blocked` program is reported as `running` (a human may be
+  answering it in the terminal) and is bounded by the step deadline, never turned into a gate.
+
 ### Browser session (Web UI)
 
 The embedded UI (`/ui`) needs a credential a browser can use: the token file is `0600` and

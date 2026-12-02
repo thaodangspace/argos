@@ -178,7 +178,8 @@ describe("executor refusals (FR4)", () => {
     expect(issue?.stepId).toBeUndefined();
     // The issue names the document position: the file plus the key, never a step path.
     expect(issue?.path).toBe(`${file}: executor`);
-    expect(issue?.message).toContain("hc, paseo");
+    // The accepted set is every canonical id, in registry order (`rex` joined it in Phase 3).
+    expect(issue?.message).toContain("hc, rex, paseo");
   });
 
   it("rejects an unknown value in a defaults layer too", () => {

@@ -14,9 +14,9 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import type { DoctorCheck, DoctorReport, GateListResponse, RunDetail, RunListResponse } from "@thaodangspace/argos-core/rpc";
+import type { DoctorCheck, DoctorReport, ExecutorInfo, GateListResponse, RunDetail, RunListResponse } from "@thaodangspace/argos-core/rpc";
 
-import { hcTemplatesCheck } from "../src/commands/doctor.js";
+import { hcTemplatesCheck, rexCheck } from "../src/commands/doctor.js";
 import type { PackManifest } from "../src/packs/pack.js";
 import { runCli } from "../src/main.js";
 import { capture, makeTempHome, scrubVolatile, withEnv, type TempHome } from "./support/cli.js";
@@ -27,6 +27,7 @@ import {
   HC_RUN_SUMMARY,
   PASEO_EXECUTOR,
   REFUSED_SCHEDULE_SUMMARY,
+  REX_EXECUTOR,
   RUN_DETAIL,
   RUN_ID,
   SCHEDULE_ID,
@@ -163,7 +164,8 @@ describe("argos run --json", () => {
     const result = await invoke(["run", "gated", "--executor", "nope", "--json"]);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("--executor");
-    expect(result.stderr).toContain("hc, paseo");
+    // FR1: the message lists the three ids in registry order.
+    expect(result.stderr).toContain("hc, rex, paseo");
     expect(result.stdout).toBe("");
     expect(current().stub.requests.length).toBe(before);
   });
@@ -432,11 +434,11 @@ function writeManifest(
 }
 
 /**
- * A stand-in server whose `hc` executor publishes a roster — the one thing the default stub
- * deliberately omits, so every other golden keeps its `executors` shape.
+ * A stand-in server whose `/info` is exactly the executors it is given. The roster helper below is
+ * the `hc` case; the `rex` cases (registered, missing, unreachable) pass their own lists.
  */
-async function startRosterServer(
-  templates: readonly string[],
+async function startInfoServer(
+  executors: readonly ExecutorInfo[],
 ): Promise<{ readonly port: number; close(): Promise<void> }> {
   const token = current().stub.token;
   let port = 0;
@@ -456,10 +458,7 @@ async function startRosterServer(
       return;
     }
     if (path === "/info") {
-      send({
-        ...serverInfo(port),
-        executors: [PASEO_EXECUTOR, { ...HC_EXECUTOR, templates }],
-      });
+      send({ ...serverInfo(port), executors });
       return;
     }
     if (path === "/schedules") {
@@ -506,6 +505,20 @@ function hcCheck(report: DoctorReport): DoctorCheck | undefined {
   return report.checks.find((check) => check.name === "hc templates");
 }
 
+function rexCheckOf(report: DoctorReport): DoctorCheck | undefined {
+  return report.checks.find((check) => check.name === "rex");
+}
+
+/**
+ * The `hc` roster case: the default stub's registry with a filled `hc` template list, and `rex`
+ * unchanged.
+ */
+function startRosterServer(
+  templates: readonly string[],
+): Promise<{ readonly port: number; close(): Promise<void> }> {
+  return startInfoServer([PASEO_EXECUTOR, { ...HC_EXECUTOR, templates: [...templates] }, REX_EXECUTOR]);
+}
+
 describe("argos doctor --json", () => {
   it("reports storage, schema, port, daemons, providers, and pending gates", async () => {
     const result = await invoke(["doctor", "--json"]);
@@ -520,9 +533,16 @@ describe("argos doctor --json", () => {
     expect(report.pendingGates).toHaveLength(1);
     expect(report.checks.find((check) => check.name === "server")?.ok).toBe(true);
     // FR9: the executor registry, with the default marked.
-    expect(report.executors?.map((executor) => executor.id)).toEqual(["paseo", "hc"]);
+    expect(report.executors?.map((executor) => executor.id)).toEqual(["paseo", "hc", "rex"]);
     expect(report.executors?.find((executor) => executor.default)?.id).toBe("paseo");
     expect(report.executors?.find((executor) => executor.id === "hc")?.reachable).toBe(true);
+    // FR12/FR20: `rex` publishes its version, its negotiated revisions, and its agent roster; the
+    // doctor check reads all three.
+    const rexInfo = report.executors?.find((executor) => executor.id === "rex");
+    expect(rexInfo?.reachable).toBe(true);
+    expect(rexInfo?.version).toBe("0.1.0-preview.25");
+    expect(rexInfo?.templates).toEqual(["rex/claude"]);
+    expect(rexInfo?.revisions).toEqual({ api: 24, server: 24 });
     // FR10.3: the schedules entry, from the same live server.
     const schedules = report.checks.find((check) => check.name === "schedules");
     expect(schedules?.ok).toBe(true);
@@ -533,6 +553,12 @@ describe("argos doctor --json", () => {
     const templates = hcCheck(report);
     expect(templates?.ok).toBe(true);
     expect(templates?.detail).toBe("not installed; run `argos hc templates install`");
+    // FR20: the rex check reports the installed agents the running server's catalog carries.
+    const rex = report.checks.find((check) => check.name === "rex");
+    expect(rex?.ok).toBe(true);
+    expect(rex?.detail).toBe(
+      "1 agent in the running server's catalog; server 0.1.0-preview.25; api_revision 24 (server 24)",
+    );
 
     const scrubbed = scrubVolatile(report, {
       home: current().home.home,
@@ -551,8 +577,14 @@ describe("argos doctor --json", () => {
       "schedules  1 enabled, 0 paused, 0 refused; next 2026-11-13T07:00:00.000Z",
     );
     expect(captured.stdout()).toContain("templates  not installed; run `argos hc templates install`");
+    // FR20: the rex line sits beside it, from the same live registry.
+    expect(captured.stdout()).toContain(
+      "rex        1 agent in the running server's catalog; server 0.1.0-preview.25; api_revision 24 (server 24)",
+    );
     // FR9: the executor line names the registry, the default, and each adapter's version.
-    expect(captured.stdout()).toContain("executors  paseo (default, reachable), hc (reachable, v0.9.1)");
+    expect(captured.stdout()).toContain(
+      "executors  paseo (default, reachable), hc (reachable, v0.9.1), rex (reachable, v0.1.0-preview.25)",
+    );
   });
 
   it("omits the executors line when no server answered", async () => {
@@ -565,6 +597,9 @@ describe("argos doctor --json", () => {
     const human = capture();
     expect(await runCli(["doctor"], human.io)).toBe(0);
     expect(human.stdout()).not.toContain("executors");
+    // FR20: neither the rex check nor its line exists without a server to ask.
+    expect((result.json as DoctorReport).checks.find((check) => check.name === "rex")).toBeUndefined();
+    expect(human.stdout()).not.toContain("rex");
   });
 
   it("marks hc templates ok when every installed template is in the live roster (FR17)", async () => {
@@ -647,6 +682,67 @@ describe("argos doctor --json", () => {
     );
     // A pack the binary does not ship (installed with `--from`) is never "behind".
     expect(hcTemplatesCheck({ manifest, executors, bundled: {} }).ok).toBe(true);
+  });
+
+  it("reports the rex agent registry from the live catalog (FR20)", async () => {
+    // A server that answered but never registered rex (a failed probe): red, naming the restart.
+    const without = await startInfoServer([PASEO_EXECUTOR, HC_EXECUTOR]);
+    try {
+      const check = rexCheckOf(await doctorAgainst(without.port));
+      expect(check?.ok).toBe(false);
+      expect(check?.detail).toBe(
+        "the running server does not register the rex executor (restart `argos serve` with a reachable Rex server)",
+      );
+    } finally {
+      await without.close();
+    }
+
+    // Registered but not reachable (the host publishes `reachable: false` plus its reason).
+    const unreachable = await startInfoServer([
+      PASEO_EXECUTOR,
+      HC_EXECUTOR,
+      { ...REX_EXECUTOR, reachable: false, error: "ECONNREFUSED" },
+    ]);
+    try {
+      const check = rexCheckOf(await doctorAgainst(unreachable.port));
+      expect(check?.ok).toBe(false);
+      expect(check?.detail).toBe("not reachable: ECONNREFUSED");
+    } finally {
+      await unreachable.close();
+    }
+
+    // Registered and reachable with no agents installed: the hint names the Phase 4 command, and
+    // the negotiated revisions are still reported (FR20).
+    const { templates: _roster, ...noRoster } = REX_EXECUTOR;
+    const empty = await startInfoServer([PASEO_EXECUTOR, HC_EXECUTOR, noRoster]);
+    try {
+      const check = rexCheckOf(await doctorAgainst(empty.port));
+      expect(check?.ok).toBe(true);
+      expect(check?.detail).toBe(
+        "not installed; run `argos rex agents add <name> --argv '[…]'`; api_revision 24 (server 24)",
+      );
+    } finally {
+      await empty.close();
+    }
+  });
+
+  it("counts a multi-agent rex catalog, singular and plural (FR20)", () => {
+    const two = rexCheck({
+      executors: [{ ...REX_EXECUTOR, templates: ["rex/claude", "rex/smoke"] }],
+    });
+    expect(two.detail).toBe(
+      "2 agents in the running server's catalog; server 0.1.0-preview.25; api_revision 24 (server 24)",
+    );
+    // A server that reports no version still gets a useful line.
+    const { version: _version, ...unversioned } = REX_EXECUTOR;
+    expect(rexCheck({ executors: [unversioned] }).detail).toBe(
+      "1 agent in the running server's catalog; api_revision 24 (server 24)",
+    );
+    // An older server publishes no `revisions`: the clause is omitted, never rendered as unknown.
+    const { revisions: _revisions, ...older } = REX_EXECUTOR;
+    expect(rexCheck({ executors: [older] }).detail).toBe(
+      "1 agent in the running server's catalog; server 0.1.0-preview.25",
+    );
   });
 
   it("omits the hc templates check when the server is unreachable (FR17)", async () => {
@@ -853,7 +949,7 @@ describe("argos schedule (FR10.2)", () => {
     ]);
     expect(unknown.code).toBe(1);
     expect(unknown.stderr).toContain("--executor");
-    expect(unknown.stderr).toContain("hc, paseo");
+    expect(unknown.stderr).toContain("hc, rex, paseo");
     expect(unknown.stdout).toBe("");
     expect(current().stub.requests.length).toBe(before);
   });
