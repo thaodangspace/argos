@@ -12,7 +12,8 @@
  * - `await` parks in `sleeping(until: now + pollMs)`; it never holds a turn or a real timer.
  * - `collect` normalizes outputs and commits a **terminal** task with a {@link StepTaskResult}.
  *   A failed step is a completed task carrying an `errorCode`: task failure stays reserved for
- *   broken task code.
+ *   broken task code. Just before that commit it archives the session when the playbook's
+ *   archive policy (`archiveAgent`) says no person needs it (best effort, idempotent).
  *
  * D8 read-only guard (FR23): when the step's role is `readonly`, `locate` snapshots the working
  * tree **before** launch and `collect` compares it after the turn. Any difference fails the step
@@ -128,6 +129,11 @@ export interface StepTaskInput {
   readonly onExhausted?: "fail" | "wait";
   /** `providers.max_wait`: total quota wait budget of the step; absent = unbounded. */
   readonly maxQuotaWaitMs?: number;
+  /**
+   * `archive.agents: on_success` (`ArchiveIR`): archive the session once the attempt has a valid
+   * result whose outcome is not in `keepOutcomes`. Absent = never archive.
+   */
+  readonly archiveAgent?: { readonly keepOutcomes: readonly string[] };
 }
 
 export interface StepCheckpointFields {
@@ -256,6 +262,19 @@ function buildResult(
   if (collected.detail !== undefined) result["detail"] = collected.detail;
   if (exhausted.length > 0) result["exhausted"] = exhausted;
   return result as unknown as StepTaskResult;
+}
+
+/**
+ * The archive policy releases this attempt's session: it is configured, the attempt has an agent
+ * and no `errorCode` (a failure always stays for a person), and its outcome is not one a person
+ * must look at.
+ */
+function shouldArchive(input: StepTaskInput, result: StepTaskResult): boolean {
+  const policy = input.archiveAgent;
+  if (policy === undefined || result.agentId === undefined || result.errorCode !== undefined) {
+    return false;
+  }
+  return result.outcome === undefined || !policy.keepOutcomes.includes(result.outcome);
 }
 
 /**
@@ -855,6 +874,24 @@ export function createStepTaskDefinition(options: StepTaskOptions) {
         }
 
         const result = buildResult(task.input, checkpoint, collected);
+        // Archive before the terminal commit: `collect` never needs the session (the raw result is
+        // in the checkpoint), so a crash in between only re-runs this phase and archives again,
+        // while archiving after the commit could be lost. Best effort: a session the daemon
+        // refuses to archive stays visible, it never fails the step.
+        if (
+          executor.archive !== undefined &&
+          result.agentId !== undefined &&
+          shouldArchive(task.input, result)
+        ) {
+          try {
+            await withAbort(
+              Promise.resolve(executor.archive(statusInput(task.input, checkpoint, result.agentId))),
+              runtime.signal,
+            );
+          } catch (error) {
+            if (runtime.signal.aborted) throw error;
+          }
+        }
         await runtime.commit(
           () => ({ status: "terminal", outcome: { status: "completed", result } }),
           context,

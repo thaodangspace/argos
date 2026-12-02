@@ -953,6 +953,20 @@ consume `retries`; `max_wait` bounds the total wait from the first exhaustion
 (`quotaWaitSince`), after which the step fails `provider_exhausted`. Default `fail`. The upstream
 `providers.fallback` key is parsed and ignored.
 
+**Session archive.** `archive` (playbook `defaults.archive`, else `defaults/main.yaml` `archive`,
+whole object) resolves to `PlaybookIR.archive` = `{ agents: "on_success", keepOutcomes }`;
+`agents: never` or no block keeps the IR (and hash) unchanged. The run task copies it onto each
+agent step as `StepTaskInput.archiveAgent`, and `collect` calls the optional
+`StepExecutor.archive` just **before** the terminal commit when the result has no `errorCode` and
+its outcome is not in `keepOutcomes` (`collect` never needs the session, so a crash in between only
+archives again). Best effort: a throw is swallowed unless the invocation was aborted. The Paseo
+port's `archive` also archives the agent's workspace — Paseo gives each Argos agent its own
+workspace, and an archived agent alone leaves its sidebar row behind as "done" — but only when a
+project scan (`agents.list` by `projectKeys`, at most 10 pages of 200) finds no other live agent in
+it and the checkout is not a Paseo-owned worktree; otherwise, or on any read failure, it archives
+the agent alone. The handover and quota relaunch archives go through the same port call. hc has no
+`archive` (its terminals are left as they are).
+
 **Structured output (D12).** `output.ts` compiles `outputs` + `outcomes` to
 `{ type:"object", properties:{...}, required:[...], additionalProperties:false }`.
 `parseStepResult` prefers a structured `output`; invalid output is not re-parsed as prose. Plain

@@ -10,6 +10,7 @@ import type {
   AfterIR,
   AgentSettingsIR,
   AgentTargetIR,
+  ArchiveIR,
   AskChoiceIR,
   BlockIR,
   BranchCaseIR,
@@ -33,6 +34,7 @@ import { isStepKind } from "./ir.js";
 import type {
   RawAfter,
   RawAgent,
+  RawArchive,
   RawChoices,
   RawDecider,
   RawDefaults,
@@ -898,6 +900,18 @@ function providersIR(raw: RawProviders | undefined, location: Location): Provide
 }
 
 /**
+ * The session archive policy (whole object, playbook over `defaults/main.yaml`). `agents: never`
+ * (or an absent `agents`) resolves to nothing, so the IR and hash equal a file without the block.
+ */
+function archiveIR(raw: RawArchive | undefined): ArchiveIR | undefined {
+  if (raw === undefined || (raw.agents ?? "never") === "never") return undefined;
+  return plain<ArchiveIR>({
+    agents: raw.agents ?? "never",
+    keepOutcomes: [...new Set(raw.keep_outcomes ?? [])],
+  });
+}
+
+/**
  * FR4: the playbook's default substrate, layered bottom-up like `isolation` — top-level
  * `executor` > `defaults.executor` > the repository `defaults/main.yaml`. `paseo` is the default,
  * so it resolves to `undefined` and the IR omits the key: a playbook that does not name an
@@ -1001,5 +1015,6 @@ export function resolvePlaybook(raw: RawPlaybook, ctx: ResolveContext): Unhashed
     roles,
     defaults,
     providers: providersIR(raw.defaults?.providers ?? ctx.defaults?.raw.providers, { file: ctx.file }),
+    archive: archiveIR(raw.defaults?.archive ?? ctx.defaults?.raw.archive),
   });
 }

@@ -226,6 +226,20 @@ export interface ProvidersIR {
   readonly maxWaitMs?: number;
 }
 
+/**
+ * Session archive policy: from the playbook's `defaults.archive`, else `defaults/main.yaml`
+ * `archive` (whole object, no per-field merge, like `providers`). Absent = never archive, which
+ * keeps every playbook that does not declare it at its IR bytes and hash.
+ *
+ * With `on_success`, the step task archives the agent session (on Paseo: its workspace too, when
+ * the agent is that workspace's only live agent) once the attempt has a valid result whose outcome
+ * is not in `keepOutcomes`. A failed attempt (any `errorCode`) is always kept for a person.
+ */
+export interface ArchiveIR {
+  readonly agents: "never" | "on_success";
+  readonly keepOutcomes: readonly string[];
+}
+
 export interface DefaultsIR {
   readonly agent?: AgentSettingsIR;
   readonly isolation?: IsolationIR;
@@ -265,6 +279,7 @@ export interface PlaybookIR {
   readonly roles: Readonly<Record<string, RoleIR>>;
   readonly defaults?: DefaultsIR;
   readonly providers?: ProvidersIR;
+  readonly archive?: ArchiveIR;
 }
 
 /** A resolved but not yet hashed/frozen playbook; internal to the load pipeline. */

@@ -195,11 +195,17 @@ export interface CollectResult {
  * instead of creating a second one, because a crash can re-run the launch phase. `status` is a
  * pure read. `collect` is optional; when present it runs once per finished attempt and may
  * validate structured output.
+ *
+ * `archive` is optional too: the step task calls it once the attempt's result is final and the
+ * playbook's archive policy says the session no longer needs a person (`ArchiveIR`). It must be
+ * idempotent (a restart can call it again) and must not be needed by `collect`, which runs first
+ * and may run again after it. An executor without it simply leaves its sessions in place.
  */
 export interface StepExecutor {
   launch(input: LaunchInput): Promise<AgentLaunch>;
   status(input: AgentStatusInput): Promise<StepAgentStatus>;
   collect?(input: CollectInput): Promise<CollectResult>;
+  archive?(input: AgentStatusInput): Promise<void>;
 }
 
 // ------------------------------------------------------------------ task results

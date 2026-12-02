@@ -21,7 +21,7 @@ import {
 } from "../../engine/index.js";
 import { resolveTimeoutValue } from "../../engine/timeouts.js";
 import { DEFAULT_EXECUTOR_ID } from "../../executor/model.js";
-import type { ProvidersIR } from "../../playbook/ir.js";
+import type { ArchiveIR, ProvidersIR } from "../../playbook/ir.js";
 import {
   appendRunHistory,
   openGateDoc,
@@ -311,6 +311,7 @@ function stepInputFor(record: RunRecord, effect: Extract<Effect, { type: "dispat
     // D8: a read-only role makes the step task snapshot the tree before launch and compare after.
     ...(definition.role?.readonly === true ? { readonly: true } : {}),
     ...providerPolicy(record.ir.providers),
+    ...archivePolicy(record.ir.archive),
   };
 }
 
@@ -324,6 +325,12 @@ function providerPolicy(
     ...(providers.exhaustedForMs === undefined ? {} : { quotaWindowMs: providers.exhaustedForMs }),
     ...(providers.maxWaitMs === undefined ? {} : { maxQuotaWaitMs: providers.maxWaitMs }),
   };
+}
+
+/** The playbook's session archive policy, copied onto each agent step task (`never` = absent). */
+function archivePolicy(archive: ArchiveIR | undefined): Pick<StepTaskInput, "archiveAgent"> {
+  if (archive === undefined || archive.agents !== "on_success") return {};
+  return { archiveAgent: { keepOutcomes: archive.keepOutcomes } };
 }
 
 /**

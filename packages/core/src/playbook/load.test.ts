@@ -390,3 +390,71 @@ describe("loadPlaybook: providers quota policy (FR24)", () => {
     }
   });
 });
+
+describe("loadPlaybook: session archive policy", () => {
+  const AGENT = "defaults:\n  agent: { provider: claude, model: opus }\n";
+  const WITH = (archive: string): string =>
+    `title: P\n${AGENT}  archive: ${archive}\nsteps:\n  - id: a\n    prompt: Do A\n`;
+
+  it("leaves `archive` out of the IR when nothing declares it", () => {
+    const tree = tempTree();
+    try {
+      tree.write(".argos/playbooks/p.yaml", SIMPLE("P"));
+      expect(loadPlaybook(tree.root, "p").archive).toBeUndefined();
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  it("reads the playbook's defaults.archive over defaults/main.yaml (whole object)", () => {
+    const tree = tempTree();
+    try {
+      tree.write(
+        ".argos/defaults/main.yaml",
+        "archive:\n  agents: on_success\n  keep_outcomes: [needs_human, failed]\n",
+      );
+      tree.write(".argos/playbooks/p.yaml", WITH("{ agents: on_success, keep_outcomes: [blocked, blocked] }"));
+      tree.write(".argos/playbooks/q.yaml", SIMPLE("Q"));
+      expect(loadPlaybook(tree.root, "p").archive).toEqual({
+        agents: "on_success",
+        keepOutcomes: ["blocked"],
+      });
+      expect(loadPlaybook(tree.root, "q").archive).toEqual({
+        agents: "on_success",
+        keepOutcomes: ["needs_human", "failed"],
+      });
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  it("resolves `agents: never` to nothing, so the hash equals a file without the block", () => {
+    const tree = tempTree();
+    try {
+      tree.write(".argos/playbooks/p.yaml", WITH("{ agents: never, keep_outcomes: [needs_human] }"));
+      tree.write(".argos/playbooks/q.yaml", `title: P\n${AGENT}steps:\n  - id: a\n    prompt: Do A\n`);
+      const withNever = loadPlaybook(tree.root, "p");
+      const without = loadPlaybook(tree.root, "q");
+      expect(withNever.archive).toBeUndefined();
+      expect({ ...withNever, id: "x", hash: "" }).toEqual({ ...without, id: "x", hash: "" });
+    } finally {
+      tree.cleanup();
+    }
+  });
+
+  it("rejects an unknown archive key as playbook_invalid", () => {
+    const tree = tempTree();
+    try {
+      tree.write(".argos/playbooks/p.yaml", WITH("{ agents: on_success, keep: [needs_human] }"));
+      let error: unknown;
+      try {
+        loadPlaybook(tree.root, "p");
+      } catch (caught) {
+        error = caught;
+      }
+      expect(isArgosError(error) && error.code).toBe("playbook_invalid");
+    } finally {
+      tree.cleanup();
+    }
+  });
+});
