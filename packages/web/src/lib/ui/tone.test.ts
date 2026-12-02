@@ -1,6 +1,6 @@
 /**
  * The tone → class map (spec FR14). Every map must cover exactly the `StatusTone` union, and every
- * value must be a semantic-token utility from `src/app.css`: one of the seven semantic colour
+ * value must be a semantic-token utility from `src/app.css`: one of the eight semantic colour
  * families, optionally at a Tailwind opacity step (`bg-success/15`). A palette step such as
  * `text-surface-700-300` compiles to nothing now, so it must not come back.
  */
@@ -24,7 +24,7 @@ const TONES = ["neutral", "accent", "success", "warning", "danger"] as const sat
   readonly StatusTone[];
 
 const CLASS_SHAPE =
-  /^(text|bg|border|fill)-(muted-foreground|muted|primary|success|warning|destructive|border)(\/\d+)?$/;
+  /^(text|bg|border|fill)-(muted-foreground|muted|primary|success|warning|destructive|info|border)(\/\d+)?$/;
 
 describe("tone maps", () => {
   const maps = {
