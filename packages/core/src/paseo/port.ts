@@ -294,6 +294,15 @@ export function isQuotaError(error: unknown): boolean {
   return QUOTA_MESSAGE_PATTERNS.some((pattern) => pattern.test(message));
 }
 
+// measured: Phase 3 spike, Paseo daemon 0.18.2 + @getpaseo/client 0.15.4, for the continue protocol
+// that will sit beside these classifiers. (1) A send to an agent whose status is `error` revives
+// the turn with no reload()/resumeAgent(): error -> running (new activeTurn.turnId, lastError
+// cleared) -> idle/error, one user_message carrying the sent messageId plus one assistant_message
+// in the timeline. (2) The daemon dedupes by messageId per agent and across connections (an
+// identical resend is a silent no-op, deliveryStatus absent), while the same id with different
+// text throws `agent_request_key_conflict` — a real key, but commit-before-send stays the
+// at-most-once guarantee. (3) Omitting activeTurnBehavior interrupts a running turn (the turn id
+// advances); "steer" lands in the same turn, so a continue to a settled agent omits the option.
 /**
  * True when an agent's final message is a provider usage-limit notice instead of an answer. Some
  * providers finish the turn "successfully" with only that text, so it never surfaces as an error.
