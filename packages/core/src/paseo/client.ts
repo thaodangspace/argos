@@ -376,6 +376,22 @@ export function createPaseoPort(options: PaseoClientPortOptions = {}): PaseoClie
       };
     },
 
+    async send(
+      agentId: string,
+      text: string,
+      options: { readonly messageId?: string } = {},
+    ): Promise<void> {
+      // `activeTurnBehavior` is deliberately omitted: measured on daemon 0.18.2, omitting it
+      // interrupts a running turn and starts a fresh turn on a settled (`error` or `idle`) agent,
+      // which is what a continue needs; `"steer"` only lands in a turn that is already running.
+      // The façade forwards `messageId` and dedupes exactly like `DaemonClient.sendMessage`; the
+      // only thing it drops is `deliveryStatus`, which the spike read as absent on every accepted
+      // send, so no `internal/daemon-client` import is needed.
+      const sendOptions =
+        options.messageId === undefined ? undefined : { messageId: options.messageId };
+      await call((api) => api.agents.ref(agentId).send(text, sendOptions));
+    },
+
     async archive(agentId: string): Promise<void> {
       await call(async (api) => {
         const workspaceId = await soleWorkspace(api, agentId);

@@ -53,7 +53,7 @@ import type { GitRunner } from "../git/exec.js";
 import { createRunWorktree, assertRunBaseClean, reattachRunWorktree, runWorktreeBranch } from "../git/worktree.js";
 import type { TargetCatalog } from "../paseo/model-catalog.js";
 import { loadPlaybook } from "../playbook/index.js";
-import type { IsolationIR, PlaybookIR } from "../playbook/ir.js";
+import type { IsolationIR, PlaybookIR, StepIR } from "../playbook/ir.js";
 import { diffPlaybookIr, type PlaybookSurface } from "../playbook/diff.js";
 import { argosHome, dbPath } from "../paths.js";
 import {
@@ -143,7 +143,7 @@ import {
   type RemoveWorktreeOptions,
   type WorktreeRemovalResult,
 } from "./worktrees.js";
-import { planAfterRun } from "./tasks/after.js";
+import { afterPlaybookIR, planAfterRun } from "./tasks/after.js";
 import { createDelayTaskDefinition } from "./tasks/delay.js";
 import { createGateTaskDefinition } from "./tasks/gate.js";
 import { createAfterRunTask, createRunTaskDefinition, type RunCheckpoint } from "./tasks/run.js";
@@ -633,6 +633,27 @@ export class ArgosHost {
     if (this.#executors[id] === undefined) this.#refuseExecutor(id);
   }
 
+  /**
+   * FR27: a step that declares `continue` needs an executor that implements it. Refused as
+   * `executor_unavailable` (the same code and shape as an unregistered id) **before any task, run
+   * index entry, or worktree**, so an operator never sees a silent no-op. Every path that creates a
+   * task calls this: a start (and therefore `argos schedule add|edit`'s dry check), a fork, a
+   * retry, and an after-task child. A policy on an after-task step counts for the parent's start.
+   */
+  #assertStepPoliciesRunnable(ir: PlaybookIR, executorId: ExecutorId): void {
+    const declares = (steps: readonly StepIR[]): boolean =>
+      steps.some((step) => step.continue !== undefined);
+    if (!declares(ir.steps) && !ir.after.some((after) => declares(after.steps))) return;
+    const executor = this.#executors[executorId];
+    if (executor === undefined) this.#refuseExecutor(executorId);
+    if (executor.continue === undefined) {
+      throw new ArgosError(
+        "executor_unavailable",
+        `executor ${JSON.stringify(executorId)} does not implement continue; a step declares \`continue\`; registered executors: ${registeredExecutorList(this.#executors)}`,
+      );
+    }
+  }
+
   /** The one refusal shape: names the id and the registered set, never a value or a secret. */
   #refuseExecutor(requested: string): never {
     throw new ArgosError(
@@ -670,6 +691,9 @@ export class ArgosHost {
     if (this.#closed) throw new ArgosError("storage_locked", "argos host is closed");
     const executorId = this.#resolveExecutorId(input);
     this.#assertExecutorRegistered(executorId);
+    // FR27: a `continue` policy the resolved substrate cannot honour is refused here too, so an
+    // `argos schedule add|edit` dry check inherits it and no task/worktree is created.
+    this.#assertStepPoliciesRunnable(input.ir, executorId);
     // FR24: refuse an off-catalog run before any task exists, naming every unknown target.
     const catalog = this.#catalogFor(executorId);
     if (catalog !== undefined) {
@@ -1067,6 +1091,12 @@ export class ArgosHost {
     }
 
     const now = this.#clock.now();
+    // FR27: the after-task's own steps may declare `continue`; an executor that cannot continue
+    // refuses before the child run task (or its record) exists.
+    this.#assertStepPoliciesRunnable(
+      afterPlaybookIR(record, after),
+      record.executor ?? DEFAULT_EXECUTOR_ID,
+    );
     const planned = planAfterRun(record, after, now);
     const root = await this.#harness.root(this.#context);
     const taskId = await this.#harness.commit(async (tx) => {
@@ -1382,7 +1412,11 @@ export class ArgosHost {
     }
     // FR15: a retry is the same run on the same frozen record, so it keeps the record's executor —
     // and FR6 refuses here, before any task exists, when this host no longer registers it.
-    this.#assertExecutorRegistered(record.executor ?? DEFAULT_EXECUTOR_ID);
+    const executorId = record.executor ?? DEFAULT_EXECUTOR_ID;
+    this.#assertExecutorRegistered(executorId);
+    // FR27: an executor that cannot continue a session refuses a retried run that declares the
+    // policy, before the new task (or a re-attached worktree) exists.
+    this.#assertStepPoliciesRunnable(record.ir, executorId);
     // FR4.7: `argos worktree rm` keeps the branch, so a retry re-attaches it instead of re-cutting
     // the checkout from the base. A branch that is gone refuses the retry before any task exists.
     await this.#reattachWorktreeIfMissing(record);
@@ -1475,6 +1509,9 @@ export class ArgosHost {
     // (FR6) — and the catalog follows the same id, so an `hc` fork is not checked against Paseo.
     const executorId = parent.executor ?? DEFAULT_EXECUTOR_ID;
     this.#assertExecutorRegistered(executorId);
+    // FR27: the reloaded definition may have gained a `continue` policy since the parent ran; an
+    // executor that cannot continue refuses the fork before anything exists.
+    this.#assertStepPoliciesRunnable(ir, executorId);
     const catalog = this.#catalogFor(executorId);
     if (catalog !== undefined) {
       const missing = catalog.missingTargets(ir, parent.inputs);

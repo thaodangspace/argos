@@ -46,9 +46,13 @@ function lsHuman(runs: readonly RunSummary[]): string {
 
 function stepLine(step: RunDetail["steps"][number]): string {
   const attempts = step.attemptCount === 1 ? "1 attempt" : `${step.attemptCount} attempts`;
+  // FR30: the continue sends this step's attempts made, summed. Absent renders today's line byte
+  // for byte, so only a step that actually continued gains the suffix.
+  const continues = step.attempts.reduce((total, attempt) => total + (attempt.continues ?? 0), 0);
+  const continued = continues === 0 ? "" : ` (${continues} continues)`;
   const error = step.errorCode === undefined ? "" : `  ${step.errorCode}`;
   const cost = costLabel(step.usage);
-  return `  ${step.id.padEnd(20)} ${step.status.padEnd(10)} ${attempts}${error}${cost === undefined ? "" : `  ${cost}`}`;
+  return `  ${step.id.padEnd(20)} ${step.status.padEnd(10)} ${attempts}${continued}${error}${cost === undefined ? "" : `  ${cost}`}`;
 }
 
 function gateLine(gate: GateSummary): string {

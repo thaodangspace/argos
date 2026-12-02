@@ -237,7 +237,9 @@ export function createRunTaskDefinition(options: RunTaskOptions) {
                 tx,
                 {
                   runTaskId: task.id,
-                  checkpoint: { ...checkpoint, settles: [], gateSettles: [] },
+                  // The settlements stay on the checkpoint for this commit: `planNext` writes one
+                  // `continue` history event per send (FR26) and its returned base clears them.
+                  checkpoint,
                   stepTask: options.stepTask,
                   scriptTask: options.scriptTask,
                   delayTask: options.delayTask,

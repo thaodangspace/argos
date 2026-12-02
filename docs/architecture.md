@@ -213,6 +213,39 @@ Every other launch failure is terminal on the first throw, and a `launch()` that
 throwing is still unbounded — only a thrown transient failure parks. Poll-time unreachability
 keeps its old rule: the attempt exists, so it parks and ends in `step_timeout` after `retries`.
 
+**Continue in the same agent.** A step that declares `continue: { max }` (1..10, default 2; refused
+on `gate`/`script`/`delay` and absent from every playbook that does not spell it, so its IR bytes
+and hash do not move) records one extra option on its child task. When `status()` returns `done`
+with `continueReason: "outage"` — the adapter matched a provider outage **and** the turn reported
+usage — `argos.step` re-enters the same session instead of settling the failure: it commits
+`continues: n + 1`, `continueObservedRunning: false`, and the send's instant in `continueAt`
+**before** calling `executor.continue` (the `launchAttempted` pattern, and the whole at-most-once
+guarantee), then parks for `pollMs`. A `running` poll sets `continueObservedRunning: true`, and a
+later continue is allowed only after that observation, so a dead send never burns the budget. The
+send carries `<requestId>#<n>` as its `messageId` (the daemon dedupes it per agent, which is
+defence in depth, never the guarantee), `attempt`/`requestId`/`agentId`/`label` never change,
+`retries` is untouched, and `deadlineAt` is never recomputed — the operator's `timeout` is still
+the only wall clock. A thrown `paseo_unreachable`/`executor_unreachable` parks **without spending
+the budget**: the pre-send checkpoint is committed, so the poll loop resends the same
+`<requestId>#<n>`, which the daemon dedupes by `messageId` + text, and a crash (which fires no
+catch) still loses one send; every other throw settles the attempt. A send already made also
+survives a local retry: the ledger (`continueAt`) is carried across it, while the budget (`continues`)
+starts over for the fresh attempt. On settle the receipt's bounded, numbers-only
+`continues: [{n, at}]` — `n` being the send's position in that ledger — becomes one `continue`
+history event per entry (`detail = "outage -> <n>"`,
+`at` = the send's own instant, `attempt` = the step task's attempt) in the run task's commit, and the
+engine stores the count as
+`AttemptRecord.continues`. That count is the read model's: `argos status --json` publishes it as
+`StepAttemptSummary.continues` (absent when zero), the shared step log renders one `Continues: <n>`
+line inside the attempt's block — so "Copy step log" carries it and the web UI shows it without a
+change — and `argos status` appends `(n continues)` to the step line. The prompt is a constant: it
+is never interpolated, never stored in the record, checkpoint, history, receipt, or a log, and never
+crosses RPC. A substrate without a
+`continue` method refuses the policy `executor_unavailable` **before any task, index entry, or
+worktree** (start — which also scans `ir.after`, so a schedule's dry check and the `auto` after-task
+children inherit it — fork, retry, and `startAfterTask`), and a
+spent budget or absent `continueReason` falls back to the retry/`step_failed` path above.
+
 ### Fork at a step
 
 `argos fork <runId> <stepId>` is the iterate loop: edit a step's prompt, branch the finished run at
@@ -373,7 +406,11 @@ or in `defaults/main.yaml` pins the substrate, while `argos run --executor hc`, 
 {executor}`, and `argos schedule add --executor hc` override it for one run or one schedule. Note
 that `hc` is the server default when a core answered at startup, so a playbook whose steps target a
 Paseo `provider/model` and that never names `executor:` is refused `model_unavailable` (naming the
-missing `hc/<...>` targets) before any task — pin `executor: paseo` for a Paseo-only repository.
+missing `hc/<...>` targets) before any task. The rule is one line: **absent = the server default,
+present = the declared id** — `paseo` included — so pin `executor: paseo` (or `defaults.executor:
+paseo`, or start the server with `--default-executor paseo`) for a Paseo-only repository. A
+sub-playbook's own `executor:` never wins: its steps run on the parent's substrate, and `argos
+validate` reports the dropped key as the `executor_ignored` warning.
 
 One step is one `terminal.run` (argv = template + rendered prompt) with a deterministic
 `argos-<16 hex of the request id>` name and `argos/launch|run|step|attempt|home` labels. It also
@@ -418,7 +455,8 @@ access, in the run's `cwd`/worktree. The socket is same-user trust: whoever can 
 start a terminal. Argos never passes an `env` block to `terminal.run`, so the program inherits the
 core's environment and never an `ARGOS_*` name; prompts and labels carry no token. `hc` is the
 server default whenever a core answers its startup probe, so that access is the default posture:
-run `argos serve --default-executor paseo` (or pin `executor: paseo`) where it is not wanted. It can
+run `argos serve --default-executor paseo` (or pin `executor: paseo` in the playbook, which is
+honoured) where it is not wanted. It can
 also be chosen per run, per playbook, or per schedule.
 
 **Where a template comes from.** A template is a machine-level asset, and the split is three
@@ -471,14 +509,20 @@ reconnect.
 
 The substrate is selected per run (`argos run --executor`, `POST /runs {executor}`), per schedule
 (`argos schedule add|edit --executor`) or per server (`argos serve --default-executor`, which
-otherwise prefers `hc` and falls back to `paseo`), and a playbook can pin it with `executor:`.
+otherwise prefers `hc` and falls back to `paseo`), and a playbook can pin it with `executor:` —
+`paseo` included, because an absent key is the only thing that means "the server default".
 `GET /info` publishes the registry (`{id, default, reachable,
 version?, capabilities}`), which is what `argos doctor`'s `executors` line and the `argos ls` /
 `argos status` output render; `RunSummary.executor` is present only when the run is not on
 `paseo`.
 
 The scheduler's operator surface is `argos schedule add|ls|show|edit|pause|resume|run|rm` and
-`argos ls --schedule <id>`. A schedule's `cwd` (resolved `--cwd`, else the CLI's cwd) and `tz`
+`argos ls --schedule <id>`. `ScheduleSummary.executor` publishes the stored pin whenever the
+document holds one — `paseo` included — because it is the operator's pin, never the effective
+substrate: a read route does not resolve a playbook, so an unpinned schedule omits the key and the
+fire re-resolves the playbook then the server default. `RunSummary.executor` keeps the opposite
+rule (absent for `paseo`), which is what keeps every run golden byte-identical. A schedule's `cwd`
+(resolved `--cwd`, else the CLI's cwd) and `tz`
 (`--tz`, else the CLI process zone) come from that invocation, never from the server, so an
 unattended run means the same thing after a restart or from another machine; the RPC layer
 requires `cwd` in the body for the same reason.
@@ -620,7 +664,10 @@ same posture as `argos worktree gc`.
 Argos is a **single-user, local** tool. It does not sandbox the work it starts: a playbook's scripts
 and agents run as the local user, with that user's files, environment, and credentials (whatever
 the env rules below allow). The security model is therefore about *who can ask Argos to run
-something*, not about containing what the run does.
+something*, not about containing what the run does. A `continue` re-delivers a **constant** string
+into a live session: it is never interpolated with an input, an environment value, a token, or a
+worktree path, and no prompt is ever stored — not in the run record, the checkpoint, the history, an
+error message, or a log.
 
 ### Threat model
 

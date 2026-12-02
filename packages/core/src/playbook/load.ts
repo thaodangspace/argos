@@ -559,6 +559,17 @@ function resolveEntry(
   return found;
 }
 
+/**
+ * One normalized book plus the substrate its own file declares. `localExecutor` is the file-local
+ * `executor:`/`defaults.executor` — **never** the repository `defaults/main.yaml` — so a parent's
+ * `loadSub` can report a sub-playbook's ignored pin without a repository-wide default looking like
+ * a declaration (FR6).
+ */
+interface BuiltPlaybook {
+  readonly book: UnhashedPlaybookIR;
+  readonly localExecutor: string | undefined;
+}
+
 function build(
   ctx: LoadContext,
   id: string,
@@ -566,7 +577,7 @@ function build(
   stack: readonly string[],
   depth: number,
   family: RoleFamily,
-): UnhashedPlaybookIR {
+): BuiltPlaybook {
   const document = parseFile(file, ctx.repoDir, ctx);
   const origin = originOf(file, ctx.home);
   const raw = parseSchema(RawPlaybookSchema, document, { file, origin, warn: ctx.warn });
@@ -599,7 +610,7 @@ function build(
         );
       }
       // Each sub-playbook keeps the family of its own file (FR8.2).
-      return build(
+      const sub = build(
         ctx,
         playbookId,
         entry.file,
@@ -607,10 +618,22 @@ function build(
         depth + 1,
         familyOf(entry.file, ctx.home),
       );
+      // FR6: a sub-playbook's `executor:` is dropped — its steps run on the parent's substrate —
+      // so report it once instead of leaving it a silent no-op. The warning names the sub-playbook
+      // file and the parent's `use` step, and never changes the IR or its hash.
+      if (sub.localExecutor !== undefined) {
+        ctx.warn?.({
+          file: entry.file,
+          stepId: location.stepId,
+          code: "executor_ignored",
+          message: `sub-playbook "${playbookId}" declares \`executor\` in ${entry.file} (${location.stepId} uses it); a sub-playbook runs on its parent's substrate, so the key is ignored`,
+        });
+      }
+      return sub.book;
     },
   });
   validatePlaybook(expanded, file);
-  return expanded;
+  return { book: expanded, localExecutor: raw.executor ?? raw.defaults?.executor };
 }
 
 /**
@@ -630,7 +653,26 @@ export function loadPlaybook(repoDir: string, id: string, options: LoadOptions =
   const home = options.home === undefined ? undefined : resolve(options.home);
   const sink = options.warnings;
   const warn: WarningSink | undefined =
-    sink === undefined ? undefined : (warning) => sink.push(warning);
+    sink === undefined
+      ? undefined
+      : (warning) => {
+          // A diamond — the same sub-playbook reached twice through blocks with the same step id
+          // (two `use` blocks of one parent, or two playbooks validated into one sink) — would
+          // otherwise report one identical `executor_ignored` line per reaching path. Dedupe on
+          // `(file, stepId, code)`; every other code keeps the loader's existing emission.
+          if (
+            warning.code === "executor_ignored" &&
+            sink.some(
+              (existing) =>
+                existing.code === "executor_ignored" &&
+                existing.file === warning.file &&
+                existing.stepId === warning.stepId,
+            )
+          ) {
+            return;
+          }
+          sink.push(warning);
+        };
   const entry = resolveEntry(base, id, options, home, warn);
   const ctx: LoadContext = {
     repoDir: base,
@@ -649,7 +691,7 @@ export function loadPlaybook(repoDir: string, id: string, options: LoadOptions =
         ? undefined
         : { file: resolve(base, options.source.file), text: options.source.text },
   };
-  const book = build(ctx, id, entry.file, [id], 0, familyOf(entry.file, home));
+  const { book } = build(ctx, id, entry.file, [id], 0, familyOf(entry.file, home));
   const hash = playbookHash(book);
   const ir: PlaybookIR = { ...book, hash };
   return deepFreeze(toPlainJson(ir));

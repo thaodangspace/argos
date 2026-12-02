@@ -434,6 +434,12 @@ export interface NewHistoryEvent {
   readonly stepId?: string | undefined;
   readonly attempt?: number | undefined;
   readonly detail?: string | undefined;
+  /**
+   * FR26: the event's own instant when it is not the commit's (a `continue` carries the send's
+   * time, so its line is truthful even though the run task writes it at settle). Absent keeps
+   * today's `record.updatedAt`, which is what every other event uses.
+   */
+  readonly at?: number | undefined;
 }
 
 // ------------------------------------------------------------------ writers
@@ -469,7 +475,7 @@ export async function appendRunHistory(
 ): Promise<void> {
   const doc = await tx.doc(HistoryDocFamily, runId, { events: [] });
   pushHistoryEvent(doc.events, {
-    at: record.updatedAt,
+    at: event.at ?? record.updatedAt,
     seq: record.seq,
     type: event.type,
     stepId: event.stepId ?? null,

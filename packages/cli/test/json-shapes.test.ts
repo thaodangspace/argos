@@ -1157,6 +1157,51 @@ describe("argos schedule (FR10.2)", () => {
     }
   });
 
+  it("renders a step's continue count in the human status line (FR30)", async () => {
+    // A step whose one attempt continued twice: the suffix appears only on that step's line.
+    const detail: RunDetail = {
+      ...USAGE_RUN_DETAIL,
+      steps: USAGE_RUN_DETAIL.steps.map((step) =>
+        step.id === "draft"
+          ? {
+              ...step,
+              attempts: [
+                { n: 1, startedAt: 1_000, endedAt: 2_000, outcome: "completed", continues: 2 },
+              ],
+            }
+          : step,
+      ),
+    };
+    const alternate = await startStubServer(undefined, {
+      runs: [USAGE_RUN_SUMMARY],
+      detail,
+    });
+    const restore = withEnv({
+      ARGOS_HOME: current().home.home,
+      ARGOS_PORT: String(alternate.port),
+    });
+    try {
+      const status = capture();
+      expect(await runCli(["status", RUN_ID], status.io)).toBe(0);
+      const lines = status.stdout().split("\n");
+      const draft = lines.find((line) => line.includes("draft"));
+      expect(draft).toContain("1 attempt (2 continues)");
+      const verified = lines.find((line) => line.includes("verify"));
+      expect(verified).not.toContain("continues");
+
+      // The same count crosses the wire in the attempt projection; no golden is involved.
+      const result = await invoke(["status", RUN_ID, "--json"]);
+      expect(result.code).toBe(0);
+      const drafted = (result.json as RunDetail).steps.find((step) => step.id === "draft");
+      expect(drafted?.attempts[0]?.continues).toBe(2);
+      const untouched = (result.json as RunDetail).steps.find((step) => step.id === "verify");
+      expect(untouched?.attempts).toEqual([]);
+    } finally {
+      restore();
+      await alternate.close();
+    }
+  });
+
   it("renders concise human lines", async () => {
     const list = capture();
     expect(await runCli(["schedule", "ls"], list.io)).toBe(0);

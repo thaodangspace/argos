@@ -12,6 +12,7 @@ import {
   GateSummarySchema,
   RunDetailSchema,
   STEP_OUTPUT_VALUE_LIMIT,
+  StepAttemptSummarySchema,
   type RunDetail,
 } from "../../src/rpc/contracts.js";
 import { toGateSummary, toRunDetail, toRunSummary } from "../../src/rpc/summary.js";
@@ -223,6 +224,37 @@ describe("toRunDetail (step logs)", () => {
     expect(summary.steps[0]).not.toHaveProperty("usage");
     expect(summary).not.toHaveProperty("usage");
     expect(JSON.stringify(summary)).not.toContain('"usage"');
+  });
+
+  it("publishes an attempt's continue count only when it carried one (FR30)", () => {
+    let record = createRunRecord({ id: "run-continue", ir, inputs: {}, cwd: "/repo", now: 1_000 });
+    record = next(record, { type: "tick", now: 1_000 }).record;
+    record = next(record, {
+      type: "stepAttemptStarted",
+      stepId: "pick",
+      attempt: 1,
+      startedAt: 1_100,
+      target: "claude/opus",
+      now: 1_100,
+    }).record;
+    record = next(record, {
+      type: "stepSettled",
+      stepId: "pick",
+      endedAt: 2_000,
+      outcome: "success",
+      continues: 2,
+      now: 2_000,
+    }).record;
+
+    // Present only when greater than zero, and the strict detail schema accepts the projection.
+    expect(detail(record).steps[0]?.attempts[0]?.continues).toBe(2);
+    expect(RunDetailSchema.safeParse(detail(record)).success).toBe(true);
+    // An older server's body (no key) still parses.
+    expect(StepAttemptSummarySchema.safeParse({ n: 1, startedAt: 1_000 }).success).toBe(true);
+    // An attempt that never continued omits the key, so its JSON is byte-identical to before.
+    const plain = detail(settledRecord()).steps[0]?.attempts[0];
+    expect(plain).not.toHaveProperty("continues");
+    expect(JSON.stringify(plain)).not.toContain('"continues"');
   });
 });
 

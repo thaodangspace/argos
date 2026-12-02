@@ -534,7 +534,7 @@ describe("RpcClient schedule methods (FR10.1)", () => {
 });
 
 describe("schedule executor (FR10, FR12)", () => {
-  it("stores the pin canonically, publishes it, and keeps it out of a paseo schedule", async () => {
+  it("stores the pin canonically and publishes it, including a paseo pin", async () => {
     const harness = await startHarness({ hc: new FakeExecutor() });
 
     // FR1: an alias is normalized by the host, so storage and the wire hold `hc` only.
@@ -552,21 +552,51 @@ describe("schedule executor (FR10, FR12)", () => {
     );
     expect(listed.schedules.find((schedule) => schedule.id === "pinned")?.executor).toBe("hc");
 
-    // A schedule without the flag omits the key: the existing golden JSON is unchanged.
-    const plain = await createSchedule(harness, { id: "plain" });
-    expect(plain).not.toHaveProperty("executor");
-    const plainDetail = await call(harness.base, "GET", "/schedules/plain");
-    expect(plainDetail.text).not.toContain('"executor"');
-
-    // The edit moves the pin; a `paseo` pin is honoured at fire time but not published (FR8 rule).
+    // The edit moves the pin. A `paseo` pin is published too: the summary is the operator's pin,
+    // never the effective substrate (a *run* summary still omits `paseo`, so run goldens hold).
     const moved = await call(harness.base, "POST", "/schedules/pinned", {
       body: { executor: "paseo" },
     });
     expect(moved.status).toBe(200);
     const movedDetail = ScheduleDetailSchema.parse(moved.body);
-    expect(movedDetail).not.toHaveProperty("executor");
-    expect((await harness.host.getSchedule("pinned"))?.executor).toBe("paseo");
+    expect(movedDetail.executor).toBe("paseo");
     expect(movedDetail.generation).toBe(1);
+    // The document keeps the pin the fire reads.
+    expect((await harness.host.getSchedule("pinned"))?.executor).toBe("paseo");
+
+    // FR9: both read routes carry the stored `paseo` pin.
+    const pinnedDetail = await call(harness.base, "GET", "/schedules/pinned");
+    expect(pinnedDetail.status, pinnedDetail.text).toBe(200);
+    expect(ScheduleDetailSchema.parse(pinnedDetail.body).executor).toBe("paseo");
+    const relisted = ScheduleListResponseSchema.parse(
+      (await call(harness.base, "GET", "/schedules")).body,
+    );
+    expect(relisted.schedules.find((schedule) => schedule.id === "pinned")?.executor).toBe("paseo");
+  });
+
+  it("omits the key entirely when the schedule stores no pin", async () => {
+    const harness = await startHarness();
+
+    // Additive only: an unpinned schedule reproduces today's bytes — no key, no `null`.
+    const plain = await createSchedule(harness, { id: "plain" });
+    expect(Object.hasOwn(plain, "executor")).toBe(false);
+
+    const detail = await call(harness.base, "GET", "/schedules/plain");
+    expect(detail.status).toBe(200);
+    expect(Object.hasOwn(ScheduleDetailSchema.parse(detail.body), "executor")).toBe(false);
+    expect(detail.text).not.toContain('"executor"');
+
+    const listed = ScheduleListResponseSchema.parse(
+      (await call(harness.base, "GET", "/schedules")).body,
+    );
+    const row: ScheduleSummary | undefined = listed.schedules.find(
+      (schedule) => schedule.id === "plain",
+    );
+    if (row === undefined) throw new Error("the schedule list lost plain");
+    expect(Object.hasOwn(row, "executor")).toBe(false);
+
+    // Absent in the document too: the projection adds nothing the fire would later resolve.
+    expect((await harness.host.getSchedule("plain"))?.executor).toBeUndefined();
   });
 
   it("refuses an unknown pin with 400 and an unregistered one with 422, creating nothing", async () => {

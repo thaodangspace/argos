@@ -12,7 +12,18 @@ import type { Effect, EngineEvent } from "../../engine/index.js";
 import type { GateTaskResult, StepTaskResult } from "../context.js";
 import type { NewHistoryEvent } from "../mirror.js";
 
-import type { GateSettlement, RunCheckpoint, StepSettlement } from "./run-checkpoint.js";
+import type {
+  ContinueSend,
+  GateSettlement,
+  RunCheckpoint,
+  StepSettlement,
+} from "./run-checkpoint.js";
+
+/**
+ * FR26: the receipt reports at most 10 sends. `continue.max` is at most 10, so this is a defensive
+ * bound on a child-produced value, never a truncation of real sends.
+ */
+const CONTINUE_SEND_LIMIT = 10;
 
 export function stepEvents(settlement: StepSettlement, now: number): EngineEvent {
   return {
@@ -29,7 +40,27 @@ export function stepEvents(settlement: StepSettlement, now: number): EngineEvent
     ...(settlement.detail === undefined ? {} : { detail: settlement.detail }),
     ...(settlement.exitCode === undefined ? {} : { exitCode: settlement.exitCode }),
     ...(settlement.streams === undefined ? {} : { streams: settlement.streams }),
+    // FR16/FR26: the per-attempt counter the read model's attempt projection can publish. Zero is
+    // omitted so an attempt that never continued stays byte-identical to before this field existed.
+    ...(settlement.continues === undefined || settlement.continues.length === 0
+      ? {}
+      : { continues: settlement.continues.length }),
   };
+}
+
+/** Validate the receipt's numbers-only send list; a malformed entry is dropped, never trusted. */
+function continueSends(value: unknown): readonly ContinueSend[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const cleaned: ContinueSend[] = [];
+  for (const entry of value.slice(0, CONTINUE_SEND_LIMIT)) {
+    if (entry === null || typeof entry !== "object") continue;
+    const n = (entry as { n?: unknown }).n;
+    const at = (entry as { at?: unknown }).at;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1) continue;
+    if (typeof at !== "number" || !Number.isFinite(at)) continue;
+    cleaned.push({ n, at });
+  }
+  return cleaned.length === 0 ? undefined : cleaned;
 }
 
 export function gateEvent(settlement: GateSettlement, now: number): EngineEvent {
@@ -62,6 +93,7 @@ export function settlementFrom(
       ...(result.stdout === undefined || result.stdout === "" ? {} : { stdout: result.stdout }),
       ...(result.stderr === undefined || result.stderr === "" ? {} : { stderr: result.stderr }),
     };
+    const continues = continueSends(result.continues);
     return {
       ...base,
       ...(result.outcome === undefined ? {} : { outcome: result.outcome }),
@@ -72,6 +104,8 @@ export function settlementFrom(
       ...(result.usage === undefined ? {} : { usage: result.usage }),
       ...(result.feedback === undefined ? {} : { feedback: result.feedback }),
       ...(result.exhausted === undefined ? {} : { exhausted: result.exhausted }),
+      ...(result.attempt === undefined ? {} : { attempt: result.attempt }),
+      ...(continues === undefined ? {} : { continues }),
       // FR2/FR3: copied by name like every field above, so a new receipt key never leaks in
       // unnoticed; the engine normalizes `detail` and enforces FR10 on the attempt.
       ...(result.detail === undefined ? {} : { detail: result.detail }),
@@ -125,4 +159,29 @@ export function historyForEffects(effects: readonly Effect[]): NewHistoryEvent {
     return { type: "gate", stepId: gate.stepId, detail: `${gate.gateId} ${gate.kind}` };
   }
   return { type: "select" };
+}
+
+/**
+ * FR26: one `continue` history event per send, in order, from the settlements of the commit that
+ * applies them. The event's own `at` is the send's commit instant, so the order stays truthful
+ * even though the lines land at settle; `attempt` names the step task invocation that made the
+ * sends, so two attempts of one step are distinguishable. The run task writes them, never the step
+ * task.
+ */
+export function continueHistoryEvents(
+  settlements: readonly StepSettlement[],
+): NewHistoryEvent[] {
+  const events: NewHistoryEvent[] = [];
+  for (const settlement of settlements) {
+    for (const send of settlement.continues ?? []) {
+      events.push({
+        type: "continue",
+        stepId: settlement.stepId,
+        ...(settlement.attempt === undefined ? {} : { attempt: settlement.attempt }),
+        detail: `outage -> ${send.n}`,
+        at: send.at,
+      });
+    }
+  }
+  return events;
 }

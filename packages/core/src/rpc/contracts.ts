@@ -571,6 +571,12 @@ export const StepAttemptSummarySchema = z.strictObject({
   streams: z
     .strictObject({ stdout: z.string().optional(), stderr: z.string().optional() })
     .optional(),
+  /**
+   * FR30: how many times this attempt continued its own agent session after a provider outage
+   * (`AttemptRecord.continues`). Present only when greater than zero, so an attempt that never
+   * continued keeps today's bytes; optional and additive, so an older body still parses.
+   */
+  continues: z.number().int().min(1).optional(),
 });
 export type StepAttemptSummary = z.infer<typeof StepAttemptSummarySchema>;
 
@@ -801,7 +807,10 @@ export const ScheduleSummarySchema = z.strictObject({
   /** Schedule inputs with secret-looking names removed (SECRET_INPUT_NAME_PATTERN). */
   inputs: z.record(z.string(), ScalarSchema),
   isolation: ScheduleIsolationModeSchema.optional(),
-  /** FR10: present only for a non-default pinned substrate (a paseo/absent schedule omits it). */
+  /**
+   * FR10: the operator's stored pin, `paseo` included — never the effective substrate (a read
+   * route does not resolve a playbook). An unpinned schedule omits the key.
+   */
   executor: ExecutorIdSchema.optional(),
   cron: z.string().min(1),
   tz: z.string().min(1),
@@ -1025,6 +1034,7 @@ export const ValidateWarningCodeSchema = z.enum([
   "env_denied",
   "role_shadowed",
   "playbook_shadowed",
+  "executor_ignored",
 ]);
 export type ValidateWarningCode = z.infer<typeof ValidateWarningCodeSchema>;
 

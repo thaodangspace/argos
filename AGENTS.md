@@ -60,12 +60,15 @@ one edit for every client. It imports only `rpc/contracts` — never the durable
 built-in (`test/view/purity.test.ts`).
 
 **A step's attempt log carries its own program output.** `StepAttemptView` (from `attemptViews`)
-adds `detail` (the one normalized reason line), `exitCode`, and `streams` (the bounded `stdout`/
-`stderr` tails) to each attempt, and `buildStepLog` renders them per attempt in one fixed order —
-start line, end line with `: <detail>`, usage, then `stdout:`/`stderr:` labels with their lines and
-no timestamp of their own — so `logText`, which "Copy step log" copies, carries the tails. Both
+adds `detail` (the one normalized reason line), `exitCode`, `streams` (the bounded `stdout`/
+`stderr` tails), and `continues` (the attempt's own continue count, present only when it continued)
+to each attempt, and `buildStepLog` renders them per attempt in one fixed order —
+start line, end line with `: <detail>`, usage, `Continues: <n>`, then `stdout:`/`stderr:` labels
+with their lines and no timestamp of their own — so `logText`, which "Copy step log" copies, carries
+the tails and the count. Both
 clients change at once: the web UI renders `buildStepLog`, and `argos status --json` publishes the
-same fields through `StepAttemptSummary`. An agent attempt never has `streams` and has a `detail`
+same fields through `StepAttemptSummary` (`argos status` also appends `(n continues)` to the step
+line). An agent attempt never has `streams` and has a `detail`
 only when its executor reports one (hc does; Paseo has none today), and a pre-change attempt renders
 as before.
 
@@ -467,7 +470,10 @@ read model's schema): `run_started`, `select`, `dispatch`, `settle`, `gate`, `ga
 `finish`, `effect_skipped`, `task_error`, `after_queued`, `after_start`, `retry`, and
 `script_repinned` (FR3.4 — one line per re-pinned script, `detail` = `<name>: <from> -> <to>`), and
 `forked_from` (the first event after `run_started` on a forked run; `stepId` is the fork point and
-`detail` = `<parentRunId>@<stepId>`; the hashes live in `RunRecord.forkedFrom`). Adding an event is
+`detail` = `<parentRunId>@<stepId>`; the hashes live in `RunRecord.forkedFrom`), and `continue`
+(one line per same-agent send; `detail` = `outage -> <n>`, `at` = the send's own instant,
+`attempt` = the step task's attempt, written
+by the run task in the settle commit from the step receipt). Adding an event is
 two edits, not one: the list in `src/history.ts` and the shared `historyText`/`historyTone`
 switches in `view/step-log.ts` (the compiler requires the second).
 
@@ -484,7 +490,7 @@ Every deliberate failure is an `ArgosError` with one of these codes. The HTTP co
 | `playbook_cycle` | dependency cycle or sub-playbook recursion | 422 |
 | `playbook_missing` | unknown playbook id or unreadable file | 400 |
 | `model_unavailable` | resolved `provider/model` absent from `providers.snapshot()` (or an `hc/<template>` absent from `templates.list`, or a `rex/<name>` with no `$ARGOS_HOME/rex/agents/<name>.json`); refused before any task. When **every** missing target starts with `hc/`, the message also says `; install it with \`argos hc templates install\``; a Paseo or `rex/` target's message is unchanged (a rex step whose catalog carries no agent refuses again in-step, naming `argos rex agents add`) | 422 |
-| `executor_unavailable` | the resolved executor id is not registered (or an hc core reports `incompatible`/`unsupported_generation`/`needs_update`/`hc_missing`, or a rex welcome's `api_revision` is outside the built range); refused before any task | 422 |
+| `executor_unavailable` | the resolved executor id is not registered (or a step declares `continue` and the adapter has no `continue` method; or an hc core reports `incompatible`/`unsupported_generation`/`needs_update`/`hc_missing`, or a rex welcome's `api_revision` is outside the built range); refused before any task | 422 |
 | `executor_unreachable` | the hc or rex transport cannot connect/read/write (launch and poll both park to the step deadline; a launch retry keeps the request id) | 503 |
 | `storage_locked` | another live process owns the home/SQLite (or host already closed) | 503 |
 | `paseo_unreachable` | Paseo client cannot connect | 503 |
@@ -539,6 +545,8 @@ and every other Rex code → `step_failed`. The Rex code string and message neve
 | `ARGOS_FAKE_PASEO_DIR` | `$ARGOS_HOME` | **test-only** fake state directory |
 | `ARGOS_FAKE_PASEO_BLOCK_STEP` | (unset) | **test-only** step id whose fake agents report `running` until released |
 | `ARGOS_FAKE_PASEO_RELEASE_FILE` | (unset) | **test-only** file whose appearance releases the blocked step (checked on every status poll) |
+| `ARGOS_FAKE_PASEO_OUTAGE_STEP` | (unset) | **test-only** step id whose fake agent reports one provider outage (`continueReason: "outage"`, with usage) before succeeding |
+| `ARGOS_FAKE_PASEO_OUTAGE_TIMES` | `1` | **test-only** how many outages `ARGOS_FAKE_PASEO_OUTAGE_STEP` reports (0 disables it) |
 | `ARGOS_FAKE_EXECUTOR` | (unset) | **test-only** `hc` or `rex` = register that deterministic port instead of probing a core/server |
 | `ARGOS_FAKE_HC_DIR` | `$ARGOS_HOME` | **test-only** fake hc state directory (`fake-hc.json`, `fake-hc-launches.jsonl`) |
 | `ARGOS_FAKE_HC_BLOCK_STEP` | (unset) | **test-only** step id whose fake hc terminal reports `working` until released |
@@ -581,8 +589,12 @@ the IR — it never adds a key, never touches the hash, and its contract lives i
 - Substrate (FR4, executor spec): `executor:` is accepted at the playbook top level, in
   `defaults.executor`, and in the repository `defaults/main.yaml`; precedence is top level >
   defaults > `defaults/main.yaml`, and an unknown value is `playbook_invalid` naming the file (never
-  the step). `herdr`/`herdr-core`/`hc` normalize to `hc`; an absent key adds nothing to the IR, so
-  every existing playbook hash is unchanged.
+  the step). `herdr`/`herdr-core`/`hc` normalize to `hc`. **Absent = the server default; present =
+  the declared id**, `paseo` included — so `executor: paseo` on a server started with
+  `--default-executor hc` runs on Paseo, and its IR hash differs from a file that names nothing. An
+  absent key adds nothing to the IR, so every existing playbook hash is unchanged. A sub-playbook's
+  own `executor:` is dropped (its steps run on the parent's substrate) and `loadPlaybook` reports it
+  as the `executor_ignored` warning.
 - Aliases normalized: `poll_ms` | `pollMs` | `poll` → `pollMs` (D3 defaults 3000/2000/5000);
   `mode` | `mode_id` → `modeId`; `playbook: {name}` | `playbook: <id>` | `use: <id>` → sub-playbook;
   flat `gate`/`choices`/`script` and paseo block forms both load; `goto` accepts a bare id with
@@ -597,10 +609,11 @@ the IR — it never adds a key, never touches the hash, and its contract lives i
 - Warnings sink (FR7): `loadPlaybook(repoDir, id, { warnings })` appends `LoadWarning`
   `{file, stepId, code, message}`; `ResolveContext` carries `origin` and `warn`. Warnings never
   change the IR or `hash`, and messages never contain YAML values — only keys, ids, and paths.
-  `role_shadowed` (a resolved role id exists in both families with different content) and
-  `playbook_shadowed` (a repository playbook hides a home playbook with the same id) are emitted
-  only when the sink is present; identical role copies are silent. `argos validate` prints them
-  after the errors and exits 0 when there are only warnings.
+  `role_shadowed` (a resolved role id exists in both families with different content),
+  `playbook_shadowed` (a repository playbook hides a home playbook with the same id), and
+  `executor_ignored` (a sub-playbook declares `executor:`, which is dropped because the parent's
+  substrate governs) are emitted only when the sink is present; identical role copies are silent.
+  `argos validate` prints them after the errors and exits 0 when there are only warnings.
 - Buffer source (FR7, editor): `LoadOptions.source = { file, text }` validates `text` as if it were
   the bytes of `source.file` — the path identity (file family, origin, role family, the `.paseo`
   unknown-key rule) stays real, so the verdict for a buffer equals the verdict for the same bytes on
@@ -755,6 +768,7 @@ argos.step v1: "locate" | "launch" | "await" | "collect"
   { phase, requestId, attempt, label, deadlineAt, polls,
     agentId?, target?, executor?, launchedAt?, status?, errorCode?,
     launchAttempted, launchFailures?, launchErrorCode?, handoverAttempted?,
+    continues?, continueReason?, continueObservedRunning?, continueAt?,
     exhausted, snapshotBefore?, readonlyViolation?, detail? }
 
 argos.script v1: "prepare" | "run" | "collect"
@@ -790,11 +804,29 @@ id. `done` creates `auto` after-task children and commits the terminal outcome.
    `requestId`, never create twice), and commits `agentId`. A transient refusal parks the step and
    re-enters this phase with the same intent ("Retries/timeouts deviation" below).
 3. `await` calls `status()` and parks in `sleeping { until: now + pollMs }` while running (D3 step
-   default 3000). The first call happens on entry, then on every wake.
+   default 3000). The first call happens on entry, then on every wake. A `done` status carrying
+   `continueReason: "outage"` and a `continue: { max }` policy *continues the same agent* instead
+   of settling the attempt: the step commits `continues` (`n + 1`), `continueObservedRunning:
+   false`, and the send's instant in `continueAt` **before** calling `executor.continue`, then
+   parks; a `running` poll sets `continueObservedRunning: true`, and a later continue needs it, so
+   a dead send cannot burn the budget. A thrown `paseo_unreachable`/`executor_unreachable` parks
+   **without spending the budget** — the pre-send checkpoint is committed, so the resend reuses the
+   same `<requestId>#<n>`, which the daemon dedupes by `messageId` + text — while a crash fires no
+   catch and still loses one send. Every other throw settles the attempt. `attempt`, `requestId`,
+   `agentId`, `label`, `deadlineAt`, and `retries` never move, so a continue is not a retry.
 4. `collect` optionally calls `collect()`, normalizes outputs to scalars (`invalid_output` on a
    non-scalar), applies the readonly comparison, and commits a terminal completed task carrying
-   `{ stepId, attempt, requestId, outcome?, outputs?, errorCode?, agentId?, target?, usage? }`.
-   A failed step is a completed task with an `errorCode`.
+   `{ stepId, attempt, requestId, outcome?, outputs?, errorCode?, agentId?, target?, usage?,
+   continues?: [{n, at}] }`. A failed step is a completed task with an `errorCode`. The receipt's
+   `continues` list is numbers only and bounded at 10, with `n` the send's position in the step's
+   ledger; the run task turns it into one `continue` history event per entry in the settle commit
+   (the step task never writes the run's history), and the engine stores the count as
+   `AttemptRecord.continues` (absent when zero) for the read model.
+
+`continues` on the `argos.step` checkpoint is the **current local attempt's** continue budget, while
+`continueAt` is the send ledger of the step's whole attempt chain (numbers only, 1-based position).
+A local retry resets the budget — a retry is a fresh attempt with a fresh budget — and deliberately
+keeps the ledger, so a send that already happened still reaches the history and the count.
 
 Errors are explicit: `startAfterTask` is recorded as `after_queued` and executed by `done`;
 `decisionRejected` is logged as `effect_skipped` (the host validates first, so it is a bug
@@ -820,6 +852,26 @@ failed <n> time(s); last: <code>; step deadline reached`; the checkpoint keeps `
 drops `launchErrorCode` once a retry succeeds. Every other launch code stays terminal on the first
 throw, and a `launch()` that hangs without throwing is still unbounded — only a thrown transient
 failure parks.
+
+A step that declares `continue: { max }` re-enters its **own** agent session after the adapter
+reports a provider outage (`continueReason: "outage"`), instead of settling the failed attempt: at
+most `max` sends (1..10, default 2), one `requestId`/`agentId`/attempt, and one `continue` history
+event per send. The step commits the counter, the observation flag, and the send's instant **before**
+calling `executor.continue` (the `launchAttempted` pattern), so a crash loses one send and never
+prompts a live agent twice; a repeated outage without a `running` poll in between does not consume
+the budget. A **transient throw** from the send parks without spending the budget: the pre-send
+checkpoint is committed and the resend reuses the same `<requestId>#<n>`, deduped by the daemon,
+while a crash still loses one send. The send ledger is carried across a local retry while the budget
+resets, so "one history event per send" holds for the whole attempt chain. A continue never extends
+`deadlineAt` and never consumes `retries`; a spent budget, an
+absent `continueReason`, or a substrate that cannot continue falls back to today's retry and
+`step_failed` path. The IR keeps `continue` only when the key is present (canonical `{ max }`,
+default 2), so a playbook without it keeps its bytes and hash; the key is refused on a
+`gate`/`script`/`delay` step at load time (`playbook_invalid` naming the step and the key), and a
+substrate without a `continue` method is refused `executor_unavailable` **before any task, index
+entry, or worktree** at every path that creates one: `#prepareRun` (so `argos schedule add|edit`'s
+dry check inherits it, and its scan of `ir.after` covers the `auto` after-task children the run
+task's `done` phase creates), `forkRun`, `retryStep`, and `startAfterTask` (the manual path).
 
 ### Gates and after-tasks
 
@@ -919,7 +971,11 @@ strict-hydrated (a hand-edited value is refused, never fired), set by `argos sch
 `edit` run the same dry check, so an executor the server cannot run is refused at add time; a fire
 whose resolved executor is unregistered commits a `refused` entry with `executor_unavailable` and
 starts no run. A schedule without `executor` re-resolves the playbook then the server default at
-every fire, so pin it to keep a nightly run on one substrate.
+every fire, so pin it to keep a nightly run on one substrate. `ScheduleSummary.executor` publishes
+that stored pin whenever the document holds one — `paseo` included — because it is the operator's
+**pin**, never the effective substrate: a read route does not resolve a playbook, so an unpinned
+schedule omits the key instead of guessing. `RunSummary.executor` keeps its own rule (omit absent
+and `paseo`), which is what keeps every run golden byte-identical.
 
 ## Paseo adapter
 
@@ -1014,7 +1070,9 @@ The SDK's `waitForFinish()` exposes text but no structured JSON value, so the po
 **Deterministic fake.** `fake.ts` is used only by `ARGOS_FAKE_PASEO=1`. In-memory by default;
 file-backed when a `statePath` is passed (`argos serve` passes `$ARGOS_HOME`). `fake-paseo.json`
 is the snapshot, `fake-paseo-launches.jsonl` the append-only creation ledger (the E2E counts
-creations there). The fake reads the test-only block/release env knobs documented above.
+creations there). The fake reads the test-only block/release and outage env knobs documented above;
+a `continue` never creates an agent, it increments the same one, and the snapshot keeps a bounded
+(100) `sends` ledger of ids and numbers only — the constant prompt text is never stored.
 
 ## herdr-core (`hc`) adapter
 
@@ -1335,7 +1393,7 @@ tell", never "empty": an older server still parses, and `argos doctor`/`argos hc
 say so instead of inventing news. The
 list projection stays lean; `RunDetail.steps` use `StepDetailSummary` instead of `StepSummary` and
 add each step's `attempts` (`n`, timing, `target`, `usage`, `outcome`, `errorCode`, plus the additive
-`detail`, `exitCode`, and `streams` of a settled attempt — a stream is the last
+`detail`, `exitCode`, `streams`, and `continues` of a settled attempt — a stream is the last
 `STEP_OUTPUT_VALUE_LIMIT` characters behind a `… (truncated)` line, so it keeps its tail while
 `boundedOutput` still keeps an agent output's head), its `outcome`, and its declared `outputs`
 (credential-shaped names dropped, values cut at `STEP_OUTPUT_VALUE_LIMIT` = 4,000; a script step
@@ -1661,10 +1719,15 @@ with a temp `ARGOS_HOME` and `ARGOS_FAKE_PASEO=1`:
    `fake-hc-launches.jsonl` and `fake-paseo-launches.jsonl` were never created. The startup line is
    `[argos] executors: rex, paseo (default)`: `ARGOS_FAKE_EXECUTOR` selects exactly one fake, so
    `hc` is absent and `paseo` — the entry the registry always carries — is the default.
+8. *continue in the same agent* (`continue: { max: 2 }`, `ARGOS_FAKE_PASEO_OUTAGE_STEP`): a one-step
+   Paseo-fake playbook whose agent reports one outage and then succeeds. Asserts the run is
+   `completed`, exactly one creation for the step (a continue never launches), one send in
+   `fake-paseo.json`'s bounded ledger, one `continue` history event, one attempt, and
+   `attempts[0].continues === 1`.
 
-All seven scenarios clean up every child (`SIGTERM` then `SIGKILL`) and temp directory in
-`afterEach`; A, B, D, E, F, and G time out at 120 s and C at 180 s (it may wait a whole minute boundary),
-with 60 s per wait.
+All eight scenarios clean up every child (`SIGTERM` then `SIGKILL`) and temp directory in
+`afterEach`; A, B, D, E, F, G, and H time out at 120 s and C at 180 s (it may wait a whole minute
+boundary), with 60 s per wait.
 
 ## Pinned dependency versions
 
@@ -1778,6 +1841,13 @@ installed copy is still the old one.
 - **hc has no structured-output channel or provider counters.** A step that declares `outputs`
   relies on the appended "end with one fenced JSON block" instruction, and `usage`/COST stays
   absent for hc steps.
+- **`continue` is Paseo-only today.** `StepExecutor.continue` and the durable protocol are
+  executor-neutral, but only the Paseo adapter implements the send; an `hc` or `rex` step that
+  declares `continue` is refused `executor_unavailable` **before any task** (start, schedule dry
+  check, fork, retry, and `startAfterTask`; an `auto` after-task child has no check of its own and is
+  covered transitively by the start's scan of `ir.after`), never a silent no-op. A spent budget, an
+  absent `continueReason`, or a substrate refusal falls back to today's retry/`step_failed` path, and
+  a continue never extends the step deadline or consumes `retries`.
 - **A down herdr-core is omitted from the registry, not retried.** `argos serve` probes once at
   startup: when the core is unreachable or speaks another protocol generation, `hc` is not
   registered and a run pinned to `hc` (or a schedule that pins it) is refused
@@ -1790,8 +1860,10 @@ installed copy is still the old one.
   `hc` — and a step targeting a Paseo `provider/model` is then `model_unavailable` (the check names
   the missing `hc/<...>` targets) before any task. That is a refusal, never a silent run on the
   wrong substrate. Pin `executor: paseo`, `defaults.executor: paseo`, or start the server with
-  `--default-executor paseo` for a Paseo-only repository; a machine without a reachable core still
-  defaults to `paseo` on its own.
+  `--default-executor paseo` for a Paseo-only repository; a declared `paseo` is honoured, because
+  absent means the server default and present means the declared id. A sub-playbook's own
+  `executor:` never wins (its steps run on the parent's substrate) and is reported as
+  `executor_ignored`; a machine without a reachable core still defaults to `paseo` on its own.
 - **hc runs as the operator.** The socket is same-user trust and a terminal program has the user's
   filesystem access. Since `hc` is the server default when a core answers, that access is the
   default posture: install herdr-core only where you want its terminals to do the work, and run

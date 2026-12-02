@@ -365,6 +365,35 @@ describe("the step log", () => {
     expect(Object.keys(bare ?? {})).not.toContain("detail");
     expect(Object.keys(bare ?? {})).not.toContain("exitCode");
     expect(Object.keys(bare ?? {})).not.toContain("streams");
+    expect(Object.keys(bare ?? {})).not.toContain("continues");
+  });
+
+  it("renders an attempt's continue count inside its block and in the copyable text (FR30)", () => {
+    const entries = scriptLog([scriptAttempt({ usageLabel: "$0.01", continues: 2 })]);
+    expect(entries.map((entry) => entry.text)).toEqual([
+      "Attempt 1 started",
+      "Attempt 1 failed in 125ms (step_failed)",
+      "Usage: $0.01",
+      "Continues: 2",
+    ]);
+    // The line carries its attempt's instant and is inside the copyable log text.
+    const lines = logText(entries).split("\n");
+    expect(lines[3]).toMatch(/^\d{2}:\d{2}:\d{2}  Continues: 2$/);
+    // An attempt that never continued renders exactly what it did before.
+    const before = scriptLog([scriptAttempt({ usageLabel: "$0.01" })]);
+    expect(before.map((entry) => entry.text)).toEqual([
+      "Attempt 1 started",
+      "Attempt 1 failed in 125ms (step_failed)",
+      "Usage: $0.01",
+    ]);
+    expect(logText(before)).not.toContain("Continues");
+  });
+
+  it("copies the continue count onto the attempt view", () => {
+    const [view] = attemptViews([{ n: 1, startedAt: NOW, endedAt: NOW, continues: 3 }]);
+    expect(view?.continues).toBe(3);
+    const [bare] = attemptViews([{ n: 1, startedAt: NOW, endedAt: NOW }]);
+    expect(bare).not.toHaveProperty("continues");
   });
 
   it("builds a run log from run-level events only", () => {
