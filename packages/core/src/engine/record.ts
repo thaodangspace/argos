@@ -365,7 +365,7 @@ const GateRecordSchema = z.strictObject({
   decidedAt: z.number().optional(),
 });
 
-const WorktreeSchema = z.strictObject({
+export const WorktreeRecordSchema = z.strictObject({
   path: z.string().min(1),
   branch: z.string().min(1),
   baseSha: z.string().min(1),
@@ -418,7 +418,7 @@ export const RunRecordSchema = z.strictObject({
   status: z.enum(RUN_STATUSES),
   cwd: z.string().min(1),
   executor: ExecutorIdSchema.optional(),
-  worktree: WorktreeSchema.optional(),
+  worktree: WorktreeRecordSchema.optional(),
   trigger: RunTriggerSchema.optional(),
   forkedFrom: ForkedFromSchema.optional(),
   scripts: z.record(z.string().min(1), ScriptPinSchema).optional(),

@@ -103,7 +103,7 @@ export type RunStatus = z.infer<typeof RunStatusSchema>;
 export const StepStatusSchema = z.enum(STEP_STATUSES);
 export type StepStatus = z.infer<typeof StepStatusSchema>;
 
-export const StepKindSchema = z.enum(["agent", "gate", "script", "branch", "delay"]);
+export const StepKindSchema = z.enum(["agent", "gate", "script", "branch", "delay", "worktree"]);
 export type StepKind = z.infer<typeof StepKindSchema>;
 
 export const IsolationSchema = z.strictObject({
@@ -440,7 +440,7 @@ export type DbVacuumResponse = z.infer<typeof DbVacuumResponseSchema>;
  * It lives here rather than in `playbook/` because `view/` may import only `../rpc/contracts.js`.
  * `playbook/graph.ts` imports these shapes as **types only**, so no runtime cycle appears.
  */
-export const GraphNodeKindSchema = z.enum(["agent", "gate", "script", "branch", "delay", "end"]);
+export const GraphNodeKindSchema = z.enum(["agent", "gate", "script", "branch", "delay", "worktree", "end"]);
 export type GraphNodeKind = z.infer<typeof GraphNodeKindSchema>;
 
 /**

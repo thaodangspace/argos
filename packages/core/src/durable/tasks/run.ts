@@ -55,6 +55,7 @@ import { dispatchPlanFor, gateInputFor, mergeExhausted, planNext } from "./run-p
 import { guarded } from "./run-recovery.js";
 import type { ScriptTaskDefinition } from "./script.js";
 import type { StepTaskDefinition } from "./step.js";
+import type { WorktreeTaskDefinition } from "./worktree.js";
 
 // ------------------------------------------------------------------ definition
 
@@ -62,6 +63,7 @@ export interface RunTaskOptions {
   readonly stepTask: StepTaskDefinition;
   readonly scriptTask: ScriptTaskDefinition;
   readonly delayTask: DelayTaskDefinition;
+  readonly worktreeTask: WorktreeTaskDefinition;
   readonly gateTask: GateTaskDefinition;
   /**
    * `$ARGOS_HOME`, threaded like the executor so a global script under `<home>/scripts` resolves.
@@ -108,6 +110,7 @@ export function createRunTaskDefinition(options: RunTaskOptions) {
                   stepTask: options.stepTask,
                   scriptTask: options.scriptTask,
                   delayTask: options.delayTask,
+                  worktreeTask: options.worktreeTask,
                   gateTask: options.gateTask,
                   dispatch: (effect) => dispatchPlanFor(tick.record, effect, options.home),
                 },
@@ -194,6 +197,12 @@ export function createRunTaskDefinition(options: RunTaskOptions) {
           let record = checkpoint.record;
           const effects: Effect[] = [];
           for (const settlement of checkpoint.settles) {
+            // Install the native child's receipt before the reducer releases dependent steps.
+            // planNext commits this record and the new children (which now use its worktree cwd)
+            // together, so a restart cannot dispatch a dependent in the source checkout.
+            if (settlement.worktree !== undefined && record.worktree === undefined) {
+              record = { ...record, worktree: settlement.worktree };
+            }
             const result = next(record, stepEvents(settlement, now));
             record = result.record;
             effects.push(...result.effects);
@@ -243,6 +252,7 @@ export function createRunTaskDefinition(options: RunTaskOptions) {
                   stepTask: options.stepTask,
                   scriptTask: options.scriptTask,
                   delayTask: options.delayTask,
+                  worktreeTask: options.worktreeTask,
                   gateTask: options.gateTask,
                   dispatch: (effect) => dispatchPlanFor(record, effect, options.home),
                 },

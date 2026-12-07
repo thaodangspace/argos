@@ -21,7 +21,9 @@ import {
   RunRecordSchema,
   type ExhaustedRecord,
   type RunRecord,
+  type WorktreeRecord,
 } from "../../engine/index.js";
+import { WorktreeRecordSchema } from "../../engine/record.js";
 import { deepFreeze } from "../../playbook/ir.js";
 
 import type { AfterTaskLink } from "../context.js";
@@ -53,6 +55,8 @@ export interface ContinueSend {
 export interface StepSettlement {
   readonly taskId: TaskId;
   readonly stepId: string;
+  /** Receipt of a native worktree step, installed on the run in the settle commit. */
+  readonly worktree?: WorktreeRecord;
   readonly outcome?: string;
   readonly outputs?: Readonly<Record<string, Scalar>>;
   readonly errorCode?: ArgosErrorCode;
@@ -140,6 +144,7 @@ const ScalarSchema = z.union([z.string(), z.number(), z.boolean()]);
 const StepSettlementSchema = z.strictObject({
   taskId: z.number().int().positive(),
   stepId: z.string().min(1),
+  worktree: WorktreeRecordSchema.optional(),
   outcome: z.string().min(1).optional(),
   outputs: z.record(z.string(), ScalarSchema).optional(),
   errorCode: z.enum(ARGOS_ERROR_CODES).optional(),

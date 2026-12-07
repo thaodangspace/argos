@@ -142,7 +142,7 @@ export interface IsolationIR {
   readonly base?: string;
 }
 
-export type StepKind = "agent" | "gate" | "script" | "branch" | "delay";
+export type StepKind = "agent" | "gate" | "script" | "branch" | "delay" | "worktree";
 
 /** Provenance for a step that came from a sub-playbook (FR10). */
 export interface UseProvenanceIR {
@@ -170,6 +170,8 @@ export interface StepIR {
    * `{{ inputs.x }}` template resolved at dispatch). The wake time is absolute and durable.
    */
   readonly delay?: string | number;
+  /** `kind: worktree` only: use the given remote base, or the normal default base. */
+  readonly worktree?: { readonly base?: string };
   readonly pollMs: number;
   readonly timeout?: string | number;
   readonly retries: number;
@@ -300,7 +302,8 @@ export function isStepKind(value: string): value is StepKind {
     value === "gate" ||
     value === "script" ||
     value === "branch" ||
-    value === "delay"
+    value === "delay" ||
+    value === "worktree"
   );
 }
 

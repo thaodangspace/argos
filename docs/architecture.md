@@ -494,9 +494,19 @@ original deadline (`script_timeout`). Delay steps have no step timeout.
 
 Worktree isolation is created by `git` through `execFile` (no shell). It fetches `origin`, picks a
 base, refuses a dirty checkout before any agent exists, and stores `{path, branch, baseSha}` in
-the checkpoint. A read-only role gets a git snapshot before launch and a comparison in `collect`;
-a diff fails `readonly_violation` and leaves the tree for inspection. The guard detects, it does
-not prevent (see `docs/compat.md`).
+the checkpoint. Top-level `isolation: worktree` still creates it before the run starts. For a
+conditional workflow, add a native step `worktree: { base: main }` (or `kind: worktree` to use the
+default base) after a selector and a `branch` that can end the run early. The source checkout is
+checked only when `argos.worktree` runs; it uses the existing run-id checkout/branch to reconcile
+a restart. The run task installs the child's receipt and dispatches its dependents in the same
+commit, so later steps use the new checkout. Order all main steps before or after worktree creation
+with `needs`. One top-level worktree step is allowed, without eager isolation, after-tasks, or its own
+`when`; use the preceding branch for the no-work path. The worktree stays with the run on re-entry
+and cleanup remains manual. Use a server and clients that understand the new step kind.
+
+A read-only role gets a git snapshot before launch and a comparison in `collect`; a diff fails
+`readonly_violation` and leaves the tree for inspection. The guard detects, it does not prevent
+(see `docs/compat.md`).
 
 ## Control surfaces
 
