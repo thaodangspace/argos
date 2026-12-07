@@ -568,10 +568,12 @@ answers `404`.
 - **Browser session.** The bearer token never reaches the browser. Each server process mints one
   random session id and hands it to the browser in an `HttpOnly; SameSite=Strict; Path=/` cookie on
   HTML responses; every API route accepts either `Authorization: Bearer <token>` (unchanged) or that
-  cookie. A cookie-authenticated write additionally requires an `Origin` equal to the request's
-  `Host` (and refuses `Sec-Fetch-Site: cross-site`), because `SameSite` compares sites, not ports —
-  a page on another loopback port would otherwise be "same-site" with the server. A restart
-  invalidates every session; the SPA reloads once to obtain a fresh cookie.
+  cookie. A cookie-authenticated write additionally requires an `Origin` whose host (name and port)
+  equals the request's `Host` (and refuses `Sec-Fetch-Site: cross-site`), because `SameSite` compares
+  sites, not ports — a page on another loopback port would otherwise be "same-site" with the server.
+  The scheme is not compared, so a run behind a TLS terminator (`tailscale serve`, `caddy`) works:
+  the browser sends `Origin: https://host:port` while the proxied request carries `Host: host:port`.
+  A restart invalidates every session; the SPA reloads once to obtain a fresh cookie.
 - **Data.** The UI is a projection of the same read model as the CLI: `GET /runs`,
   `GET /runs/:id` (attempts, declared outputs, bounded history), `GET /events` (SSE), gate decisions,
   cancel/retry/fork, and `GET /playbooks?cwd=` for the "Run workflow" form. It renders steps, status,
@@ -814,10 +816,10 @@ This is deliberately equivalent to the token in capability, not broader:
   (not persisted, not logged).
 - `SameSite=Strict` stops cross-site sends, and `Sec-Fetch-Site: cross-site` is refused outright.
 - Because `SameSite` compares *sites* (scheme + registrable domain), two loopback ports are
-  "same-site"; a cookie-authenticated **write** therefore also requires `Origin` to equal the
-  request's `Host`. Reads are safe from another origin because no CORS headers are configured.
-  The scheme may be `http` or `https` (`https://<Host>`: an HTTPS reverse proxy that keeps the
-  `Host` header, such as `tailscale serve`); host and port must match exactly.
+  "same-site"; a cookie-authenticated **write** therefore also requires the `Origin` **host** (name
+  and port) to equal the request's `Host`. The scheme is deliberately not compared: a TLS
+  terminator forwards plain HTTP, so the origin says `https` while `Host` has no scheme. Reads are
+  safe from another origin because no CORS headers are configured.
 - Setting the cookie on `GET /ui/...` means any local caller can obtain a session — exactly as any
   local caller can already read `$ARGOS_HOME/token`; the threat model treats same-user processes as
   trusted. The cookie grants nothing the token does not.
@@ -828,8 +830,8 @@ This is deliberately equivalent to the token in capability, not broader:
 ### Playbook edits (Web UI)
 
 `PUT /playbooks/file` is the only route that writes a repository file, and the Web UI is its only
-caller. It accepts the bearer token and — like every write — a session cookie whose `Origin` equals
-the request's `Host`, so a cookie-authenticated call can rewrite a playbook. That is the capability
+caller. It accepts the bearer token and — like every write — a session cookie whose `Origin` host
+matches the request's `Host`, so a cookie-authenticated call can rewrite a playbook. That is the capability
 the token already grants (start a run, run a script as the operator), never a broader one; the
 section above is the whole argument.
 
