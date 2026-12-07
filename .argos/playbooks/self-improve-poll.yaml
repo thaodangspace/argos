@@ -1,0 +1,15 @@
+title: Argos self-improve — issue selection (dry-run)
+description: |
+  Report at most one open issue in thaodangspace/argos authored by dtonair or
+  thaodangspace, with or without labels. This playbook reads GitHub only;
+  it does not claim issues, create worktrees, or launch agents.
+
+executor: paseo
+isolation: none
+
+steps:
+  - id: select_issue
+    script: self-improve-poll.mjs
+    timeout: 2m
+    outputs:
+      stdout: { type: string }

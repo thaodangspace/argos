@@ -145,6 +145,7 @@ import {
 } from "./worktrees.js";
 import { afterPlaybookIR, planAfterRun } from "./tasks/after.js";
 import { createDelayTaskDefinition } from "./tasks/delay.js";
+import { createWorktreeTaskDefinition } from "./tasks/worktree.js";
 import { createGateTaskDefinition } from "./tasks/gate.js";
 import { createAfterRunTask, createRunTaskDefinition, type RunCheckpoint } from "./tasks/run.js";
 import { pinRunScripts, pinScript, type ScriptPins } from "./tasks/script-pin.js";
@@ -327,10 +328,12 @@ export class ArgosHost {
       ...(options.git === undefined ? {} : { git: options.git }),
     });
     const delayTask = createDelayTaskDefinition();
+    const worktreeTask = createWorktreeTaskDefinition(home, options.git);
     const runTask = createRunTaskDefinition({
       stepTask,
       scriptTask,
       delayTask,
+      worktreeTask,
       gateTask,
       ...(home === undefined ? {} : { home }),
     });
@@ -338,7 +341,7 @@ export class ArgosHost {
     registry.install(
       defineExtension({
         name: ARGOS_EXTENSION_NAME,
-        tasks: [runTask, stepTask, scriptTask, delayTask, gateTask],
+        tasks: [runTask, stepTask, scriptTask, delayTask, worktreeTask, gateTask],
       }),
     );
 
@@ -713,6 +716,10 @@ export class ArgosHost {
       if (existing !== undefined) return { kind: "started", started: existing };
     }
     const runId = input.id ?? ulid(this.#clock.now());
+    if (((input.isolation ?? input.ir.isolation)?.mode === "worktree" || input.worktree !== undefined) &&
+        input.ir.steps.some((step) => step.kind === "worktree")) {
+      throw new ArgosError("invalid_request", `playbook ${input.ir.id}: a deferred worktree step cannot be combined with eager worktree isolation`);
+    }
     // FR3.1/FR3.2: every script the frozen IR can dispatch is pinned **before** the worktree
     // exists. A missing or non-executable script is `playbook_invalid` naming the step, so the
     // caller gets the error with no task and no checkout (and a script an earlier step would have

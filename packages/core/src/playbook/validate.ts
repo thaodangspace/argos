@@ -183,6 +183,9 @@ function validateStepList(
     blockIds: new Set(Object.keys(book.blocks)),
   };
   for (const step of steps) {
+    if (step.kind === "worktree" && (label !== "playbook" || step.use !== undefined)) {
+      invalid(file, step.id, "a worktree step is only supported in the top-level playbook steps");
+    }
     if (step.use !== undefined && label !== "playbook") {
       invalid(file, step.id, `\`use\` is not supported inside ${label} (only in the main step graph)`);
     }
@@ -191,12 +194,53 @@ function validateStepList(
   checkCycles(steps, file);
 }
 
+/** The worktree creation step is a barrier: no main step can be dispatched alongside it. */
+function checkWorktreeBarrier(book: UnhashedPlaybookIR, file: string): void {
+  const steps = book.steps;
+  const worktrees = steps.filter((step) => step.kind === "worktree");
+  const barrier = worktrees[0];
+  if (barrier === undefined) return;
+  if (worktrees[1] !== undefined) invalid(file, worktrees[1].id, "only one worktree step is allowed");
+  if (book.after.length > 0) invalid(file, barrier.id, "after-tasks are not supported with a deferred worktree");
+  if (book.isolation?.mode === "worktree") {
+    invalid(file, barrier.id, "a deferred worktree step cannot be combined with eager `isolation: worktree`");
+  }
+  const needs = new Map<string, readonly string[]>();
+  const dependents = new Map<string, string[]>();
+  for (const step of steps) {
+    needs.set(step.id, step.needs);
+    for (const id of step.needs) {
+      const list = dependents.get(id);
+      if (list === undefined) dependents.set(id, [step.id]);
+      else list.push(step.id);
+    }
+  }
+  const reachable = (edges: ReadonlyMap<string, readonly string[]>): ReadonlySet<string> => {
+    const pending = [barrier.id];
+    const seen = new Set<string>();
+    for (const id of pending) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const neighbor of edges.get(id) ?? []) pending.push(neighbor);
+    }
+    return seen;
+  };
+  const before = reachable(needs);
+  const after = reachable(dependents);
+  for (const step of steps) {
+    if (!before.has(step.id) && !after.has(step.id)) {
+      invalid(file, step.id, `must be ordered before or after the worktree step "${barrier.id}" via \`needs\``);
+    }
+  }
+}
+
 /**
  * FR8/FR10/FR21: validate the fully expanded graph and throw the first problem as a
  * `playbook_invalid` (or `playbook_cycle`) error naming the file and step.
  */
 export function validatePlaybook(book: UnhashedPlaybookIR, file: string): void {
   validateStepList(book.steps, file, "playbook", book);
+  checkWorktreeBarrier(book, file);
   checkBlocks(
     {
       file,

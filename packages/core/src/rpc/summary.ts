@@ -223,6 +223,10 @@ export function toRunSummary(
   const record = doc.record;
   const steps = stepSummaries(record);
   const usage = aggregateUsage(steps.map((step) => step.usage));
+  const gates = record.gates.map((gate) => toGateSummary(record.id, gate, gateDocuments?.get(gate.id)));
+  // A terminal run cannot accept decisions. Keep decided gates as history, but do not publish
+  // its leftover pending documents as actionable tickets in the inbox, badge, or CLI.
+  const visibleGates = isTerminalRunStatus(record.status) ? gates.filter((gate) => gate.status === "decided") : gates;
   return {
     id: record.id,
     playbookId: record.playbookId,
@@ -245,7 +249,7 @@ export function toRunSummary(
     // run without usage keeps the JSON byte-identical to before this field existed.
     ...(usage === undefined ? {} : { usage }),
     steps,
-    gates: record.gates.map((gate) => toGateSummary(record.id, gate, gateDocuments?.get(gate.id))),
+    gates: visibleGates,
     after: afterSummaries(record),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,

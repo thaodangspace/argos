@@ -35,6 +35,7 @@ export const STEP_KIND_LABELS: Readonly<Record<StepKind, string>> = {
   script: "script",
   branch: "branch",
   delay: "delay",
+  worktree: "worktree",
 };
 
 export function runStatusTone(status: RunStatus): StatusTone {

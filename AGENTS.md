@@ -439,6 +439,7 @@ opened (`#db`), so stats, purge, and vacuum share the connection the tasks use; 
 | `argos.step` | 1 | `locate → launch → await → collect` |
 | `argos.script` | 1 | `prepare → run → collect` |
 | `argos.delay` | 1 | `arm → wait` |
+| `argos.worktree` | 1 | `create` |
 | `argos.gate` | 1 | `await → decided` |
 
 Checkpoints are discriminated unions of per-phase shapes (pi-durable narrows each handler with
@@ -1274,8 +1275,9 @@ leaves `hc` absent (`paseo`, the entry the registry always carries, becomes the 
 ## Scripts, worktrees, read-only
 
 A script step is dispatched by the same `dispatchStep` effect and settles through the same
-`stepSettled` event as an agent step. `argos.script` is created for a frozen `kind: script` step;
-every other non-gate step keeps the agent executor.
+`stepSettled` event as an agent step. `argos.script` is created for a frozen `kind: script` step,
+`argos.delay` for a `delay` step and `argos.worktree` for a `worktree` step; only an agent step
+reaches the executor.
 
 - Resolution and pinning (FR3): `<script>` must be a bare file name (no `/`, no `..`, not absolute),
   looked up in `.argos/scripts/` then `.paseo/plugins/playbooks/scripts/` of the **run cwd**, then
@@ -1340,6 +1342,21 @@ so existing playbook hashes are unchanged.
 history event whose `detail` is `<name>: <old sha256> -> <new sha256>`. An after-task child copies
 the parent's pins (`planAfterRun`), and a record written before pinning (no `scripts`) keeps the
 resolve-at-prepare path (FR3.6).
+
+**Deferred worktree step.** A top-level step `worktree: { base?: <ref> }` (or `kind: worktree`
+for the default base) creates the run's checkout **when that step is reached**, so a playbook can
+select work first and end through a `branch` before touching git. `argos.worktree` runs
+`createRunWorktree` against `RunRecord.cwd`; the run task installs the receipt's `{path, branch,
+baseSha}` on the record in the same commit that dispatches its dependents (`StepSettlement.worktree`,
+`WorktreeRecordSchema`), and every later agent/script child uses `record.worktree.path` as `cwd`,
+so a restart cannot dispatch a dependent in the source checkout. It is a barrier: the loader allows
+exactly one, refuses it inside a sub-playbook or an after-task, refuses `isolation: worktree`
+beside it (and the `--isolation` override is `invalid_request` at start), and refuses any step that
+is neither upstream nor downstream of it through `needs`, so nothing is dispatched in parallel with
+the creation. Re-entry adopts the run's existing worktree (the same run id and branch reconcile a
+restart); a malformed success receipt settles `worktree_failed` rather than falling back to the
+source checkout. The source checkout's dirtiness is checked only when the step runs
+(`worktree_base_dirty`), and cleanup stays manual (`argos worktree rm`/`gc`).
 
 **Worktree isolation (D9).** `createRunWorktree({ repo, home, runId, base?, git? })` →
 `{ path, branch, baseSha }`: `<ARGOS_HOME>/worktrees/<runId>`, branch `argos/<runId>`, created

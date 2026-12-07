@@ -53,6 +53,7 @@ export const DEFAULT_POLL_MS: Readonly<Record<StepKind, number>> = {
   script: 5000,
   branch: 0,
   delay: 0,
+  worktree: 0,
 };
 
 /** paseo's implicit gate buttons. */
@@ -672,11 +673,13 @@ function stepKind(raw: RawStep, location: Location): StepKind {
       ? "branch"
       : raw.delay !== undefined
         ? "delay"
-        : raw.script !== undefined
-          ? "script"
-          : raw.gate !== undefined || raw.choices !== undefined
-            ? "gate"
-            : "agent";
+        : raw.worktree !== undefined || raw.kind === "worktree"
+          ? "worktree"
+          : raw.script !== undefined
+            ? "script"
+            : raw.gate !== undefined || raw.choices !== undefined
+              ? "gate"
+              : "agent";
   if (hasUse && raw.kind !== undefined && raw.kind !== "agent") {
     invalid(location, `a sub-playbook step has kind "${raw.kind}"; \`use\` steps are expanded as agent steps`);
   }
@@ -726,6 +729,20 @@ function resolveStep(
   const location: Location = { file: ctx.file, stepId: raw.id };
   const kind = stepKind(raw, location);
   const labels: Record<string, string> = { ...playbook.labels, ...(raw.labels ?? {}) };
+  if (kind === "worktree") {
+    const allowed = new Set(["id", "title", "short_title", "kind", "needs", "worktree", "labels"]);
+    for (const [key, value] of Object.entries(raw)) {
+      if (value !== undefined && !allowed.has(key)) {
+        invalid(location, `a worktree step does not take \`${key}\`; use a preceding branch to end before creating it`);
+      }
+    }
+    return {
+      id: raw.id, title: raw.title ?? raw.id, kind, needs: [...(raw.needs ?? [])],
+      worktree: raw.worktree?.base === undefined ? {} : { base: raw.worktree.base },
+      inputs: {}, outputs: {}, outcomes: ["success"],
+      on: {}, labels, pollMs: 0, retries: 0,
+    };
+  }
   const roleBlock: RawRoleStep | undefined = typeof raw.role === "object" ? raw.role : undefined;
   const roleId = typeof raw.role === "string" ? raw.role : roleBlock?.name;
   const scriptBlock: RawScriptStep | undefined =

@@ -116,6 +116,7 @@ const ESCAPES: Readonly<Record<string, string>> = {
 const NODE_SHAPES: Readonly<Record<GraphNodeKind, (label: string) => string>> = {
   agent: (label) => `["${label}"]`,
   script: (label) => `[["${label}"]]`,
+  worktree: (label) => `[["${label}"]]`,
   delay: (label) => `(["${label}"])`,
   gate: (label) => `{{"${label}"}}`,
   branch: (label) => `{"${label}"}`,

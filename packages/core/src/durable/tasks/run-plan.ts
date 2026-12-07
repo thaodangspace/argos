@@ -42,6 +42,7 @@ import { IDLE_POLL_MS } from "./run-checkpoint.js";
 import { continueHistoryEvents, historyForEffects } from "./run-events.js";
 import type { ScriptTaskDefinition, ScriptTaskInput } from "./script.js";
 import type { StepTaskDefinition, StepTaskInput } from "./step.js";
+import type { WorktreeTaskDefinition, WorktreeTaskInput } from "./worktree.js";
 
 /** Build one `argos.gate` child input from the run record's gate (D14 ids, never renumbered). */
 export function gateInputFor(record: RunRecord, gate: GateRecord): GateTaskInput {
@@ -60,13 +61,13 @@ export function gateInputFor(record: RunRecord, gate: GateRecord): GateTaskInput
 
 /**
  * One dispatch decision: which child task kind a step needs and the input it is created with. A
- * `script` step gets an `argos.script` child (FR22), a `delay` step an `argos.delay` child; every
- * other non-gate step keeps the Phase 6 `argos.step` executor path.
+ * Native steps get their own child task; only agent steps reach the executor.
  */
 export type DispatchPlan =
   | { readonly kind: "step"; readonly input: StepTaskInput }
   | { readonly kind: "script"; readonly input: ScriptTaskInput }
-  | { readonly kind: "delay"; readonly input: DelayTaskInput };
+  | { readonly kind: "delay"; readonly input: DelayTaskInput }
+  | { readonly kind: "worktree"; readonly input: WorktreeTaskInput };
 
 interface PlanContext {
   readonly runTaskId: TaskId;
@@ -74,6 +75,7 @@ interface PlanContext {
   readonly stepTask: StepTaskDefinition;
   readonly scriptTask: ScriptTaskDefinition;
   readonly delayTask: DelayTaskDefinition;
+  readonly worktreeTask: WorktreeTaskDefinition;
   readonly gateTask: GateTaskDefinition;
   readonly dispatch: (effect: Extract<Effect, { type: "dispatchStep" }>) => DispatchPlan | undefined;
 }
@@ -138,7 +140,9 @@ export async function planNext(
             ? await tx.createTask(plan.scriptTask, planned.input, { ownership })
             : planned.kind === "delay"
               ? await tx.createTask(plan.delayTask, planned.input, { ownership })
-              : await tx.createTask(plan.stepTask, planned.input, { ownership });
+              : planned.kind === "worktree"
+                ? await tx.createTask(plan.worktreeTask, planned.input, { ownership })
+                : await tx.createTask(plan.stepTask, planned.input, { ownership });
         childTasks[effect.stepId] = childId;
         dispatched[String(childId)] = effect.stepId;
         waiting.add(childId);
@@ -413,6 +417,15 @@ export function dispatchPlanFor(
   if (definition.kind === "delay") {
     const input = delayInputFor(record, effect);
     return input === undefined ? undefined : { kind: "delay", input };
+  }
+  if (definition.kind === "worktree") {
+    const base = definition.worktree?.base;
+    return { kind: "worktree", input: {
+      runId: record.id, stepId: effect.stepId, attempt: effect.attempt, requestId: effect.requestId,
+      repo: record.cwd,
+      ...(base === undefined ? {} : { base }),
+      ...(record.worktree === undefined ? {} : { existing: record.worktree }),
+    } };
   }
   const input = stepInputFor(record, effect);
   return input === undefined ? undefined : { kind: "step", input };

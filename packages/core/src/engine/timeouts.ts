@@ -75,7 +75,7 @@ export interface TimedOutAttempt {
 export function timedOutAttempts(record: RunRecord, now: number): readonly TimedOutAttempt[] {
   const result: TimedOutAttempt[] = [];
   for (const step of record.ir.steps) {
-    if (step.kind === "delay") continue;
+    if (step.kind === "delay" || step.kind === "worktree") continue;
     const state = record.steps[step.id];
     if (state === undefined || state.status !== "running") continue;
     const inFlight = lastInFlightAttempt(state);

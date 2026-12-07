@@ -9,6 +9,7 @@
 import type { TaskId } from "@earendil-works/pi-durable";
 
 import type { Effect, EngineEvent } from "../../engine/index.js";
+import { WorktreeRecordSchema } from "../../engine/record.js";
 import type { GateTaskResult, StepTaskResult } from "../context.js";
 import type { NewHistoryEvent } from "../mirror.js";
 
@@ -85,7 +86,14 @@ export function settlementFrom(
   if (stepId === undefined) return undefined;
   const base = { taskId, stepId };
   if (outcome.status === "completed") {
-    const result = outcome.result as Partial<StepTaskResult> | undefined;
+    const result = outcome.result as (Partial<StepTaskResult> & { worktree?: unknown }) | undefined;
+    const isWorktree = checkpoint.record.ir.steps.some((step) => step.id === stepId && step.kind === "worktree");
+    if (isWorktree && result?.errorCode === undefined) {
+      const worktree = WorktreeRecordSchema.safeParse(result?.worktree);
+      // A malformed success must not make dependent steps run in the source checkout.
+      if (result?.outcome !== "success" || !worktree.success) return { ...base, errorCode: "worktree_failed" };
+      return { ...base, outcome: "success", worktree: worktree.data };
+    }
     if (result === undefined) return base;
     // FR2: the receipt's two tails become the attempt's `streams`; an empty or absent side is
     // omitted rather than copied as `""` (the script task already drops an empty tail).
