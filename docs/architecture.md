@@ -806,6 +806,8 @@ This is deliberately equivalent to the token in capability, not broader:
 - Because `SameSite` compares *sites* (scheme + registrable domain), two loopback ports are
   "same-site"; a cookie-authenticated **write** therefore also requires `Origin` to equal the
   request's `Host`. Reads are safe from another origin because no CORS headers are configured.
+  The scheme may be `http` or `https` (`https://<Host>`: an HTTPS reverse proxy that keeps the
+  `Host` header, such as `tailscale serve`); host and port must match exactly.
 - Setting the cookie on `GET /ui/...` means any local caller can obtain a session — exactly as any
   local caller can already read `$ARGOS_HOME/token`; the threat model treats same-user processes as
   trusted. The cookie grants nothing the token does not.
