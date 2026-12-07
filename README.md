@@ -1,27 +1,16 @@
 # Argos
 
-Durable YAML playbook engine for [Paseo](https://github.com/getpaseo) agents — or herdr-core (`hc`)
-terminals.
-
-A repository declares its workflow as YAML (`.argos/playbooks/*.yaml`); a deterministic engine
-executes it against agents launched through a named **executor**, with parallel steps, human gates,
-loops, script steps, crash-safe resumption, and cron schedules that fire playbooks unattended.
-Paseo and herdr-core (`hc`) are both first-class; `hc` is the default substrate whenever a core is
-reachable, `paseo` otherwise, and the same playbook runs on either. The
-substrate a run started on is frozen in its run record. **No LLM decides control flow** — models
-only do the work inside a step.
-
-- [docs/architecture.md](docs/architecture.md) — processes, layers, durability model, scheduler.
-- [docs/compat.md](docs/compat.md) — compatibility with paseo-playbooks and its limits.
+Argos runs YAML playbooks for coding agents. Define a workflow in
+`.argos/playbooks/*.yaml` and Argos determines which steps are ready, runs independent
+steps in parallel, and pauses for human decisions. Agents do the work inside each step.
+The server checkpoints progress in SQLite and resumes interrupted runs after a restart.
 
 ## Requirements
 
-- Node `>=22.13` (Argos uses the built-in `node:sqlite`, which needs no flag from 22.13 on).
-- A running Paseo daemon (`ws://127.0.0.1:6767/ws` by default) with at least one provider ready —
-  only for Paseo runs; an `hc` run never touches it.
-- `git` for worktree isolation and the read-only guard.
-- Optional: a running herdr-core core (`hc`, protocol generation 1) for `executor: hc` runs. Argos
-  talks to its socket (`HC_SOCKET`, or `HC_SESSION`'s socket) and never spawns `hc` itself.
+- Node.js 22.13 or later.
+- An executor for agent steps. Argos supports Paseo agents, herdr-core terminals, and Rex
+  agents. See [Choosing an executor](#choosing-an-executor) for setup and defaults.
+- Git for worktree isolation and read-only roles.
 
 ## Install
 
@@ -32,8 +21,8 @@ npx @thaodangspace/argos --help
 ```
 
 Both published packages are public on npm: `@thaodangspace/argos` (the CLI) and
-`@thaodangspace/argos-core` (the library: loader, engine, durable host, RPC server, Paseo and
-herdr-core adapters). The web UI ships inside the CLI tarball and is served by `argos serve` under
+`@thaodangspace/argos-core` (the library: loader, engine, durable host, RPC server, Paseo,
+herdr-core, and Rex adapters). The web UI ships inside the CLI tarball and is served by `argos serve` under
 `/ui`.
 
 ## Build from source
@@ -84,16 +73,13 @@ reopens/resumes any interrupted runs.
 ```sh
 argos serve                 # 127.0.0.1:7676
 argos serve --port 7800     # explicit port
-argos serve --default-executor paseo   # both registered; hc is the default, paseo spelled out
+argos serve --default-executor paseo   # use Paseo for unpinned runs
 argos doctor                # storage, schema, port, Paseo, providers, executors, gates
 ```
 
-`argos serve` builds the executor registry at startup: `paseo` always, `hc` when a core answers
-`hello`/`server.status` within 5 s (otherwise one warning and `hc` is left out). It prints one line
-naming the registry in registry order, `[argos] executors: hc (default), paseo`, and `argos doctor`
-reports each executor's reachability and version. (The default is `--default-executor`, else
-`ARGOS_EXECUTOR`, else `hc` when its adapter registered, else `paseo` — so a machine with no
-herdr-core behaves exactly as before.)
+At startup, the server registers Paseo and probes herdr-core and Rex. It registers each terminal
+executor that answers with a supported protocol. Run `argos doctor` to check availability after
+starting the server. Restart the server after bringing a previously unavailable executor online.
 
 On `hc`, each step also carries the `herdr.space`/`herdr.tab` labels, so the Herdr app shows it as
 a pane while it runs (space `argos`, one tab per run). No other client reads a label and an install
@@ -107,10 +93,15 @@ running, `argos run` tells you to start it and exits with code `3`.
 
 `argos serve` also serves a browser UI on the same port. Open
 [`http://127.0.0.1:7676/ui`](http://127.0.0.1:7676/ui) (or the `[argos] ui …` line `argos serve`
-prints) after starting the server. It shows every workflow run grouped by playbook with filter
-chips, opens a run into a GitHub-Actions-style step rail plus that step's log (attempts, declared
-outputs, usage, gates), and lets you approve or reject a gate, cancel, retry a step, fork from a
-step, and start a new run from a typed form. It updates live over `GET /events`.
+prints) after starting the server.
+
+- **Runs** shows a timeline grouped by day. Filter by status, project, workflow, trigger, or
+  executor. Open a run to inspect the step graph, attempt logs, outputs, and usage, retry a
+  step, or fork a new run from a selected step.
+- **Gates** (`/ui/gates`) collects pending decisions across runs. Review the question and
+  choose an outcome to let a waiting run proceed.
+- **Playbooks** (`/ui/playbooks`) lets you inspect definitions and edit repository playbook
+  YAML. Home playbooks are read-only. An active run keeps its frozen definition when you save an edit.
 
 The UI ships inside the CLI tarball. In a development checkout, build and point the server at it:
 
@@ -133,6 +124,7 @@ Put this in `.argos/playbooks/fix.yaml`:
 
 ```yaml
 title: Fix an issue
+executor: paseo
 inputs:
   issue: { type: string, required: true }
 defaults:
@@ -177,10 +169,15 @@ argos rm <runId>                      # delete a finished run (its worktree is k
 Every command supports `--json` with a stable shape. Exit codes: `0` success, `1` usage/runtime,
 `2` playbook validation failure, `3` unauthorized/unreachable server.
 
-The graph is derived, never stored: `argos chart` renders a discovered playbook — or, with
-`--run <id>`, the definition a run froze — offline and without a server (see
-[`docs/playbook-example.mmd`](docs/playbook-example.mmd)). The web UI draws the same projection as
-an SVG DAG on `?view=graph` of a run page, next to the default rail view.
+`argos chart` reads a local playbook offline. Use `argos chart --run <runId>` with the
+server running to render the definition saved for that run with its step statuses.
+See the [example graph](docs/playbook-example.mmd).
+
+### Continuing after a provider outage
+
+On a Paseo agent step, set `continue: { max: 2 }` to let Argos ask the same agent session to
+continue after a reported provider outage. The step keeps its original deadline and retry
+budget. This policy is available only on Paseo.
 
 ### Pausing inside a loop
 
@@ -222,20 +219,23 @@ same block in `.argos/defaults/main.yaml` to apply it to every playbook of the r
 playbook's own `defaults.archive` wins as a whole). [docs/compat.md](docs/compat.md) row 37 has
 the exact rules.
 
-## Executors: herdr-core or Paseo
+## Choosing an executor
 
-A run executes on exactly one **executor**. herdr-core (`hc`) is the default whenever a core is
-reachable, and Paseo is the other substrate: the same playbook runs on either, and `paseo` behaves
-exactly as it always did. The id is resolved once, at start:
+Each run uses one executor. Choose a target that the executor can launch.
 
-`argos run --executor` / `POST /runs {executor}` → the schedule's `executor` → the playbook's
-`executor` → the server's default (`--default-executor`, else `ARGOS_EXECUTOR`, else `hc` when its
-adapter registered, else `paseo`).
+| Executor | What to configure |
+| --- | --- |
+| `paseo` | Start a [Paseo](https://github.com/getpaseo) daemon with the provider and model your playbook declares. The default daemon URL is `ws://127.0.0.1:6767/ws`. |
+| `hc` | Start herdr-core and install a terminal template. Use `provider: hc` and the template name as the model. See [template packs](docs/hc-templates.md). |
+| `rex` | Start Rex and register a local program with `argos rex agents add`. Use `provider: rex` and the registered name as the model. Restart Argos after changing the roster. See [Rex agent setup](docs/rex.md). |
 
-Because `hc` is the default whenever a core answers at startup, a playbook that targets Paseo must
-pin `executor: paseo` (or `defaults.executor: paseo`, or start the server with `--default-executor
-paseo`). An unpinned Paseo-targeted playbook is refused `model_unavailable` before any task, naming
-the `hc/<...>` targets it would have needed — never silently run on the wrong substrate.
+A request or schedule pin takes precedence over the playbook. Within a playbook, Argos
+checks the top-level `executor`, then `defaults.executor`, then the defaults file.
+If none supplies an executor, the server uses `--default-executor`, then `ARGOS_EXECUTOR`,
+then `hc` if registered or `paseo` otherwise. Set `executor: rex` explicitly for Rex
+playbooks, or configure Rex as the server default.
+
+The following example targets an installed herdr-core template:
 
 ```yaml
 # .argos/playbooks/hello.yaml — or `executor:` in defaults or defaults/main.yaml
@@ -245,9 +245,6 @@ steps:
   - id: hello
     agent: { provider: hc, model: opencode }   # target = hc/<template>
     prompt: "Say hello and nothing else."
-  - id: announce
-    needs: [hello]
-    script: announce.sh
 ```
 
 `herdr`/`herdr-core` normalize to `hc`. The resolved id is written into the run record (the key is
@@ -257,7 +254,7 @@ it. An id the server does not carry is `executor_unavailable` (422) **before** a
 or run-index entry exists.
 
 ```sh
-argos run hello --executor paseo     # override for one run (an unknown id exits 1, no request)
+argos run hello --executor hc        # use the hc/opencode target above
 argos schedule add nightly --cron "0 3 * * *" --executor hc   # pin an unattended run
 argos ls                             # appends `[executor hc]` for a non-default run
 ```
@@ -271,9 +268,8 @@ terminal exists. Templates are Markdown files with YAML frontmatter (`name`, `de
 
 Argos creates one terminal per step attempt (name `argos-<16 hex>`, labels `argos/launch`,
 `argos/run`, `argos/step`, `argos/attempt`, `argos/home`), types the prompt into it, and removes it
-when the step settles. Terminals are **headless**: they belong to the core, not to a Herdr
-window/tab, so during a run they appear in `hc ls` (and can be watched with
-`hc attach --observe <name>`) but not as a tab in the app.
+when the step settles. Use `hc ls` to find it and `hc attach --observe <name>` to watch it.
+With Herdr integration enabled, the app can also display the terminal as a pane.
 
 - Completion comes from the program's own OSC 7501 status (or its exit code). A program that never
   reports status never looks finished and the step runs to its `timeout` (`step_timeout`), so a
@@ -327,9 +323,9 @@ fire instead of an endless loop run:
 
 ```sh
 argos schedule add nightly --cron "0 7 * * *" --cwd ~/code/repo
-argos schedule add nightly --cron "0 3 * * *" --cwd ~/code/repo --executor hc
+argos schedule edit nightly --cron "0 3 * * *" --executor hc
 argos schedule ls                     # state, cron, tz, next fire, last fire
-argos schedule show nightly           # policy, fire log, recent runs
+argos schedule show nightly           # policy (including any executor pin), fire log, recent runs
 argos schedule run nightly            # fire now, without touching nextFireAt
 argos schedule pause nightly          # and `resume <id>` to re-arm
 argos schedule rm nightly
@@ -345,7 +341,7 @@ Each fire creates a separate, normal run whose record carries
 `trigger: {kind: "schedule", scheduleId, fireAt, reason}`, so it shows up in `argos ls` /
 `argos status` like any other run. `--executor` pins the substrate for every fire (the same dry
 check refuses one the server cannot run); without it, each fire resolves the playbook then the
-server default, so changing the default moves an unpinned schedule.
+server default, so a change to the server default affects schedules whose playbooks also omit a pin.
 
 `--catch-up` decides what happens after a gap (a closed laptop, a stopped server): `all` (default)
 fires once for the latest missed fire time, `0` only within two minutes, and a duration such as
@@ -379,6 +375,7 @@ window is always explicit.
 
 ```yaml
 # .argos/playbooks/review.yaml
+executor: paseo
 isolation:
   mode: worktree            # private worktree under $ARGOS_HOME/worktrees/<runId>
   base: main                # optional; fetched from origin
@@ -404,8 +401,9 @@ the step runs (see [docs/compat.md](docs/compat.md)).
 ## Development
 
 ```sh
-npm test            # build + 900+ loader/engine/host/adapters/RPC tests, no external processes
-npm run typecheck   # tsc for every workspace and test graph
+npm test            # build and run the unit and integration suites
+npm run typecheck   # check TypeScript projects and workspace test graphs
+npm run check:ui    # check Svelte components
 npm run test:e2e    # build + real `argos serve`, SIGKILL, restart (step, gate, schedule, delay, hc)
 ```
 
@@ -417,12 +415,12 @@ so no daemon, opencode or model is needed.
 
 | Workspace | Package | Contents |
 |---|---|---|
-| `packages/core` | `@thaodangspace/argos-core` | loader/IR, pure engine, durable host, RPC server, Paseo and herdr-core adapters (npm) |
+| `packages/core` | `@thaodangspace/argos-core` | loader/IR, pure engine, durable host, RPC server, Paseo, herdr-core, and Rex adapters (npm) |
 | `packages/cli` | `@thaodangspace/argos` | `argos` CLI (HTTP client of `argos serve`; npm, `bin: argos`) |
 | `packages/web` | `@thaodangspace/argos-web` | SvelteKit browser UI served by `argos serve` under `/ui` (HTTP client; private) |
 
-More: [AGENTS.md](AGENTS.md) for the implementation contract, storage layout, task kinds, error
-codes, and test commands.
+See [architecture](docs/architecture.md) for the durability model, [compatibility](docs/compat.md)
+for playbook format details, and [AGENTS.md](AGENTS.md) for implementation and test conventions.
 
 ## License
 
