@@ -127,8 +127,11 @@ dark block that swaps them), `@theme inline` (the `--color-*`/`--radius-*` alias
 variables into utilities), and `@layer base` (the border/outline reset and the body paint). The
 tokens are the only palette and `.dark` swaps the variables, so a class name never changes with the
 mode and `@theme inline` is what makes `.dark` reach every utility. `src/app.html` carries the one
-attribute: `class="dark"` is the colour mode and the only thing `applyTheme` writes (the store is
-`lib/state/theme.svelte.ts`). A tone becomes a class only through the
+attribute (`class="dark"`, the colour mode and the only thing `applyTheme` writes; the store is
+`lib/state/theme.svelte.ts`) plus the favicon link, and its one static asset is the generated
+`static/argos-logo.svg` (`npm run logo`, `generate-argos-logo.ts` at the repository root), which the
+header draws as the brand mark and the shell names as the icon — one file, one accent, the same
+`--info` blue as a live run. A tone becomes a class only through the
 literal records in `lib/ui/tone.ts` (`TONE_TEXT`/`TONE_BG`/`TONE_BG_SOFT`/`TONE_BORDER`/`TONE_FILL`
 plus `toneClass`, all semantic tokens — `text-muted-foreground`, `bg-info/15`, `bg-success`,
 `border-destructive/40`, `fill-warning` — so one class serves both modes), and `data-tone` is the
@@ -238,6 +241,7 @@ npm run bench:report # the same run as one standalone HTML page (bench-report.ht
 npm run build     # tsc -b (emits dist/ for every workspace)
 npm run build:ui  # SvelteKit build into packages/web/build (base /ui, static)
 npm run check:ui  # svelte-kit sync + svelte-check for packages/web
+npm run logo      # regenerate packages/web/static/argos-logo.svg (the UI brand mark + favicon)
 npm run local:restart # rebuild CLI + UI, copy ui/, then restart the detached local `argos serve`
 node -e "import('@thaodangspace/argos-core')"   # workspace-link check; requires a build first
 node packages/cli/dist/index.js chart --format mermaid   # the playbook DAG; no server, no SQLite
