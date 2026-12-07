@@ -216,7 +216,8 @@ Usage:
 Environment:
   ARGOS_HOME      state directory (default ~/.argos)
   ARGOS_PORT      RPC port on 127.0.0.1 (default 7676)
-  ARGOS_EXECUTOR  default substrate for argos serve (flag wins; default paseo)
+  ARGOS_EXECUTOR  default substrate for argos serve (--default-executor overrides
+                  ARGOS_EXECUTOR; with neither set, hc when registered, else paseo)
   ARGOS_PASEO_URL Paseo daemon URL (argos serve only)
   ARGOS_FAKE_PASEO=1  test-only deterministic executor (argos serve only)
 
