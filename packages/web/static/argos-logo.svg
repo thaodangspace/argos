@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="argos-logo-title">
+  <title id="argos-logo-title">Argos</title>
+  <rect width="128" height="128" rx="28" fill="#0c0a09"/>
+  <g fill="none" stroke="#fafaf9" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M64 28 L30 100"/>
+    <path d="M64 28 L98 100"/>
+    <path d="M39.44 80 L88.56 80" stroke-linecap="butt"/>
+  </g>
+  <circle cx="64" cy="65.5" r="7.5" fill="#1062cc"/>
+</svg>

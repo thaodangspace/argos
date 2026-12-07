@@ -31,6 +31,7 @@
     "test:perf": "vitest run --config vitest.perf.config.ts",
     "bench": "vitest bench --reporter=verbose packages/core/bench",
     "bench:report": "node scripts/bench-report.mjs",
+    "logo": "node --experimental-strip-types generate-argos-logo.ts",
     "typecheck": "tsc -b && npm run typecheck:tests --workspaces --if-present",
     "version:check": "node scripts/check-version.mjs",
     "version:bump": "node scripts/bump-version.mjs",
