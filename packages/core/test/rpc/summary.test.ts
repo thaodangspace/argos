@@ -100,6 +100,24 @@ describe("toGateSummary (gate age, inbox FR1)", () => {
   });
 });
 
+describe("run gate projection", () => {
+  it("only advertises actionable pending gates on live runs, retaining recorded decisions", () => {
+    const decided = { ...gate, id: "review:2" };
+    const documents = new Map([[decided.id, { status: "decided", decision: "approve" } as const]]);
+    const record = { ...settledRecord(), gates: [gate, decided] };
+    const live = toRunSummary({ taskId: "42", record: { ...record, status: "waiting" } }, documents);
+    expect(live.gates.map((item) => item.status)).toEqual(["pending", "decided"]);
+
+    for (const status of ["cancelled", "completed", "failed"] as const) {
+      const doc = { taskId: "42", record: { ...record, status } };
+      const expected = [{ gateId: "review:2", status: "decided", decision: "approve" }];
+      expect(toRunSummary(doc, documents).gates).toMatchObject(expected);
+      expect(toRunDetail(doc, undefined, documents).gates).toMatchObject(expected);
+      expect(doc.record.gates).toHaveLength(2);
+    }
+  });
+});
+
 describe("toRunDetail (step logs)", () => {
   it("carries attempts, outcome, and declared outputs per step", () => {
     const run = detail(settledRecord());
