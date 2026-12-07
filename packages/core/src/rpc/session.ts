@@ -69,8 +69,11 @@ export function createUiSession(random: SessionRandom = randomBytes): UiSession 
  * - Reads (`GET`/`HEAD`) are allowed: the cookie is HttpOnly and the response is not CORS-readable
  *   by another origin.
  * - Writes require an `Origin` that matches this request's `Host`, so a page on another loopback
- *   port cannot drive the API with the same-site cookie. A bearer-authenticated request (curl, the
- *   CLI) is not subject to this rule and keeps today's behavior.
+ *   port cannot drive the API with the same-site cookie. The scheme may be `http` or `https`: behind
+ *   an HTTPS reverse proxy that keeps the `Host` header (for example `tailscale serve`), the page
+ *   origin is `https://<host>` while argos itself listens on plain HTTP. Host and port must still
+ *   match exactly. A bearer-authenticated request (curl, the CLI) is not subject to this rule and
+ *   keeps today's behavior.
  */
 export function cookieAuthAllowed(req: IncomingMessage): boolean {
   if (req.headers["sec-fetch-site"] === "cross-site") return false;
@@ -79,5 +82,5 @@ export function cookieAuthAllowed(req: IncomingMessage): boolean {
   const host = req.headers.host;
   const origin = req.headers.origin;
   if (typeof host !== "string" || host === "" || typeof origin !== "string") return false;
-  return origin === `http://${host}`;
+  return origin === `http://${host}` || origin === `https://${host}`;
 }

@@ -258,6 +258,26 @@ describe("ui session authentication", () => {
     );
     expect(otherPort.status).toBe(401);
 
+    // Behind an HTTPS reverse proxy that keeps the Host header (tailscale serve), the page origin is
+    // https://<host>. Same host and port: allowed. Another host or port over https: refused.
+    const httpsSameHost = await raw(
+      h,
+      "/runs",
+      "POST",
+      { cookie, origin: `https://${host}`, "content-type": "application/json" },
+      "{}",
+    );
+    expect(httpsSameHost.status).toBe(400);
+
+    const httpsOtherPort = await raw(
+      h,
+      "/runs",
+      "POST",
+      { cookie, origin: "https://127.0.0.1:3000", "content-type": "application/json" },
+      "{}",
+    );
+    expect(httpsOtherPort.status).toBe(401);
+
     const missingOrigin = await raw(h, "/runs", "POST", { cookie }, "{}");
     expect(missingOrigin.status).toBe(401);
 
