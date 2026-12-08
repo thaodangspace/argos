@@ -514,8 +514,9 @@ A read-only role gets a git snapshot before launch and a comparison in `collect`
 HTTP clients of `argos serve` (except `validate`, which only reads files, and `doctor`, which also
 inspects the local home when the server is down). `POST` writes accept `clientRequestId`; the
 lookup and create share one commit, so a retried request returns the same run. `GET /events` is
-commit-driven SSE with a snapshot frame and reconnecting clients; the web UI re-fetches on
-reconnect.
+commit-driven SSE. The web UI loads the list from the snapshot on connect and reconnect, without a
+parallel `GET /runs`. If no valid snapshot arrives within five seconds, it falls back to HTTP;
+newer stream updates take precedence over an in-flight HTTP read.
 
 The substrate is selected per run (`argos run --executor`, `POST /runs {executor}`), per schedule
 (`argos schedule add|edit --executor`) or per server (`argos serve --default-executor`, which
@@ -544,8 +545,8 @@ outcome, and the run's bounded history; the list projection stays lean. Usage al
 step's `usage` aggregates its attempts and the run's `usage` aggregates every main step
 (`engine/usage.ts`), which is what `argos ls`'s COST column, `argos status`'s `usage` line, and the
 UI's run header/step rows render; after tasks are separate runs and are not counted in the
-parent. The UI holds no durable state: it opens one SSE stream per page and reconnects to the same
-`argos serve` run.
+parent. The UI holds no durable state: the dashboard, gate inbox, and run page share one SSE
+subscription.
 
 ## Web UI (`/ui`)
 

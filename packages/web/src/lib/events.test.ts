@@ -92,7 +92,6 @@ describe("subscribeEvents", () => {
     const sources: FakeSource[] = [];
     const timers: { callback: () => void; delayMs: number }[] = [];
     const statuses: string[] = [];
-    const reconnected = vi.fn();
     const subscription = subscribeEvents({
       sourceFactory: () => {
         const source = new FakeSource();
@@ -102,7 +101,6 @@ describe("subscribeEvents", () => {
       onSnapshot: () => undefined,
       onRun: () => undefined,
       onStatus: (status) => statuses.push(status),
-      onReconnect: reconnected,
       schedule: (callback, delayMs) => {
         timers.push({ callback, delayMs });
         return () => undefined;
@@ -127,7 +125,7 @@ describe("subscribeEvents", () => {
     expect(timers.length).toBe(0);
 
     sources.at(-1)?.onopen?.({});
-    expect(reconnected).toHaveBeenCalledTimes(1);
+    expect(statuses).toEqual(["open", "reconnecting", "open"]);
     expect(subscription.status).toBe("open");
 
     subscription.close();

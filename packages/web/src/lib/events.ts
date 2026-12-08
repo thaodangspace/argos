@@ -3,8 +3,7 @@
  *
  * The server sends one `snapshot` frame (a full list) and then one `run` frame per changed run.
  * Frames are payload-validated with the contract schema: a malformed frame is ignored rather than
- * killing the stream, and a reconnect asks the caller to re-read (the server may have advanced while
- * we were away).
+ * killing the stream. A replacement stream starts with a fresh snapshot.
  *
  * `EventSource` reconnects on its own with a fixed delay and no cap; we close it on error and run
  * our own capped, jittered backoff, which is why the status surface has a `reconnecting` state.
@@ -37,8 +36,6 @@ export interface SubscribeEventsOptions {
   readonly onRun: (run: RunSummary) => void;
   /** Called on every status change, not only on errors. */
   readonly onStatus?: (status: EventStatus) => void;
-  /** Called after a stream that had dropped is open again: re-read the list. */
-  readonly onReconnect?: () => void;
   readonly baseDelayMs?: number;
   readonly maxDelayMs?: number;
   readonly schedule?: (callback: () => void, delayMs: number) => () => void;
@@ -99,15 +96,22 @@ export function subscribeEvents(options: SubscribeEventsOptions): EventSubscript
 
   const connect = (): void => {
     if (closed) return;
-    const reconnected = attempts > 0;
-    const opened = factory(url);
+    let opened: EventSourceLike;
+    try {
+      opened = factory(url);
+    } catch {
+      // Construction can fail too (for example, if EventSource is unavailable).
+      drop();
+      return;
+    }
     source = opened;
     opened.onopen = () => {
+      if (source !== opened) return;
       attempts = 0;
       setStatus("open");
-      if (reconnected) options.onReconnect?.();
     };
     opened.addEventListener(SSE_SNAPSHOT_EVENT, (event) => {
+      if (source !== opened) return;
       try {
         const parsed = SnapshotSchema.safeParse(JSON.parse(event.data));
         if (parsed.success) options.onSnapshot(parsed.data.runs);
@@ -116,6 +120,7 @@ export function subscribeEvents(options: SubscribeEventsOptions): EventSubscript
       }
     });
     opened.addEventListener(SSE_RUN_EVENT, (event) => {
+      if (source !== opened) return;
       try {
         const parsed = RunSummarySchema.safeParse(JSON.parse(event.data));
         if (parsed.success) options.onRun(parsed.data);
@@ -124,7 +129,7 @@ export function subscribeEvents(options: SubscribeEventsOptions): EventSubscript
       }
     });
     opened.onerror = () => {
-      drop();
+      if (source === opened) drop();
     };
   };
 
