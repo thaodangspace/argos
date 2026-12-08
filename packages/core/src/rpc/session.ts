@@ -9,7 +9,7 @@
  * not sent cross-site (`SameSite=Strict`), and dies when the process exits.
  *
  * The cookie is not sufficient on its own for writes: {@link cookieAuthAllowed} rejects a request
- * whose `Origin` is not this server. `SameSite` compares sites, not ports, so a page on
+ * whose `Origin` does not name this server. `SameSite` compares sites, not ports, so a page on
  * `127.0.0.1:3000` would otherwise be "same-site" with `127.0.0.1:7676`; the Origin check is what
  * stops it.
  */
@@ -68,12 +68,14 @@ export function createUiSession(random: SessionRandom = randomBytes): UiSession 
  * - `cross-site` browser requests are refused outright (defense in depth over `SameSite`).
  * - Reads (`GET`/`HEAD`) are allowed: the cookie is HttpOnly and the response is not CORS-readable
  *   by another origin.
- * - Writes require an `Origin` that matches this request's `Host`, so a page on another loopback
- *   port cannot drive the API with the same-site cookie. The scheme may be `http` or `https`: behind
- *   an HTTPS reverse proxy that keeps the `Host` header (for example `tailscale serve`), the page
- *   origin is `https://<host>` while argos itself listens on plain HTTP. Host and port must still
- *   match exactly. A bearer-authenticated request (curl, the CLI) is not subject to this rule and
- *   keeps today's behavior.
+ * - Writes require an `Origin` whose host (name and port) matches this request's `Host`, so a page
+ *   on another loopback port cannot drive the API with the same-site cookie. The scheme is not
+ *   compared: a TLS terminator (`tailscale serve`, `caddy`) forwards plain HTTP to this server, so
+ *   the browser's `Origin` says `https://host:port` while the request carries `Host: host:port`.
+ *   Comparing only the host keeps the cross-port defense and does not open a cross-scheme hole: a
+ *   `SameSite=Strict` cookie is not sent from an `http` page to an `https` origin, or back.
+ * - A bearer-authenticated request (curl, the CLI) is not subject to this rule and keeps today's
+ *   behavior.
  */
 export function cookieAuthAllowed(req: IncomingMessage): boolean {
   if (req.headers["sec-fetch-site"] === "cross-site") return false;
@@ -82,5 +84,19 @@ export function cookieAuthAllowed(req: IncomingMessage): boolean {
   const host = req.headers.host;
   const origin = req.headers.origin;
   if (typeof host !== "string" || host === "" || typeof origin !== "string") return false;
-  return origin === `http://${host}` || origin === `https://${host}`;
+  return originHost(origin) === host;
+}
+
+/**
+ * The `host[:port]` part of an `Origin` header, or `undefined` when it is not an absolute URL.
+ *
+ * A sandboxed frame sends `Origin: null`, and a hand-written header may be garbage; both must fail
+ * the check, not throw.
+ */
+function originHost(origin: string): string | undefined {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return undefined;
+  }
 }

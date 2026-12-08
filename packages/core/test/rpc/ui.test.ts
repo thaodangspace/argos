@@ -235,6 +235,7 @@ describe("ui session authentication", () => {
   });
 
   it("accepts a same-origin write with the cookie and rejects another origin's", async () => {
+    // "Same origin" here means same host and port, whatever the scheme: see `cookieAuthAllowed`.
     const h = await start();
     const cookie = await sessionCookie(h);
     const host = `127.0.0.1:${String(h.server.port)}`;
@@ -258,8 +259,9 @@ describe("ui session authentication", () => {
     );
     expect(otherPort.status).toBe(401);
 
-    // Behind an HTTPS reverse proxy that keeps the Host header (tailscale serve), the page origin is
-    // https://<host>. Same host and port: allowed. Another host or port over https: refused.
+    // A TLS terminator (tailscale serve, caddy) proxies plain HTTP to this server, so the browser's
+    // Origin keeps the public scheme while Host carries only the name and port. Same host and port
+    // over https is allowed; another port is still refused because only the scheme is ignored.
     const httpsSameHost = await raw(
       h,
       "/runs",
@@ -277,6 +279,16 @@ describe("ui session authentication", () => {
       "{}",
     );
     expect(httpsOtherPort.status).toBe(401);
+
+    // A sandboxed frame sends `Origin: null`, which is not an absolute URL: refused, never thrown.
+    const sandboxedFrame = await raw(
+      h,
+      "/runs",
+      "POST",
+      { cookie, origin: "null", "content-type": "application/json" },
+      "{}",
+    );
+    expect(sandboxedFrame.status).toBe(401);
 
     const missingOrigin = await raw(h, "/runs", "POST", { cookie }, "{}");
     expect(missingOrigin.status).toBe(401);
