@@ -169,7 +169,9 @@ reference-counted `RunsStore`, with the singleton `runsHub` — `routes/+layout.
 **anchor** lease for the life of the app and renders `components/GateBadge.svelte` with
 `pendingGates(runsHub.store.runs).length`, while the list, run, and `routes/gates/+page.svelte`
 routes acquire a lease on mount and release it on teardown, so the app opens one SSE connection and
-the badge, the list, and the inbox are one value. `/ui/gates` renders
+the badge, the list, and the inbox are one value. `RunsStore` loads the list from the SSE snapshot
+on connect and reconnect. It falls back to `GET /runs` if no valid snapshot arrives within five
+seconds, and an in-flight HTTP response cannot clobber a newer snapshot or run frame. `/ui/gates` renders
 `components/GateInbox.svelte` (one `GateCard` per entry, one page-level `RunActions`, the title
 `Gates · Argos`, and a 1 s ticker that runs only while an entry exists); a `GateCard`'s
 `id`/`aria-labelledby` are `gate-<runId>-<gateId>`, because one page can hold the same `gateId` of
@@ -1455,7 +1457,7 @@ by `publicInputs`); `ScheduleDetail` adds `fires` and the 10 newest `recentRunId
 | `GET /events` | SSE: one `snapshot` then `run` per changed mirror; `: ping` heartbeat; commit-driven |
 | `GET /info`, `GET /health` | doctor data / liveness; `/info` includes `executors[]` (`{id, default, reachable, version?, capabilities, templates?}`) |
 | `GET /playbooks?cwd=` | discovery for the UI's start form: `{cwd, playbooks:[{id,file,hash,inputs,executor?,isolation?,stepCount}], errors}`; a broken playbook is a per-file `errors[]` entry; `cwd` is validated like `POST /runs` |
-| `GET /ui`, `/ui/*` | the embedded SPA (static build, `paths.base = "/ui"`): shell + assets, extension-less deep links fall back to `index.html`, a missing asset is 404, `_app/immutable/*` is immutable-cached. HTML responses set the per-process `HttpOnly; SameSite=Strict` session cookie (spec FR3); API auth accepts that cookie or the bearer token, and a cookie-authenticated write also requires `Origin` = `Host`. `GET /` redirects to `/ui/` only when the UI is present. `/ui/gates` is one of those client routes with no API route behind it: the inbox reads `GET /runs`, whose summaries already carry each run's gates |
+| `GET /ui`, `/ui/*` | the embedded SPA (static build, `paths.base = "/ui"`): shell + assets, extension-less deep links fall back to `index.html`, a missing asset is 404, `_app/immutable/*` is immutable-cached. HTML responses set the per-process `HttpOnly; SameSite=Strict` session cookie (spec FR3); API auth accepts that cookie or the bearer token, and a cookie-authenticated write also requires `Origin` = `Host`. `GET /` redirects to `/ui/` only when the UI is present. `/ui/gates` is one of those client routes with no API route behind it: the inbox reads the shared run list, whose summaries already carry each run's gates |
 
 `POST /runs` and every schedule fire share `resolveRunRequest` (`durable/run-request.ts`): `cwd`
 validation, then `loadPlaybook`, then input coercion/defaults. `POST /runs` defaults `cwd` to the
@@ -1930,7 +1932,7 @@ installed copy is still the old one.
   cannot create, pause, or remove one. It renders the same read model as the CLI, so it never shows
   agent prompts or transcripts — a step's log ends at its declared outputs, attempts, and history.
   The gate inbox (`/ui/gates`) is one oldest-first list with no filter, pagination, bulk action, or
-  snooze, and it has no API route of its own — it is a client-side join over `GET /runs`. Its order
+  snooze, and it has no API route of its own — it is a client-side join over the shared run list. Its order
   and labels are exact only against a server that projects `GateSummary.createdAt`; an older server
   falls back to `run.updatedAt` per gate, which makes the order approximate because a gated run can
   keep advancing other steps. The rail's `✕` never hides an inbox card: hiding hides list rows, not

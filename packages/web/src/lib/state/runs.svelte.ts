@@ -1,8 +1,4 @@
-/**
- * The live run list (spec FR8/FR11): a thin runes store over the pure reducers plus the SSE
- * subscription. There is no second state machine: a snapshot replaces, a run frame upserts, and a
- * reconnect re-reads.
- */
+/** The live run list: SSE supplies the full list on connect and reconnect, then sends deltas. */
 
 import type { RunSummary } from "@thaodangspace/argos-core/rpc/contracts";
 import type { PanelError } from "@thaodangspace/argos-core/view";
@@ -10,6 +6,11 @@ import type { PanelError } from "@thaodangspace/argos-core/view";
 import { toApiError, type ArgosApi } from "../api.js";
 import { subscribeEvents, type EventStatus, type EventSubscription } from "../events.js";
 import { mergeRun, replaceRuns } from "./reducers.js";
+
+export const SNAPSHOT_GRACE_MS = 5_000;
+const FALLBACK_RETRY_MS = 10_000;
+
+type SnapshotWait = { timer?: ReturnType<typeof setTimeout> };
 
 export class RunsStore {
   runs = $state<RunSummary[]>([]);
@@ -20,7 +21,8 @@ export class RunsStore {
   loaded = $state(false);
 
   #subscription: EventSubscription | undefined;
-  #api: ArgosApi | undefined;
+  #snapshotWait: SnapshotWait | undefined;
+  #pendingRead: { streamed: Map<string, RunSummary> } | undefined;
 
   applySnapshot(runs: readonly RunSummary[]): void {
     this.runs = replaceRuns(runs);
@@ -29,28 +31,78 @@ export class RunsStore {
   }
 
   applyRun(run: RunSummary): void {
+    this.#pendingRead?.streamed.set(run.id, run);
     this.runs = mergeRun(this.runs, run);
   }
 
+  /** An explicit refresh (e.g. after a mutation) still reads through HTTP. */
   async load(api: ArgosApi): Promise<void> {
+    await this.#readRuns(api);
+  }
+
+  /** False only for a current read that failed and can be retried. */
+  async #readRuns(api: ArgosApi): Promise<boolean> {
+    const pending = { streamed: new Map<string, RunSummary>() };
+    this.#pendingRead = pending;
     this.loading = true;
     try {
-      this.applySnapshot(await api.listRuns());
+      const runs = await api.listRuns();
+      if (this.#pendingRead !== pending) return true;
+      // Keep deltas that arrived in flight, while letting HTTP fill in the rest of the list.
+      if (pending.streamed.size === 0) {
+        this.applySnapshot(runs);
+      } else {
+        const merged = new Map(runs.map((run) => [run.id, run]));
+        for (const [id, run] of pending.streamed) merged.set(id, run);
+        this.applySnapshot([...merged.values()]);
+      }
+      return true;
     } catch (error) {
+      if (this.#pendingRead !== pending) return true;
       const failure = toApiError(error);
       this.error = { code: failure.code, message: failure.message };
+      return false;
     } finally {
-      this.loading = false;
+      if (this.#pendingRead === pending) this.#discardRead();
     }
   }
 
-  /** Start the list: one read, then the live stream. Idempotent. */
+  #discardRead(): void {
+    this.#pendingRead = undefined;
+    this.loading = false;
+  }
+
+  #waitForSnapshot(api: ArgosApi): void {
+    if (this.#snapshotWait !== undefined) return;
+    const wait: SnapshotWait = {};
+    this.#snapshotWait = wait;
+    const schedule = (delayMs: number): void => {
+      wait.timer = setTimeout(async () => {
+        delete wait.timer;
+        if (this.#snapshotWait !== wait) return;
+        const settled = await this.#readRuns(api);
+        // A successful fallback is enough. On failure, retry so a restarted server's HTTP 401
+        // can still trigger the normal session reload (EventSource does not expose HTTP status).
+        if (!settled && this.#snapshotWait === wait) schedule(FALLBACK_RETRY_MS);
+      }, delayMs);
+    };
+    schedule(SNAPSHOT_GRACE_MS);
+  }
+
+  #cancelSnapshotWait(): void {
+    clearTimeout(this.#snapshotWait?.timer);
+    this.#snapshotWait = undefined;
+  }
+
+  /** Start one stream; don't read over HTTP unless its snapshot fails to arrive. Idempotent. */
   start(api: ArgosApi): void {
     if (this.#subscription !== undefined) return;
-    this.#api = api;
-    void this.load(api);
+    this.status = "connecting";
+    this.#waitForSnapshot(api);
     this.#subscription = subscribeEvents({
       onSnapshot: (runs) => {
+        this.#cancelSnapshotWait();
+        this.#discardRead();
         this.applySnapshot(runs);
       },
       onRun: (run) => {
@@ -58,14 +110,14 @@ export class RunsStore {
       },
       onStatus: (status) => {
         this.status = status;
-      },
-      onReconnect: () => {
-        if (this.#api !== undefined) void this.load(this.#api);
+        if (status === "reconnecting") this.#waitForSnapshot(api);
       },
     });
   }
 
   stop(): void {
+    this.#cancelSnapshotWait();
+    this.#discardRead();
     this.#subscription?.close();
     this.#subscription = undefined;
   }
