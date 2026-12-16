@@ -1,0 +1,969 @@
+{
+  "schemaVersion": 1,
+  "kind": "argos.coordination.pilot-fixture",
+  "synthetic": true,
+  "redaction": "All identifiers (repo-alpha, synthetic PR 101/102/103, heads h1/h2, dispatch IDs, paths and timestamps) are synthetic. No production PR metadata, credentials, prompts, transcripts, diffs, raw API responses, or personal identifiers are present.",
+  "notes": [
+    "Phase 0 pilot fixture for spec 03 / ADR 02 P0: inspect -> verify, goal checks_verified.",
+    "policyHash is sha256 of canonical JSON of policy (sorted object keys, no whitespace, UTF-8).",
+    "Timestamps are epoch milliseconds (Argos clock convention); BASE = 2026-01-01T00:00:00Z = 1767225600000.",
+    "Scenario snapshots are self-contained: evaluate(scenario.item, scenario.stage, snapshot built from policy/resourceAliases/evidence/claims/operations selected by the scenario IDs, scenario.now).",
+    "expected.reasons is illustrative of the FR3 stable reason shape; evaluation must sort reasons deterministically."
+  ],
+  "policy": {
+    "id": "pilot-pr-check-v1",
+    "namespace": "synthetic",
+    "repo": "repo-alpha",
+    "cwd": "/srv/repo-alpha",
+    "stages": [
+      {
+        "id": "inspect",
+        "playbook": "inspect-pr",
+        "provides": ["inspection_ok"],
+        "requires": [],
+        "resources": ["repo:repo-alpha"]
+      },
+      {
+        "id": "verify",
+        "playbook": "verify-pr",
+        "provides": ["checks_verified"],
+        "requires": ["inspection_ok"],
+        "resources": ["repo:repo-alpha"]
+      }
+    ],
+    "goal": "checks_verified"
+  },
+  "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+  "resourceAliases": {
+    "repo:repo-alpha": [
+      "checkout:repo-alpha",
+      "checkout:va/repo-alpha",
+      "playbook:inspect-pr",
+      "playbook:verify-pr",
+      "playbook:va-merge-loop-engine",
+      "writer:va-dev-sync:checkout:va/repo-alpha",
+      "path:/srv/repo-alpha"
+    ],
+    "pr:repo-alpha:101": [
+      "bitbucket:pullrequest:repo-alpha:101",
+      "item:item-a"
+    ],
+    "pr:repo-alpha:102": [
+      "bitbucket:pullrequest:repo-alpha:102",
+      "item:item-b"
+    ],
+    "pr:repo-alpha:103": [
+      "bitbucket:pullrequest:repo-alpha:103",
+      "item:item-c"
+    ],
+    "state:va-bot-fix:current.json": [
+      "path:$HOME/.local/state/va-bot-fix/current.json"
+    ],
+    "state:va-impl:current.json": [
+      "path:$HOME/.local/state/va-impl/current.json"
+    ],
+    "state:va-merge-loop:human:repo-alpha": [
+      "path:$HOME/.local/state/va-merge-loop/human-repo-alpha.json"
+    ],
+    "state:va-dev-sync:lock": [
+      "path:$HOME/.local/state/va-dev-sync/lock"
+    ],
+    "state:workspace:reports": [
+      "path:$HOME/code/workspace/reports/va-bot-fix/ledger.json",
+      "path:$HOME/code/workspace/reports/va-impl/ledger.json"
+    ],
+    "pin:repo-dependent:ci/repo-alpha-ref": [
+      "file:repo-dependent:ci/repo-alpha-ref",
+      "commit-target:repo-alpha"
+    ]
+  },
+  "dependencyFact": {
+    "fact": "merged",
+    "source": "external-adapter:bitbucket-merge-readback",
+    "notSatisfiedBy": ["checks_verified", "done"],
+    "requirement": "verified on the target item's current revision and epoch, from the target PR's service state; a stage goal or run status is not a merge fact"
+  },
+  "headHistory": [
+    {
+      "itemId": "item-b",
+      "revision": "rev-b-1",
+      "head": "h1",
+      "epoch": 1,
+      "observedAt": 1767225600000,
+      "note": "initial head H1"
+    },
+    {
+      "itemId": "item-b",
+      "revision": "rev-b-2",
+      "head": "h2",
+      "epoch": 2,
+      "observedAt": 1767226320000,
+      "note": "head changes H1 -> H2; old epoch 1 evidence is stale"
+    },
+    {
+      "itemId": "item-b",
+      "revision": "rev-b-3",
+      "head": "h1",
+      "epoch": 3,
+      "observedAt": 1767226800000,
+      "note": "head returns H1 -> H2 -> H1 as a new revision and epoch; epoch 1 evidence for H1 must not be restored"
+    },
+    {
+      "itemId": "item-b",
+      "revision": "rev-b-3",
+      "head": "h1",
+      "epoch": 4,
+      "observedAt": 1767227400000,
+      "note": "CI revocation invalidated the verification round; epoch increments without a head change"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "ev-a-inspect",
+      "itemId": "item-a",
+      "epoch": 1,
+      "revision": "rev-a-1",
+      "fact": "inspection_ok",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-a-inspect-1",
+      "observationId": "obs-a-inspect",
+      "observedAt": 1767225900000,
+      "reference": { "type": "step-result", "dispatchId": "dispatch-a-inspect-1" }
+    },
+    {
+      "id": "ev-a-checks",
+      "itemId": "item-a",
+      "epoch": 1,
+      "revision": "rev-a-1",
+      "fact": "checks_verified",
+      "producer": "stage:verify",
+      "dispatchId": "dispatch-a-verify-1",
+      "observationId": "obs-a-verify",
+      "observedAt": 1767226200000,
+      "reference": { "type": "step-result", "dispatchId": "dispatch-a-verify-1" }
+    },
+    {
+      "id": "ev-a-merged",
+      "itemId": "item-a",
+      "epoch": 1,
+      "revision": "rev-a-1",
+      "fact": "merged",
+      "producer": "external-adapter:bitbucket-merge-readback",
+      "observationId": "obs-a-merged",
+      "observedAt": 1767228000000,
+      "reference": { "type": "external-readback", "target": "pr:repo-alpha:101", "verifiedRevision": "rev-a-1" }
+    },
+    {
+      "id": "ev-b-inspect-r1",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-b-1",
+      "fact": "inspection_ok",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-b-inspect-1",
+      "observationId": "obs-b-inspect-r1",
+      "observedAt": 1767225780000,
+      "reference": { "type": "step-result", "dispatchId": "dispatch-b-inspect-1" }
+    },
+    {
+      "id": "ev-b-ci-approved-r1",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-b-1",
+      "fact": "ci_approved",
+      "producer": "external-adapter:ci-readback",
+      "observationId": "obs-b-ci-approve-r1",
+      "observedAt": 1767225840000,
+      "expiresAt": 1767229200000,
+      "invalidatedByObservationId": "obs-b-ci-revoke-1",
+      "reference": { "type": "ci-state", "build": "synthetic-build-1" }
+    },
+    {
+      "id": "ev-b-checks-r1",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-b-1",
+      "fact": "checks_verified",
+      "producer": "stage:verify",
+      "dispatchId": "dispatch-b-verify-1",
+      "observationId": "obs-b-verify-r1",
+      "observedAt": 1767226020000,
+      "derivedFrom": ["ev-b-ci-approved-r1"],
+      "invalidatedByObservationId": "obs-b-ci-revoke-1",
+      "reference": { "type": "step-result", "dispatchId": "dispatch-b-verify-1" }
+    },
+    {
+      "id": "ev-b-inspect-r2",
+      "itemId": "item-b",
+      "epoch": 2,
+      "revision": "rev-b-2",
+      "fact": "inspection_ok",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-b-inspect-2",
+      "observationId": "obs-b-inspect-r2",
+      "observedAt": 1767226440000,
+      "reference": { "type": "step-result", "dispatchId": "dispatch-b-inspect-2" }
+    },
+    {
+      "id": "ev-b-checks-r2",
+      "itemId": "item-b",
+      "epoch": 2,
+      "revision": "rev-b-2",
+      "fact": "checks_verified",
+      "producer": "stage:verify",
+      "dispatchId": "dispatch-b-verify-2",
+      "observationId": "obs-b-verify-r2",
+      "observedAt": 1767226620000,
+      "reference": { "type": "step-result", "dispatchId": "dispatch-b-verify-2" }
+    },
+    {
+      "id": "ev-b-inspect-r3",
+      "itemId": "item-b",
+      "epoch": 3,
+      "revision": "rev-b-3",
+      "fact": "inspection_ok",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-b-inspect-3",
+      "observationId": "obs-b-inspect-r3",
+      "observedAt": 1767226920000,
+      "reference": { "type": "step-result", "dispatchId": "dispatch-b-inspect-3" }
+    },
+    {
+      "id": "ev-b-ci-approved-r3",
+      "itemId": "item-b",
+      "epoch": 3,
+      "revision": "rev-b-3",
+      "fact": "ci_approved",
+      "producer": "external-adapter:ci-readback",
+      "observationId": "obs-b-ci-approve-r3",
+      "observedAt": 1767226980000,
+      "expiresAt": 1767230400000,
+      "invalidatedByObservationId": "obs-b-ci-revoke-2",
+      "reference": { "type": "ci-state", "build": "synthetic-build-3" }
+    },
+    {
+      "id": "ev-b-checks-r3",
+      "itemId": "item-b",
+      "epoch": 3,
+      "revision": "rev-b-3",
+      "fact": "checks_verified",
+      "producer": "stage:verify",
+      "dispatchId": "dispatch-b-verify-3",
+      "observationId": "obs-b-verify-r3",
+      "observedAt": 1767227040000,
+      "derivedFrom": ["ev-b-ci-approved-r3"],
+      "invalidatedByObservationId": "obs-b-ci-revoke-2",
+      "reference": { "type": "step-result", "dispatchId": "dispatch-b-verify-3" }
+    }
+  ],
+  "observations": [
+    {
+      "id": "obs-a-inspect",
+      "itemId": "item-a",
+      "epoch": 1,
+      "revision": "rev-a-1",
+      "head": "a1",
+      "kind": "evidence_result",
+      "fact": "inspection_ok",
+      "outcome": "verified",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-a-inspect-1",
+      "observedAt": 1767225900000,
+      "evidenceIds": ["ev-a-inspect"]
+    },
+    {
+      "id": "obs-a-verify",
+      "itemId": "item-a",
+      "epoch": 1,
+      "revision": "rev-a-1",
+      "head": "a1",
+      "kind": "evidence_result",
+      "fact": "checks_verified",
+      "outcome": "verified",
+      "producer": "stage:verify",
+      "dispatchId": "dispatch-a-verify-1",
+      "observedAt": 1767226200000,
+      "evidenceIds": ["ev-a-checks"]
+    },
+    {
+      "id": "obs-a-merged",
+      "itemId": "item-a",
+      "epoch": 1,
+      "revision": "rev-a-1",
+      "head": "a1",
+      "kind": "external_observation",
+      "fact": "merged",
+      "outcome": "verified",
+      "producer": "external-adapter:bitbucket-merge-readback",
+      "observedAt": 1767228000000,
+      "evidenceIds": ["ev-a-merged"]
+    },
+    {
+      "id": "obs-b-inspect-r1",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-b-1",
+      "head": "h1",
+      "kind": "evidence_result",
+      "fact": "inspection_ok",
+      "outcome": "verified",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-b-inspect-1",
+      "observedAt": 1767225780000,
+      "evidenceIds": ["ev-b-inspect-r1"]
+    },
+    {
+      "id": "obs-b-ci-approve-r1",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-b-1",
+      "head": "h1",
+      "kind": "external_observation",
+      "fact": "ci_approved",
+      "outcome": "verified",
+      "producer": "external-adapter:ci-readback",
+      "observedAt": 1767225840000,
+      "evidenceIds": ["ev-b-ci-approved-r1"]
+    },
+    {
+      "id": "obs-b-verify-r1",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-b-1",
+      "head": "h1",
+      "kind": "evidence_result",
+      "fact": "checks_verified",
+      "outcome": "verified",
+      "producer": "stage:verify",
+      "dispatchId": "dispatch-b-verify-1",
+      "observedAt": 1767226020000,
+      "evidenceIds": ["ev-b-checks-r1"]
+    },
+    {
+      "id": "obs-b-ci-revoke-1",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-b-1",
+      "head": "h1",
+      "kind": "negative_observation",
+      "fact": "ci_approved",
+      "outcome": "revoked",
+      "producer": "external-adapter:ci-readback",
+      "observedAt": 1767226200000,
+      "invalidatesEvidenceIds": ["ev-b-ci-approved-r1", "ev-b-checks-r1"],
+      "note": "negative observation revokes volatile CI evidence and invalidates derived checks_verified; prior evidence cannot reopen a stage"
+    },
+    {
+      "id": "obs-b-head-h2",
+      "itemId": "item-b",
+      "epoch": 2,
+      "revision": "rev-b-2",
+      "head": "h2",
+      "kind": "head_changed",
+      "outcome": "applied",
+      "observedAt": 1767226320000,
+      "note": "H1 -> H2 creates revision rev-b-2 and epoch 2; epoch 1 evidence is stale"
+    },
+    {
+      "id": "obs-b-inspect-r2",
+      "itemId": "item-b",
+      "epoch": 2,
+      "revision": "rev-b-2",
+      "head": "h2",
+      "kind": "evidence_result",
+      "fact": "inspection_ok",
+      "outcome": "verified",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-b-inspect-2",
+      "observedAt": 1767226440000,
+      "evidenceIds": ["ev-b-inspect-r2"]
+    },
+    {
+      "id": "obs-b-verify-r2",
+      "itemId": "item-b",
+      "epoch": 2,
+      "revision": "rev-b-2",
+      "head": "h2",
+      "kind": "evidence_result",
+      "fact": "checks_verified",
+      "outcome": "verified",
+      "producer": "stage:verify",
+      "dispatchId": "dispatch-b-verify-2",
+      "observedAt": 1767226620000,
+      "evidenceIds": ["ev-b-checks-r2"]
+    },
+    {
+      "id": "obs-b-head-h1-return",
+      "itemId": "item-b",
+      "epoch": 3,
+      "revision": "rev-b-3",
+      "head": "h1",
+      "kind": "head_changed",
+      "outcome": "applied",
+      "observedAt": 1767226800000,
+      "note": "H2 -> H1 returns the same commit hash as H1, but as a new revision and epoch; A -> B -> A must not restore old evidence"
+    },
+    {
+      "id": "obs-b-inspect-r3",
+      "itemId": "item-b",
+      "epoch": 3,
+      "revision": "rev-b-3",
+      "head": "h1",
+      "kind": "evidence_result",
+      "fact": "inspection_ok",
+      "outcome": "verified",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-b-inspect-3",
+      "observedAt": 1767226920000,
+      "evidenceIds": ["ev-b-inspect-r3"]
+    },
+    {
+      "id": "obs-b-ci-approve-r3",
+      "itemId": "item-b",
+      "epoch": 3,
+      "revision": "rev-b-3",
+      "head": "h1",
+      "kind": "external_observation",
+      "fact": "ci_approved",
+      "outcome": "verified",
+      "producer": "external-adapter:ci-readback",
+      "observedAt": 1767226980000,
+      "evidenceIds": ["ev-b-ci-approved-r3"]
+    },
+    {
+      "id": "obs-b-verify-r3",
+      "itemId": "item-b",
+      "epoch": 3,
+      "revision": "rev-b-3",
+      "head": "h1",
+      "kind": "evidence_result",
+      "fact": "checks_verified",
+      "outcome": "verified",
+      "producer": "stage:verify",
+      "dispatchId": "dispatch-b-verify-3",
+      "observedAt": 1767227040000,
+      "evidenceIds": ["ev-b-checks-r3"]
+    },
+    {
+      "id": "obs-b-ci-revoke-2",
+      "itemId": "item-b",
+      "epoch": 3,
+      "revision": "rev-b-3",
+      "head": "h1",
+      "kind": "negative_observation",
+      "fact": "ci_approved",
+      "outcome": "revoked",
+      "producer": "external-adapter:ci-readback",
+      "observedAt": 1767227400000,
+      "invalidatesEvidenceIds": ["ev-b-ci-approved-r3", "ev-b-checks-r3"],
+      "epochBump": 4,
+      "note": "CI revoked while head unchanged: derived checks_verified is invalidated and epoch increments to 4 for re-verification"
+    },
+    {
+      "id": "obs-api-error",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-b-1",
+      "head": "h1",
+      "kind": "api_error",
+      "outcome": "unknown",
+      "errorCode": "external_api_unavailable",
+      "observedAt": 1767226500000,
+      "note": "API error is neither success nor evidence the PR disappeared; operation stays unknown for reconciliation"
+    }
+  ],
+  "operations": [
+    {
+      "id": "op-a-inspect-1",
+      "operationKey": {
+        "itemId": "item-a",
+        "revision": "rev-a-1",
+        "action": "inspect",
+        "target": "pr:repo-alpha:101"
+      },
+      "status": "confirmed",
+      "at": 1767225900000,
+      "evidenceId": "ev-a-inspect"
+    },
+    {
+      "id": "op-a-verify-1",
+      "operationKey": {
+        "itemId": "item-a",
+        "revision": "rev-a-1",
+        "action": "verify",
+        "target": "pr:repo-alpha:101"
+      },
+      "status": "confirmed",
+      "at": 1767226200000,
+      "evidenceId": "ev-a-checks"
+    },
+    {
+      "id": "op-a-merge-1",
+      "operationKey": {
+        "itemId": "item-a",
+        "revision": "rev-a-1",
+        "action": "merge-readback",
+        "target": "pr:repo-alpha:101"
+      },
+      "status": "confirmed",
+      "at": 1767228000000,
+      "evidenceId": "ev-a-merged"
+    },
+    {
+      "id": "op-b-comment-unknown",
+      "operationKey": {
+        "itemId": "item-b",
+        "revision": "rev-b-1",
+        "action": "comment",
+        "target": "pr:repo-alpha:102"
+      },
+      "status": "unknown",
+      "at": 1767226500000,
+      "observationId": "obs-api-error",
+      "errorCode": "external_api_unavailable",
+      "note": "intent persisted; response lost; reconcile target before any retry, never treat as confirmed"
+    }
+  ],
+  "claims": [
+    {
+      "id": "claim-a-held",
+      "resourceKey": "repo:repo-alpha",
+      "aliasesUsed": ["checkout:va/repo-alpha", "playbook:inspect-pr"],
+      "ownerDispatchId": "dispatch-a-inspect-1",
+      "status": "held",
+      "itemId": "item-a",
+      "stageId": "inspect",
+      "epoch": 1,
+      "acquiredAt": 1767225700000
+    },
+    {
+      "id": "claim-b-quarantine",
+      "resourceKey": "repo:repo-alpha",
+      "aliasesUsed": ["checkout:va/repo-alpha"],
+      "ownerDispatchId": "dispatch-b-verify-1",
+      "status": "quarantined",
+      "itemId": "item-b",
+      "stageId": "verify",
+      "epoch": 1,
+      "quarantinedAt": 1767226500000,
+      "reason": "writer_unknown"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "A_waiting_human",
+      "description": "A is blocked by an item-scoped human_required blocker; verify cannot start. B is independent and eligible in its own scenario; C remains blocked until A has a verified merged fact.",
+      "stage": "verify",
+      "now": 1767226200000,
+      "item": {
+        "id": "item-a",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:101",
+        "revision": "rev-a-1",
+        "head": "a1",
+        "epoch": 1,
+        "version": 4,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "blocked",
+        "blockers": [
+          {
+            "code": "human_required",
+            "scope": "item",
+            "itemId": "item-a",
+            "reasonKey": "approve:#101@h1abc123456"
+          }
+        ],
+        "dependencies": []
+      },
+      "activeEvidenceIds": ["ev-a-inspect"],
+      "activeClaimIds": [],
+      "activeOperationIds": ["op-a-inspect-1"],
+      "expected": {
+        "eligible": false,
+        "observedVersion": 4,
+        "epoch": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": [
+          {
+            "code": "human_required",
+            "itemId": "item-a",
+            "reasonKey": "approve:#101@h1abc123456"
+          }
+        ]
+      }
+    },
+    {
+      "id": "B_independent_eligible",
+      "description": "B has its own current inspection_ok and its resource is free. An item-scoped human_required blocker on A does not block B; it must be considered in the same cycle when capacity is available.",
+      "stage": "verify",
+      "now": 1767226080000,
+      "item": {
+        "id": "item-b",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:102",
+        "revision": "rev-b-1",
+        "head": "h1",
+        "epoch": 1,
+        "version": 2,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "ready",
+        "blockers": [],
+        "dependencies": []
+      },
+      "activeEvidenceIds": ["ev-b-inspect-r1", "ev-b-ci-approved-r1"],
+      "activeClaimIds": [],
+      "activeOperationIds": [],
+      "expected": {
+        "eligible": true,
+        "observedVersion": 2,
+        "epoch": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": []
+      }
+    },
+    {
+      "id": "C_needs_A_merge",
+      "description": "C depends on A being verified as merged on the target PR. A checks_verified evidence is present, but checks_verified and done are explicitly not merged.",
+      "stage": "inspect",
+      "now": 1767226300000,
+      "item": {
+        "id": "item-c",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:103",
+        "revision": "rev-c-1",
+        "head": "c1",
+        "epoch": 1,
+        "version": 2,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "blocked",
+        "blockers": [
+          {
+            "code": "dependency_unmet",
+            "scope": "item",
+            "itemId": "item-a",
+            "fact": "merged"
+          }
+        ],
+        "dependencies": [
+          {
+            "itemId": "item-a",
+            "fact": "merged",
+            "producer": "external-adapter:bitbucket-merge-readback",
+            "onRevision": "current",
+            "onEpoch": "current"
+          }
+        ]
+      },
+      "activeEvidenceIds": ["ev-a-checks"],
+      "activeClaimIds": [],
+      "activeOperationIds": ["op-a-inspect-1", "op-a-verify-1"],
+      "expected": {
+        "eligible": false,
+        "observedVersion": 2,
+        "epoch": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": [
+          {
+            "code": "dependency_unmet",
+            "itemId": "item-a",
+            "fact": "merged"
+          }
+        ]
+      }
+    },
+    {
+      "id": "C_after_A_merged",
+      "description": "C opens only after the external adapter verifies merged on A's current revision and epoch. checks_verified alone remains insufficient.",
+      "stage": "inspect",
+      "now": 1767228200000,
+      "item": {
+        "id": "item-c",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:103",
+        "revision": "rev-c-1",
+        "head": "c1",
+        "epoch": 1,
+        "version": 3,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "ready",
+        "blockers": [],
+        "dependencies": [
+          {
+            "itemId": "item-a",
+            "fact": "merged",
+            "producer": "external-adapter:bitbucket-merge-readback",
+            "onRevision": "current",
+            "onEpoch": "current"
+          }
+        ]
+      },
+      "activeEvidenceIds": ["ev-a-checks", "ev-a-merged"],
+      "activeClaimIds": [],
+      "activeOperationIds": ["op-a-verify-1", "op-a-merge-1"],
+      "expected": {
+        "eligible": true,
+        "observedVersion": 3,
+        "epoch": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": []
+      }
+    },
+    {
+      "id": "checkout_contention",
+      "description": "Two PRs/stages share the same checkout. The first dispatch holds every resource; the second dispatch is refused resource_busy and creates no task and no partial lock. A held claims stays the only claim on the resource.",
+      "stage": "verify",
+      "now": 1767226100000,
+      "item": {
+        "id": "item-b",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:102",
+        "revision": "rev-b-1",
+        "head": "h1",
+        "epoch": 1,
+        "version": 2,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "ready",
+        "blockers": [],
+        "dependencies": []
+      },
+      "activeEvidenceIds": ["ev-b-inspect-r1"],
+      "activeClaimIds": ["claim-a-held"],
+      "activeOperationIds": [],
+      "attemptedDispatchId": "dispatch-b-verify-1",
+      "expected": {
+        "eligible": false,
+        "observedVersion": 2,
+        "epoch": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": [
+          {
+            "code": "resource_busy",
+            "resource": "repo:repo-alpha",
+            "ownerDispatchId": "dispatch-a-inspect-1"
+          }
+        ],
+        "claimsAfter": ["claim-a-held"],
+        "tasksCreated": 0
+      }
+    },
+    {
+      "id": "head_H1_H2_H1_stale",
+      "description": "Head changed H1 -> H2 -> H1. Current item is rev-b-3 at epoch 3 with head h1; epoch 1/2 evidence (including the old H1 inspection_ok) is stale and cannot open the stage.",
+      "stage": "verify",
+      "now": 1767226860000,
+      "item": {
+        "id": "item-b",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:102",
+        "revision": "rev-b-3",
+        "head": "h1",
+        "epoch": 3,
+        "version": 6,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "ready",
+        "blockers": [],
+        "dependencies": []
+      },
+      "activeEvidenceIds": [
+        "ev-b-inspect-r1",
+        "ev-b-checks-r1",
+        "ev-b-inspect-r2",
+        "ev-b-checks-r2"
+      ],
+      "activeClaimIds": [],
+      "activeOperationIds": [],
+      "expected": {
+        "eligible": false,
+        "observedVersion": 6,
+        "epoch": 3,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": [
+          {
+            "code": "stale_evidence",
+            "fact": "inspection_ok"
+          }
+        ],
+        "ignoredEvidenceIds": [
+          "ev-b-inspect-r1",
+          "ev-b-checks-r1",
+          "ev-b-inspect-r2",
+          "ev-b-checks-r2"
+        ]
+      }
+    },
+    {
+      "id": "ci_revoked",
+      "description": "CI was revoked on rev-b-3 without a head change. The negative observation invalidates derived checks_verified and bumps the item to epoch 4; epoch 3 evidence (including inspection_ok) is stale and the stage cannot pass.",
+      "stage": "verify",
+      "now": 1767227460000,
+      "item": {
+        "id": "item-b",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:102",
+        "revision": "rev-b-3",
+        "head": "h1",
+        "epoch": 4,
+        "version": 8,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "ready",
+        "blockers": [],
+        "dependencies": []
+      },
+      "activeEvidenceIds": [
+        "ev-b-inspect-r3",
+        "ev-b-ci-approved-r3",
+        "ev-b-checks-r3"
+      ],
+      "activeClaimIds": [],
+      "activeOperationIds": [],
+      "expected": {
+        "eligible": false,
+        "observedVersion": 8,
+        "epoch": 4,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": [
+          {
+            "code": "stale_evidence",
+            "fact": "checks_verified"
+          },
+          {
+            "code": "stale_evidence",
+            "fact": "inspection_ok"
+          }
+        ],
+        "revokedEvidenceIds": ["ev-b-ci-approved-r3", "ev-b-checks-r3"]
+      }
+    },
+    {
+      "id": "api_failure",
+      "description": "An API error leaves an operation unknown and quarantines the resource. It produces no evidence, does not mark the PR missing, does not mark the goal done, and blocks new dispatch with writer_unknown/resource_busy until reconciled.",
+      "stage": "inspect",
+      "now": 1767226500000,
+      "item": {
+        "id": "item-b",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:102",
+        "revision": "rev-b-1",
+        "head": "h1",
+        "epoch": 1,
+        "version": 2,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "ready",
+        "blockers": [],
+        "dependencies": []
+      },
+      "activeEvidenceIds": [],
+      "activeClaimIds": ["claim-b-quarantine"],
+      "activeOperationIds": ["op-b-comment-unknown"],
+      "expected": {
+        "eligible": false,
+        "observedVersion": 2,
+        "epoch": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": [
+          {
+            "code": "resource_busy",
+            "resource": "repo:repo-alpha",
+            "ownerDispatchId": "dispatch-b-verify-1"
+          },
+          {
+            "code": "writer_unknown",
+            "resource": "repo:repo-alpha",
+            "claimId": "claim-b-quarantine"
+          }
+        ],
+        "apiFailureDoesNot": [
+          "produce_evidence",
+          "mark_pr_missing",
+          "mark_goal_done"
+        ]
+      }
+    },
+    {
+      "id": "inspect_then_verify_goal",
+      "description": "The pilot policy reaches goal checks_verified via inspect -> verify without claiming merged. Reaching the goal verifies checks only and does not satisfy a merge dependency.",
+      "stage": "inspect",
+      "now": 1767225700000,
+      "item": {
+        "id": "item-b",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:102",
+        "revision": "rev-b-1",
+        "head": "h1",
+        "epoch": 1,
+        "version": 2,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "ready",
+        "blockers": [],
+        "dependencies": []
+      },
+      "activeEvidenceIds": [],
+      "activeClaimIds": [],
+      "activeOperationIds": [],
+      "expected": {
+        "eligible": true,
+        "observedVersion": 2,
+        "epoch": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": []
+      },
+      "sequence": [
+        {
+          "stage": "inspect",
+          "now": 1767225700000,
+          "activeEvidenceIds": [],
+          "eligible": true,
+          "reasons": []
+        },
+        {
+          "stage": "verify",
+          "now": 1767225800000,
+          "activeEvidenceIds": ["ev-b-inspect-r1"],
+          "eligible": true,
+          "reasons": []
+        },
+        {
+          "goal": "checks_verified",
+          "now": 1767226040000,
+          "activeEvidenceIds": ["ev-b-inspect-r1", "ev-b-checks-r1"],
+          "goalSatisfied": true,
+          "mergedFact": false
+        }
+      ]
+    },
+    {
+      "id": "cross_subject_evidence",
+      "description": "An inspection_ok fact from a different item (item-b) must not open item-a's verify stage even with otherwise matching playbook.",
+      "stage": "verify",
+      "now": 1767226100000,
+      "item": {
+        "id": "item-a",
+        "namespace": "synthetic",
+        "externalKey": "synthetic:repo-alpha:pr:101",
+        "revision": "rev-a-1",
+        "head": "a1",
+        "epoch": 1,
+        "version": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "state": "ready",
+        "blockers": [],
+        "dependencies": []
+      },
+      "activeEvidenceIds": ["ev-b-inspect-r1"],
+      "activeClaimIds": [],
+      "activeOperationIds": [],
+      "expected": {
+        "eligible": false,
+        "observedVersion": 1,
+        "epoch": 1,
+        "policyHash": "e6c6977b9515659a89f8a5edd65761bd4a699e3793e35bac5f84dbac84d23eda",
+        "reasons": [
+          {
+            "code": "missing_evidence",
+            "fact": "inspection_ok"
+          }
+        ]
+      }
+    }
+  ]
+}
