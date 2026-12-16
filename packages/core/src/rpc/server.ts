@@ -49,6 +49,14 @@ import {
   GcWorktreesRequestSchema,
   GcWorktreesResponseSchema,
   DecideGateRequestSchema,
+  InboxListResponseSchema,
+  ItemDetailSchema,
+  ItemExplainResponseSchema,
+  ItemHistoryResponseSchema,
+  ItemListQuerySchema,
+  ItemListResponseSchema,
+  ItemRecheckRequestSchema,
+  ItemRecheckResponseSchema,
   DEFAULT_ARGOS_PORT,
   GateDecisionResponseSchema,
   ForkRequestSchema,
@@ -91,6 +99,13 @@ import {
   toScheduleSummary,
   type GateDocumentView,
 } from "./summary.js";
+import {
+  toInboxEntryView,
+  toItemDetail,
+  toItemExplain,
+  toItemHistory,
+  toItemRecheck,
+} from "./items.js";
 import { cookieAuthAllowed, createUiSession } from "./session.js";
 import {
   listPlaybooks,
@@ -842,6 +857,103 @@ export async function createRpcServer(options: CreateRpcServerOptions): Promise<
       // 404 answered by that guard, so `/schedules/...` must be claimed here.
       if (segments[0] === "schedules") {
         await handleSchedules(req, res, segments, extra);
+        return;
+      }
+
+      // Coordination inbox (spec 03 Phase 3 FR6). Before `/runs` like `/schedules`.
+      if (segments.length === 1 && segments[0] === "inbox") {
+        if (req.method !== "GET") {
+          sendJson(res, 405, { error: { code: "method_not_allowed", message: "GET only" } }, extra);
+          return;
+        }
+        const entries = await options.host.listInbox();
+        sendJson(
+          res,
+          200,
+          InboxListResponseSchema.parse({ entries: entries.map(toInboxEntryView) }),
+          extra,
+        );
+        return;
+      }
+
+      // Coordination items (spec 03 Phase 3 FR6). Read-only except `recheck`, which asks for a fresh
+      // read with CAS and writes no evidence/approval; there is deliberately no fact-write route.
+      if (segments[0] === "items") {
+        if (segments.length === 1) {
+          if (req.method !== "GET") {
+            sendJson(res, 405, { error: { code: "method_not_allowed", message: "GET only" } }, extra);
+            return;
+          }
+          for (const key of url.searchParams.keys()) {
+            if (key !== "state") {
+              throw new ArgosError("invalid_request", `unknown query parameter ${JSON.stringify(key)}`);
+            }
+          }
+          const rawState = url.searchParams.get("state");
+          const parsedQuery = ItemListQuerySchema.safeParse(
+            rawState === null ? {} : { state: rawState },
+          );
+          if (!parsedQuery.success) {
+            throw new ArgosError("invalid_request", "invalid item state filter");
+          }
+          const items = await options.host.listItems(parsedQuery.data);
+          sendJson(res, 200, ItemListResponseSchema.parse({ items }), extra);
+          return;
+        }
+        const itemId = decodeURIComponent(segments[1] ?? "");
+        if (itemId === "") {
+          sendJson(res, 404, { error: { code: "not_found", message: "missing item id" } }, extra);
+          return;
+        }
+        if (segments.length === 2) {
+          if (req.method !== "GET") {
+            sendJson(res, 405, { error: { code: "method_not_allowed", message: "GET only" } }, extra);
+            return;
+          }
+          const detail = await options.host.getItemDetail(itemId);
+          if (detail === undefined) {
+            throw new ArgosError("item_unknown", `unknown coordination item ${JSON.stringify(itemId)}`);
+          }
+          sendJson(res, 200, ItemDetailSchema.parse(toItemDetail(detail)), extra);
+          return;
+        }
+        if (segments.length === 3 && segments[2] === "history") {
+          if (req.method !== "GET") {
+            sendJson(res, 405, { error: { code: "method_not_allowed", message: "GET only" } }, extra);
+            return;
+          }
+          const history = await options.host.getItemHistory(itemId);
+          if (history === undefined) {
+            throw new ArgosError("item_unknown", `unknown coordination item ${JSON.stringify(itemId)}`);
+          }
+          sendJson(res, 200, ItemHistoryResponseSchema.parse(toItemHistory(history)), extra);
+          return;
+        }
+        if (segments.length === 3 && segments[2] === "recheck") {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { error: { code: "method_not_allowed", message: "POST only" } }, extra);
+            return;
+          }
+          const body = ItemRecheckRequestSchema.parse(await readJson(req, maxBodyBytes));
+          const result = await options.host.recheckItem(itemId, body);
+          sendJson(res, 200, ItemRecheckResponseSchema.parse(toItemRecheck(result)), extra);
+          return;
+        }
+        if (segments.length === 5 && segments[2] === "stages" && segments[4] === "explain") {
+          if (req.method !== "GET") {
+            sendJson(res, 405, { error: { code: "method_not_allowed", message: "GET only" } }, extra);
+            return;
+          }
+          const stageId = decodeURIComponent(segments[3] ?? "");
+          if (stageId === "") {
+            sendJson(res, 404, { error: { code: "not_found", message: "missing stage id" } }, extra);
+            return;
+          }
+          const evaluation = await options.host.explainItemStage(itemId, stageId);
+          sendJson(res, 200, ItemExplainResponseSchema.parse(toItemExplain(evaluation)), extra);
+          return;
+        }
+        sendJson(res, 404, { error: { code: "not_found", message: "unknown route" } }, extra);
         return;
       }
 

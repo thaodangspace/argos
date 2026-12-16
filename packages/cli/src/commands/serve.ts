@@ -24,7 +24,9 @@ import {
   EXECUTOR_IDS,
   EXECUTOR_TEMPLATE_LIMIT,
   PREFERRED_EXECUTOR_ID,
+  CoordinationModeSchema,
   executorIdFor,
+  type CoordinationMode,
   type ExecutorId,
   type ExecutorInfo,
 } from "@thaodangspace/argos-core/rpc";
@@ -507,6 +509,7 @@ async function buildDependencies(
   home: string,
   io: CliIo,
   requested: ExecutorId | undefined,
+  coordination: CoordinationMode,
 ): Promise<Dependencies> {
   const hc = await buildHcRegistration(home, io);
   const rex = await buildRexRegistration(home, io);
@@ -559,6 +562,7 @@ async function buildDependencies(
         catalogs,
         // FR10.4: registered before the first tick, so a catch-up fire during `open()` still prints.
         onScheduleFire: (event) => io.stderr(formatScheduleFireLine(event)),
+        coordination: { mode: coordination },
       });
       return {
         host,
@@ -601,6 +605,7 @@ async function buildDependencies(
       executors,
       catalogs,
       onScheduleFire: (event) => io.stderr(formatScheduleFireLine(event)),
+      coordination: { mode: coordination },
     });
     return {
       host,
@@ -625,7 +630,7 @@ async function buildDependencies(
 }
 
 export async function serveCommand(args: ParsedArgs, io: CliIo): Promise<number> {
-  const unknown = rejectUnknownFlags(args, ["port", "home", "default-executor"]);
+  const unknown = rejectUnknownFlags(args, ["port", "home", "default-executor", "coordination"]);
   if (unknown !== undefined) {
     io.stderr(`argos: ${unknown}\n`);
     return EXIT_RUNTIME;
@@ -659,9 +664,20 @@ export async function serveCommand(args: ParsedArgs, io: CliIo): Promise<number>
     return EXIT_RUNTIME;
   }
 
+  const coordinationValue =
+    flag(args, "coordination") ?? process.env["ARGOS_COORDINATION"] ?? "off";
+  const parsedCoordination = CoordinationModeSchema.safeParse(coordinationValue);
+  if (!parsedCoordination.success) {
+    io.stderr(
+      `argos: --coordination ${JSON.stringify(coordinationValue)} is unknown: use off or shadow\n`,
+    );
+    return EXIT_RUNTIME;
+  }
+  const coordination = parsedCoordination.data;
+
   let dependencies: Dependencies | undefined;
   try {
-    dependencies = await buildDependencies(home, io, resolvedExecutor);
+    dependencies = await buildDependencies(home, io, resolvedExecutor, coordination);
     // FR9/NFR Observability: one stderr line naming the registry and the default. `--json` keeps
     // stdout to its single receipt line, so this never disturbs the startup contract.
     io.stderr(formatExecutorLine(dependencies.host.executors));

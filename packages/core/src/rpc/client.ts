@@ -25,6 +25,14 @@ import {
   type GcWorktreesResponse,
   type GateDecisionResponse,
   type GateListResponse,
+  type InboxListResponse,
+  type ItemDetail,
+  type ItemExplainResponse,
+  type ItemHistoryResponse,
+  type ItemListQuery,
+  type ItemListResponse,
+  type ItemRecheckRequest,
+  type ItemRecheckResponse,
   type RemoveWorktreeRequest,
   type RemoveWorktreeResponse,
   type RunDetail,
@@ -289,6 +297,51 @@ export class RpcClient {
     return this.request<ScheduleRemoveResponse>(
       "DELETE",
       `/schedules/${encodeURIComponent(id)}`,
+    );
+  }
+
+  // ---------------------------------------------------------------- coordination items (spec 03 FR6)
+
+  /** `GET /items` (optionally filtered by state). */
+  async listItems(query: ItemListQuery = {}): Promise<ItemListResponse> {
+    const params = new URLSearchParams();
+    if (query.state !== undefined) params.set("state", query.state);
+    const suffix = params.size === 0 ? "" : `?${params.toString()}`;
+    return this.request<ItemListResponse>("GET", `/items${suffix}`);
+  }
+
+  /** `GET /items/:id`. */
+  async getItem(id: string): Promise<ItemDetail> {
+    return this.request<ItemDetail>("GET", `/items/${encodeURIComponent(id)}`);
+  }
+
+  /** `GET /items/:id/history`. */
+  async getItemHistory(id: string): Promise<ItemHistoryResponse> {
+    return this.request<ItemHistoryResponse>(
+      "GET",
+      `/items/${encodeURIComponent(id)}/history`,
+    );
+  }
+
+  /** `GET /inbox` (open coordination inbox entries). */
+  async listInbox(): Promise<InboxListResponse> {
+    return this.request<InboxListResponse>("GET", "/inbox");
+  }
+
+  /** `GET /items/:id/stages/:stage/explain`. */
+  async explainItemStage(id: string, stage: string): Promise<ItemExplainResponse> {
+    return this.request<ItemExplainResponse>(
+      "GET",
+      `/items/${encodeURIComponent(id)}/stages/${encodeURIComponent(stage)}/explain`,
+    );
+  }
+
+  /** `POST /items/:id/recheck` — requests a fresh read; never creates evidence or approval. */
+  async recheckItem(id: string, body: ItemRecheckRequest): Promise<ItemRecheckResponse> {
+    return this.request<ItemRecheckResponse>(
+      "POST",
+      `/items/${encodeURIComponent(id)}/recheck`,
+      body,
     );
   }
 

@@ -13,6 +13,12 @@ import type {
   ScheduleFire,
   ScheduleSummary,
   ServerInfo,
+  ItemDetail,
+  ItemExplainResponse,
+  ItemHistoryResponse,
+  InboxEntryView,
+  ItemRecheckResponse,
+  WorkItem,
 } from "@thaodangspace/argos-core/rpc";
 
 export const RUN_ID = "run-1";
@@ -417,3 +423,140 @@ export const DB_VACUUM: DbVacuumResponse = {
   after: { bytes: 6_291_456, walBytes: 0 },
 };
 
+
+// ------------------------------------------------------------------ coordination item fixtures (spec 03 Phase 3)
+
+export const ITEM_POLICY_HASH =
+  "a50867a0d809ce9c45512a1ec8d0e6cc712b79d58d4cdfdf8f926ea3d91a99fa";
+
+export const ITEM_BLOCKED: WorkItem = {
+  id: "item-a",
+  namespace: "shadow-pilot",
+  externalKey: "bitbucket:workspace:repo-alpha:pr:item-a",
+  revision: "rev-item-a-1",
+  head: "h1",
+  epoch: 1,
+  version: 0,
+  policyHash: ITEM_POLICY_HASH,
+  state: "blocked",
+  blockers: [
+    { code: "human_required", scope: "item", itemId: "item-a", reasonKey: "approve:item-a" },
+  ],
+};
+
+export const ITEM_SUMMARY: WorkItem = {
+  id: "item-b",
+  namespace: "shadow-pilot",
+  externalKey: "bitbucket:workspace:repo-alpha:pr:item-b",
+  revision: "rev-item-b-1",
+  head: "h1",
+  epoch: 1,
+  version: 1,
+  policyHash: ITEM_POLICY_HASH,
+  state: "ready",
+};
+
+export const ITEM_EXPLAIN: ItemExplainResponse = {
+  eligible: true,
+  observedVersion: 1,
+  epoch: 1,
+  policyHash: ITEM_POLICY_HASH,
+  reasons: [],
+};
+
+export const ITEM_DETAIL: ItemDetail = {
+  item: ITEM_SUMMARY,
+  policy: { id: "shadow-pr-check-v1", namespace: "shadow-pilot", repo: "repo-alpha", goal: "checks_verified" },
+  stages: [
+    {
+      stageId: "inspect",
+      playbook: "inspect-pr",
+      provides: ["inspection_ok"],
+      requires: [],
+      resources: ["repo:repo-alpha"],
+      evaluation: {
+        eligible: false,
+        observedVersion: 1,
+        epoch: 1,
+        policyHash: ITEM_POLICY_HASH,
+        reasons: [{ code: "stage_satisfied", stageId: "inspect" }],
+      },
+    },
+    {
+      stageId: "verify",
+      playbook: "verify-pr",
+      provides: ["checks_verified"],
+      requires: ["inspection_ok"],
+      resources: ["repo:repo-alpha"],
+      evaluation: ITEM_EXPLAIN,
+    },
+  ],
+  evidence: [
+    {
+      id: "ev-b-inspect",
+      itemId: "item-b",
+      epoch: 1,
+      revision: "rev-item-b-1",
+      fact: "inspection_ok",
+      producer: "stage:inspect",
+      dispatchId: "dispatch-b-inspect-1",
+      observationId: "obs-b-inspect",
+      observedAt: 1_767_225_601_000,
+      reference: { type: "step-result", dispatchId: "dispatch-b-inspect-1" },
+    },
+  ],
+  claims: [],
+  attempts: [],
+  operations: [],
+  inbox: [],
+};
+
+export const ITEM_HISTORY: ItemHistoryResponse = {
+  item: ITEM_SUMMARY,
+  events: [
+    {
+      seq: 1,
+      at: 1_767_225_600_000,
+      kind: "item_registered",
+      revision: "rev-item-b-1",
+      epoch: 1,
+    },
+    {
+      seq: 2,
+      at: 1_767_225_610_000,
+      kind: "observation_applied",
+      revision: "rev-item-b-1",
+      epoch: 1,
+      stageId: "inspect",
+      dispatchId: "dispatch-b-inspect-1",
+      observationId: "obs-b-inspect",
+    },
+  ],
+  truncated: false,
+  pagesRetained: 1,
+  droppedPages: 0,
+};
+
+export const ITEM_INBOX_ENTRY: InboxEntryView = {
+  id: "inbox-0123456789abcdef0123456789abcdef",
+  itemId: "item-b",
+  revision: "rev-item-b-1",
+  epoch: 1,
+  stageId: "verify",
+  reasonKey: "approve:item-b",
+  code: "human_required",
+  note: "waiting for a person",
+  openedAt: 1_767_225_620_000,
+  lastSeenAt: 1_767_225_620_000,
+  status: "open",
+};
+
+export const ITEM_RECHECK: ItemRecheckResponse = {
+  itemId: "item-b",
+  status: "requested",
+  version: 1,
+  revision: "rev-item-b-1",
+  epoch: 1,
+  requestedAt: 1_767_225_625_000,
+  item: ITEM_SUMMARY,
+};

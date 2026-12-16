@@ -23,6 +23,13 @@ import {
   DB_STATS,
   DB_VACUUM,
   DECIDED_AT,
+  ITEM_BLOCKED,
+  ITEM_DETAIL,
+  ITEM_EXPLAIN,
+  ITEM_HISTORY,
+  ITEM_INBOX_ENTRY,
+  ITEM_RECHECK,
+  ITEM_SUMMARY,
   NEXT_FIRE_AT,
   RUN_DETAIL,
   RUN_ID,
@@ -229,6 +236,65 @@ export async function startStubServer(
           return;
         }
         error(404, "not_found", "unknown route");
+        return;
+      }
+      if (segments.length === 1 && segments[0] === "inbox" && req.method === "GET") {
+        send(200, { entries: [ITEM_INBOX_ENTRY] });
+        return;
+      }
+      if (segments[0] === "items") {
+        if (segments.length === 1 && req.method === "GET") {
+          const state = url.searchParams.get("state");
+          const items = [ITEM_BLOCKED, ITEM_SUMMARY];
+          send(200, { items: state === null ? items : items.filter((item) => item.state === state) });
+          return;
+        }
+        const itemId = decodeURIComponent(segments[1] ?? "");
+        if (itemId !== "item-b") {
+          send(404, { error: { code: "item_unknown", message: `unknown coordination item "${itemId}"` } });
+          return;
+        }
+        if (segments.length === 2 && req.method === "GET") {
+          send(200, ITEM_DETAIL);
+          return;
+        }
+        if (segments.length === 3 && segments[2] === "history" && req.method === "GET") {
+          send(200, ITEM_HISTORY);
+          return;
+        }
+        if (segments.length === 3 && segments[2] === "recheck" && req.method === "POST") {
+          const request = (body ?? {}) as { version?: number; revision?: string; epoch?: number };
+          const reason =
+            request.version !== ITEM_SUMMARY.version
+              ? "version_conflict"
+              : request.revision !== ITEM_SUMMARY.revision
+                ? "revision_conflict"
+                : request.epoch !== ITEM_SUMMARY.epoch
+                  ? "epoch_conflict"
+                  : undefined;
+          if (reason !== undefined) {
+            send(409, {
+              error: {
+                code: "coordination_conflict",
+                message: `coordination item "item-b": ${reason}`,
+                details: { reason },
+              },
+            });
+            return;
+          }
+          send(200, ITEM_RECHECK);
+          return;
+        }
+        if (
+          segments.length === 5 &&
+          segments[2] === "stages" &&
+          segments[4] === "explain" &&
+          req.method === "GET"
+        ) {
+          send(200, ITEM_EXPLAIN);
+          return;
+        }
+        send(404, { error: { code: "not_found", message: "unknown route" } });
         return;
       }
       if (segments[0] === "schedules") {

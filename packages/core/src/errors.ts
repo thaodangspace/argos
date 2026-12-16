@@ -37,6 +37,10 @@ export const ARGOS_ERROR_CODES = [
   "schedule_unknown",
   // FR1.6: a new schedule id that already exists (HTTP 409).
   "schedule_exists",
+  // Spec 03 FR6: an unknown coordination item (HTTP 404).
+  "item_unknown",
+  // Spec 03 FR6: a coordination mutation failed its version/revision/epoch precondition (HTTP 409).
+  "coordination_conflict",
   // Fork: the reloaded definition differs outside the set the fork is about to re-run, or changes
   // a surface a fork cannot survive (`inputs`, `isolation`, `after`, the step set). HTTP 409.
   "definition_conflict",
@@ -71,10 +75,11 @@ export interface ArgosErrorDetails {
   /** Every schema issue the loader found, capped at 20 (FR1.4). */
   readonly issues?: readonly ArgosIssue[];
   /**
-   * Why a `playbook_conflict` was raised: `changed` when the bytes on disk differ from the
-   * `baseSha256` the save was based on, `deleted` when the file is gone. Absent on every other code.
+   * Why a precondition failed: a `playbook_conflict` says `changed`/`deleted`, and a
+   * `coordination_conflict` says `version_conflict`/`revision_conflict`/`epoch_conflict`. Absent on
+   * every other code.
    */
-  readonly reason?: PlaybookConflictReason;
+  readonly reason?: string;
   readonly cause?: unknown;
 }
 
@@ -91,8 +96,8 @@ export class ArgosError extends Error {
   readonly stepId: string | undefined;
   /** Every issue behind a loader failure; `undefined` for errors that have no schema issues. */
   readonly issues: readonly ArgosIssue[] | undefined;
-  /** Why a `playbook_conflict` was raised; `undefined` for every other code (editor FR10). */
-  readonly reason: PlaybookConflictReason | undefined;
+  /** Why a precondition failed; `undefined` for every other code (editor FR10, spec 03 FR6). */
+  readonly reason: string | undefined;
 
   constructor(code: ArgosErrorCode, message: string, details: ArgosErrorDetails = {}) {
     super(message, details.cause === undefined ? undefined : { cause: details.cause });
@@ -122,7 +127,7 @@ export function argosError(
   location: { file?: string | undefined; stepId?: string | undefined },
   detail: string,
   cause?: unknown,
-  extra?: { readonly issues?: readonly ArgosIssue[]; readonly reason?: PlaybookConflictReason },
+  extra?: { readonly issues?: readonly ArgosIssue[]; readonly reason?: string },
 ): ArgosError {
   const message = `${errorLocation(location.file, location.stepId)}${detail}`;
   const details: ArgosErrorDetails = {};

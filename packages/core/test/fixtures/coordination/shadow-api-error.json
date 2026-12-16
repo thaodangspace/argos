@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "policyId": "shadow-pr-check-v1",
+  "observedAt": 1767225605000,
+  "result": "api_error",
+  "error": {
+    "code": "adapter_unavailable",
+    "message": "fixture snapshot unavailable"
+  }
+}

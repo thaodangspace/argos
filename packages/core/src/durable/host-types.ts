@@ -18,6 +18,8 @@ import type { CatchUpInput, KeepInput, Overlap } from "../schedule/model.js";
 import type { Clock, StepExecutor } from "./context.js";
 import type { RunDoc } from "./mirror.js";
 import type { ScheduleDoc } from "./schedule-docs.js";
+import type { CoordinationMode } from "./coordination/shadow-config.js";
+import type { ShadowSnapshotReader } from "./coordination/shadow-fixture.js";
 
 /**
  * FR9: the observability half of one executor, as the operator (not the host) knows it.
@@ -47,6 +49,23 @@ export interface ExecutorDescriptor {
    * absent as "cannot tell".
    */
   readonly revisions?: { readonly api: number; readonly server: number };
+}
+
+/**
+ * Spec 03 Phase 3 coordination mode (`off` default, `shadow` observation only). The default never
+ * reads `$ARGOS_HOME/coordination/`; `shadow` validates the operator allowlist, policy hashes, and
+ * starts the fixture snapshot reader.
+ */
+export interface CoordinationOptions {
+  readonly mode?: CoordinationMode;
+  /** Override `$ARGOS_HOME/coordination/`. */
+  readonly dir?: string;
+  /** Override the trusted fixture snapshot path. */
+  readonly snapshotPath?: string;
+  /** Override the schedule id whose existing fires trigger discovery. */
+  readonly discoveryScheduleId?: string;
+  /** Test seam; production uses the host-side fixture reader only. */
+  readonly snapshotReader?: ShadowSnapshotReader;
 }
 
 export interface ArgosHostOptions {
@@ -106,6 +125,8 @@ export interface ArgosHostOptions {
    * outcome is announced, including the first one after a restart.
    */
   readonly onScheduleFire?: ScheduleFireListener;
+  /** Spec 03 Phase 3: off (default) or shadow observation only. */
+  readonly coordination?: CoordinationOptions;
 }
 
 export interface StartRunInput {

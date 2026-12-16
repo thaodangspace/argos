@@ -21,6 +21,19 @@ import { z } from "zod";
 import { ARGOS_ERROR_CODES, type ArgosErrorDetails } from "../errors.js";
 import { ForkedFromSchema, RUN_STATUSES, RunTriggerSchema, STEP_STATUSES } from "../engine/record.js";
 import { HISTORY_EVENT_TYPES } from "../history.js";
+import {
+  ClaimSchema,
+  EvidenceSchema,
+  IdSchema,
+  OperationSchema,
+  ReferenceSchema,
+  RepoSchema,
+  RevisionSchema,
+  StageAttemptSchema,
+  StageIdSchema,
+  WorkItemSchema,
+  WorkItemStateSchema,
+} from "../coordination/model.js";
 /**
  * The schedule vocabulary, shared with the scheduler itself (FR1.4, FR3.5, FR5.1, FR9.1).
  * `schedule/model.ts` imports only zod and the error type, so the contract stays free of `croner`
@@ -174,6 +187,9 @@ export const RPC_ERROR_STATUS: Readonly<Record<string, number>> = {
   // FR1.6/FR1.7: the schedule registry.
   schedule_unknown: 404,
   schedule_exists: 409,
+  // Spec 03 FR6: coordination item routes.
+  item_unknown: 404,
+  coordination_conflict: 409,
   // runtime failures
   paseo_unreachable: 503,
   provider_exhausted: 503,
@@ -1125,6 +1141,171 @@ export const PlaybookSaveResponseSchema = PlaybookVerdictSchema.extend({
   mode: z.number(),
 });
 export type PlaybookSaveResponse = z.infer<typeof PlaybookSaveResponseSchema>;
+
+// ------------------------------------------------------------------ coordination (spec 03 Phase 3)
+
+export const COORDINATION_MODES = ["off", "shadow"] as const;
+export const CoordinationModeSchema = z.enum(COORDINATION_MODES);
+export type CoordinationMode = z.infer<typeof CoordinationModeSchema>;
+export type WorkItem = z.infer<typeof WorkItemSchema>;
+
+/** Stable blocking reason codes, kept equal to `coordination/evaluate.ts` `REASON_CODES`. */
+export const COORDINATION_REASON_CODES = [
+  "stage_satisfied",
+  "dispatch_active",
+  "dependency_unmet",
+  "dependency_cycle",
+  "missing_evidence",
+  "stale_evidence",
+  "human_required",
+  "repo_blocked",
+  "resource_busy",
+  "writer_unknown",
+  "capacity_full",
+  "retry_exhausted",
+  "policy_mismatch",
+  "item_terminal",
+  "stage_unknown",
+] as const;
+
+export const ItemReasonSchema = z.strictObject({
+  code: z.enum(COORDINATION_REASON_CODES),
+  fact: z.string().max(64).optional(),
+  itemId: IdSchema.optional(),
+  stageId: StageIdSchema.optional(),
+  dispatchId: IdSchema.optional(),
+  resource: z.string().max(160).optional(),
+  ownerDispatchId: IdSchema.optional(),
+  claimId: IdSchema.optional(),
+  operationId: IdSchema.optional(),
+  reasonKey: z.string().max(160).optional(),
+  repo: RepoSchema.optional(),
+  scope: z.enum(["pilot", "repo"]).optional(),
+  limit: z.number().int().min(1).optional(),
+  active: z.number().int().min(0).optional(),
+});
+export type ItemReason = z.infer<typeof ItemReasonSchema>;
+
+/** `GET /items/:id/stages/:stage/explain`; exactly the spec FR6 example shape. */
+export const ItemExplainResponseSchema = z.strictObject({
+  eligible: z.boolean(),
+  observedVersion: z.number().int().min(0),
+  epoch: z.number().int().min(1),
+  policyHash: z.string().regex(/^[0-9a-f]{64}$/),
+  reasons: z.array(ItemReasonSchema),
+});
+export type ItemExplainResponse = z.infer<typeof ItemExplainResponseSchema>;
+export const ItemPolicySummarySchema = z.strictObject({
+  id: z.string().min(1),
+  namespace: z.string().min(1),
+  repo: z.string().min(1),
+  goal: z.string().min(1),
+});
+export type ItemPolicySummary = z.infer<typeof ItemPolicySummarySchema>;
+
+export const ItemStageSchema = z.strictObject({
+  stageId: StageIdSchema,
+  playbook: z.string().min(1),
+  provides: z.array(z.string().min(1)),
+  requires: z.array(z.string().min(1)),
+  resources: z.array(z.string().min(1)),
+  evaluation: ItemExplainResponseSchema,
+});
+export type ItemStage = z.infer<typeof ItemStageSchema>;
+
+/** The inbox entry projection omits the internal dedupe key. */
+export const InboxEntryViewSchema = z.strictObject({
+  id: IdSchema,
+  itemId: IdSchema,
+  revision: RevisionSchema,
+  epoch: z.number().int().min(1).optional(),
+  stageId: StageIdSchema.optional(),
+  reasonKey: z.string().min(1).max(160),
+  code: z.string().min(1).optional(),
+  scope: z.enum(["item", "repo", "cross_repo", "unknown"]).optional(),
+  note: z.string().min(1).optional(),
+  provenance: ReferenceSchema.optional(),
+  openedAt: z.number().int().min(0),
+  lastSeenAt: z.number().int().min(0),
+  status: z.enum(["open", "resolved"]),
+  resolvedAt: z.number().int().min(0).optional(),
+});
+export type InboxEntryView = z.infer<typeof InboxEntryViewSchema>;
+
+export const ItemDetailSchema = z.strictObject({
+  item: WorkItemSchema,
+  policy: ItemPolicySummarySchema.optional(),
+  stages: z.array(ItemStageSchema),
+  evidence: z.array(EvidenceSchema),
+  claims: z.array(ClaimSchema),
+  attempts: z.array(StageAttemptSchema),
+  operations: z.array(OperationSchema),
+  inbox: z.array(InboxEntryViewSchema),
+});
+export type ItemDetail = z.infer<typeof ItemDetailSchema>;
+
+export const ItemListResponseSchema = z.strictObject({
+  items: z.array(WorkItemSchema),
+});
+export type ItemListResponse = z.infer<typeof ItemListResponseSchema>;
+
+export const ItemListQuerySchema = z.strictObject({
+  state: WorkItemStateSchema.optional(),
+});
+export type ItemListQuery = z.infer<typeof ItemListQuerySchema>;
+
+export const ItemHistoryEventSchema = z.strictObject({
+  seq: z.number().int().min(1),
+  at: z.number().int().min(0),
+  kind: z.string().min(1),
+  revision: RevisionSchema.optional(),
+  epoch: z.number().int().min(1).optional(),
+  stageId: StageIdSchema.optional(),
+  attempt: z.number().int().min(1).optional(),
+  dispatchId: IdSchema.optional(),
+  runId: IdSchema.optional(),
+  claimId: IdSchema.optional(),
+  resourceKey: z.string().min(1).optional(),
+  operationId: IdSchema.optional(),
+  evidenceId: IdSchema.optional(),
+  observationId: IdSchema.optional(),
+  inboxId: IdSchema.optional(),
+  code: z.string().min(1).optional(),
+  detail: z.string().min(1).optional(),
+});
+export type ItemHistoryEvent = z.infer<typeof ItemHistoryEventSchema>;
+
+export const ItemHistoryResponseSchema = z.strictObject({
+  item: WorkItemSchema,
+  events: z.array(ItemHistoryEventSchema),
+  truncated: z.boolean(),
+  pagesRetained: z.number().int().min(0),
+  droppedPages: z.number().int().min(0),
+});
+export type ItemHistoryResponse = z.infer<typeof ItemHistoryResponseSchema>;
+
+export const InboxListResponseSchema = z.strictObject({
+  entries: z.array(InboxEntryViewSchema),
+});
+export type InboxListResponse = z.infer<typeof InboxListResponseSchema>;
+
+export const ItemRecheckRequestSchema = z.strictObject({
+  version: z.number().int().min(0),
+  revision: RevisionSchema,
+  epoch: z.number().int().min(1),
+});
+export type ItemRecheckRequest = z.infer<typeof ItemRecheckRequestSchema>;
+
+export const ItemRecheckResponseSchema = z.strictObject({
+  itemId: IdSchema,
+  status: z.enum(["requested", "duplicate"]),
+  version: z.number().int().min(0),
+  revision: RevisionSchema,
+  epoch: z.number().int().min(1),
+  requestedAt: z.number().int().min(0),
+  item: WorkItemSchema,
+});
+export type ItemRecheckResponse = z.infer<typeof ItemRecheckResponseSchema>;
 
 /** SSE frame names (FR26). */
 export const SSE_SNAPSHOT_EVENT = "snapshot";

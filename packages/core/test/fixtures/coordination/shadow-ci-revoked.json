@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "policyId": "shadow-pr-check-v1",
+  "observedAt": 1767225610000,
+  "result": "ok",
+  "items": [
+    {
+      "id": "item-b",
+      "namespace": "shadow-pilot",
+      "externalKey": "bitbucket:workspace:repo-alpha:pr:item-b",
+      "revision": "rev-item-b-1",
+      "head": "h1",
+      "epoch": 1,
+      "version": 0,
+      "policyHash": "a50867a0d809ce9c45512a1ec8d0e6cc712b79d58d4cdfdf8f926ea3d91a99fa",
+      "state": "ready"
+    }
+  ],
+  "observations": [
+    {
+      "id": "obs-inspect-1",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-item-b-1",
+      "kind": "evidence_result",
+      "fact": "inspection_ok",
+      "outcome": "verified",
+      "producer": "stage:inspect",
+      "dispatchId": "dispatch-b-inspect-1",
+      "observedAt": 1767225601000,
+      "expectedVersion": 0,
+      "evidenceIds": [
+        "ev-b-inspect-1"
+      ],
+      "stageId": "inspect"
+    },
+    {
+      "id": "obs-ci-revoke",
+      "itemId": "item-b",
+      "epoch": 1,
+      "revision": "rev-item-b-1",
+      "kind": "negative_observation",
+      "fact": "ci_approved",
+      "outcome": "revoked",
+      "producer": "external-adapter:ci-readback",
+      "observedAt": 1767225602000,
+      "expectedVersion": 1,
+      "epochBump": 2,
+      "invalidatesEvidenceIds": [
+        "ev-b-inspect-1"
+      ]
+    }
+  ]
+}

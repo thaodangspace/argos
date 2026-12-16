@@ -210,7 +210,14 @@ Usage:
                      [--prompt-arg <arg>] [--force] [--dry-run] [--home dir] [--json]
   argos rex agents ls [--home dir] [--json]
   argos rex agents rm <name> [--dry-run] [--home dir] [--json]
-  argos serve [--port N] [--home dir] [--default-executor paseo|hc|rex] [--json]
+  argos item ls [--state <state>] [--json]
+  argos item show <id> [--json]
+  argos item history <id> [--json]
+  argos item inbox [--json]
+  argos item explain <id> --stage <stage> [--json]
+  argos item recheck <id> --version <n> --revision <rev> --epoch <n> [--json]
+  argos serve [--port N] [--home dir] [--default-executor paseo|hc|rex]
+              [--coordination off|shadow] [--json]
   argos doctor [--home dir] [--port N] [--json]
 
 Environment:
@@ -218,6 +225,7 @@ Environment:
   ARGOS_PORT      RPC port on 127.0.0.1 (default 7676)
   ARGOS_EXECUTOR  default substrate for argos serve (--default-executor overrides
                   ARGOS_EXECUTOR; with neither set, hc when registered, else paseo)
+  ARGOS_COORDINATION  coordination mode for argos serve: off (default) or shadow
   ARGOS_PASEO_URL Paseo daemon URL (argos serve only)
   ARGOS_FAKE_PASEO=1  test-only deterministic executor (argos serve only)
 

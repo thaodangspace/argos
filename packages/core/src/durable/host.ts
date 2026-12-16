@@ -67,6 +67,19 @@ import {
 } from "../engine/index.js";
 import { cloneRecord, downstreamClosure, hydrateRunRecord, type DraftRecord } from "../engine/index.js";
 import type { Clock, StepExecutor } from "./context.js";
+import { loadCoordinationConfig, type LoadedCoordinationConfig } from "./coordination/shadow-config.js";
+import type { ShadowSnapshotReader } from "./coordination/shadow-fixture.js";
+import {
+  CoordinationRuntime,
+  type ItemDetail,
+  type ItemHistory,
+  type ItemRecheckInput,
+  type ItemRecheckResult,
+  type ShadowDiscoveryResult,
+} from "./coordination/shadow-discovery.js";
+import type { ShadowRecord } from "./coordination/shadow-record.js";
+import { CoordinationStore } from "./coordination/store.js";
+import type { WorkItem, WorkItemState } from "../coordination/model.js";
 import { systemClock } from "./context.js";
 import {
   collectDbStats,
@@ -211,6 +224,8 @@ export class ArgosHost {
   readonly #startPort: RunStartPort;
   /** FR1/FR7: the schedule registry, owned by this host and never exported from the subpath. */
   readonly #schedules: ScheduleRunner;
+  /** Spec 03 Phase 3: off/shadow coordination reads and shadow discovery (internal). */
+  readonly #coordination: CoordinationRuntime;
   #closed = false;
 
   private constructor(init: {
@@ -232,6 +247,8 @@ export class ArgosHost {
     home: string | undefined;
     db?: SqliteDatabase;
     ownsPid: boolean;
+    coordination: LoadedCoordinationConfig;
+    coordinationReader?: ShadowSnapshotReader;
   }) {
     this.#harness = init.harness;
     this.#context = init.context;
@@ -278,6 +295,26 @@ export class ArgosHost {
         remove: (runId) => this.removeRun(runId),
       },
     });
+    const coordinationStore = new CoordinationStore(this.#harness, this.#context);
+    this.#coordination = new CoordinationRuntime({
+      store: coordinationStore,
+      clock: this.#clock,
+      config: init.coordination,
+      ...(init.coordinationReader === undefined ? {} : { reader: init.coordinationReader }),
+    });
+    // Spec 03 Phase 3: in shadow mode an existing schedule (overlap: skip) can act as the short
+    // discovery tick. Only the configured schedule id is observed; off mode attaches no listener.
+    const discoveryScheduleId = this.#coordination.discovery?.scheduleId;
+    if (
+      this.#coordination.mode === "shadow" &&
+      discoveryScheduleId !== undefined
+    ) {
+      this.#schedules.observeScheduleFires((event) => {
+        if (event.scheduleId !== discoveryScheduleId) return;
+        if (event.status !== "started" && event.status !== "skipped_overlap") return;
+        void this.#coordination.runDiscovery().catch(() => undefined);
+      });
+    }
   }
 
   /**
@@ -317,6 +354,8 @@ export class ArgosHost {
     // so a global script under `<home>/scripts` resolves without touching the run record.
     const home =
       options.storage !== undefined ? options.home : (options.home ?? argosHome());
+    // Spec 03 Phase 3: validate the operator coordination config before any pid/database work.
+    const coordination = loadCoordinationConfig(options.coordination, home);
     let ownsPid = false;
 
     const stepTask = createStepTaskDefinition({
@@ -407,6 +446,10 @@ export class ArgosHost {
       home,
       ...(db === undefined ? {} : { db }),
       ownsPid,
+      coordination,
+      ...(options.coordination?.snapshotReader === undefined
+        ? {}
+        : { coordinationReader: options.coordination.snapshotReader }),
     });
     // FR29: a host always resumes what the last process left; `startRun` resumes again for new work.
     harness.resume();
@@ -908,6 +951,7 @@ export class ArgosHost {
     this.#closed = true;
     try {
       await this.#schedules.close();
+      await this.#coordination.flush();
       await this.#harness.close(this.#context);
     } finally {
       if (this.#home !== undefined && this.#ownsPid) releasePidFile(this.#home);
@@ -920,6 +964,75 @@ export class ArgosHost {
    */
   async scheduleIdle(): Promise<void> {
     await this.#schedules.idle();
+  }
+
+  // ------------------------------------------------------------------ coordination (spec 03 Phase 3)
+
+  /** `off` (default) or `shadow`; shadow never launches a processing run or opens a gate. */
+  get coordinationMode(): "off" | "shadow" {
+    return this.#coordination.mode;
+  }
+
+  /**
+   * Run one shadow discovery for every configured policy (or one policy by id). In `off` mode it
+   * returns a typed `disabled` result and writes nothing. The listener for a configured discovery
+   * schedule calls this; tests call it directly.
+   */
+  async runShadowDiscovery(policyId?: string): Promise<readonly ShadowDiscoveryResult[]> {
+    this.#assertOpen();
+    return this.#coordination.runDiscovery(policyId);
+  }
+
+  /** The newest durable shadow prediction record for a policy (read-only; fail closed). */
+  async getShadowDiscovery(policyId: string): Promise<ShadowRecord | undefined> {
+    this.#assertOpen();
+    return this.#coordination.getShadowRecord(policyId);
+  }
+
+  /** Every coordination item, optionally filtered by state. */
+  async listItems(
+    query: { readonly state?: WorkItemState | undefined } = {},
+  ): Promise<WorkItem[]> {
+    this.#assertOpen();
+    return this.#coordination.listItems(query);
+  }
+
+  /** One item with evidence, claims, attempts, operations, inbox, and stage evaluations. */
+  async getItemDetail(itemId: string, now = this.#clock.now()): Promise<ItemDetail | undefined> {
+    this.#assertOpen();
+    return this.#coordination.getItemDetail(itemId, now);
+  }
+
+  /** The bounded audit trail of one item, oldest first. */
+  async getItemHistory(itemId: string): Promise<ItemHistory | undefined> {
+    this.#assertOpen();
+    return this.#coordination.getItemHistory(itemId);
+  }
+
+  /** Open coordination inbox entries, oldest first (resolved entries are omitted). */
+  async listInbox(): Promise<ItemDetail["inbox"]> {
+    this.#assertOpen();
+    return this.#coordination.listInbox();
+  }
+
+  /** The pure explain result for one item/stage; never a lease or an approval. */
+  async explainItemStage(
+    itemId: string,
+    stageId: string,
+    now = this.#clock.now(),
+  ): Promise<Awaited<ReturnType<CoordinationRuntime["explainStage"]>>> {
+    this.#assertOpen();
+    return this.#coordination.explainStage(itemId, stageId, now);
+  }
+
+  /** Request a fresh read: CAS version/revision/epoch, no evidence and no approval. */
+  async recheckItem(
+    itemId: string,
+    input: ItemRecheckInput,
+    now = this.#clock.now(),
+  ): Promise<ItemRecheckResult> {
+    this.#assertOpen();
+    return this.#coordination.recheckItem(itemId, input, now);
   }
 
   /** The mirrored run document, or `undefined` for an unknown run. */
