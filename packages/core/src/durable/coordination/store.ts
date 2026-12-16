@@ -33,6 +33,7 @@ import {
   type Claim,
   type Dependency,
   type Evidence,
+  type Observation,
   type Operation,
   type OperationKey,
   type OperationStatus,
@@ -123,6 +124,31 @@ export interface ApplyOptions {
   readonly retryLimit?: number;
   readonly goal?: string;
   readonly inbox?: NewInboxInput;
+}
+
+export interface FixtureBatchInput {
+  readonly namespace: string;
+  readonly policyHash: string;
+  readonly items: readonly WorkItem[];
+  readonly observations: readonly Observation[];
+  readonly now: number;
+}
+
+export interface FixtureBatchResult {
+  readonly status: "applied" | "conflict";
+  readonly code?: string;
+  readonly message?: string;
+  readonly registered: number;
+  readonly observationsApplied: number;
+}
+
+class FixtureBatchRejection extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 const AcquireClaimsInputSchema = z.strictObject({
@@ -326,6 +352,125 @@ function assertObservationInbox(observationItemId: string, inbox: NewInboxInput 
       "coordination inbox entry must belong to the observed item",
     );
   }
+}
+
+// ------------------------------------------------------------------ transaction-scoped mutations
+
+async function registerItemInTx(
+  tx: Tx,
+  index: CoordinationIndex,
+  parsed: WorkItem,
+  now: number,
+): Promise<StoreResult> {
+  if (index.items.includes(parsed.id)) {
+    const doc = await readItemDocInTx(tx, index, parsed.id);
+    if (doc !== undefined && canonicalJson(doc.item) === canonicalJson(parsed)) {
+      return { status: "duplicate", item: doc.item };
+    }
+    return { status: "conflict", code: "item_exists", ...(doc === undefined ? {} : { item: doc.item }) };
+  }
+  const dependencies = parsed.dependencies ?? [];
+  if (dependencies.length > 0) {
+    const itemsById: Record<string, { id: string; dependencies?: readonly Dependency[] }> = {};
+    for (const indexedId of index.items) {
+      const existing = await readItemDocInTx(tx, index, indexedId);
+      if (existing === undefined) continue;
+      itemsById[indexedId] = {
+        id: indexedId,
+        ...(existing.item.dependencies === undefined
+          ? {}
+          : { dependencies: existing.item.dependencies }),
+      };
+    }
+    const cycle = findDependencyCycle(parsed.id, dependencies, itemsById);
+    if (cycle !== null) {
+      return { status: "conflict", code: "dependency_cycle", cycle } as StoreResult;
+    }
+  }
+  const doc: ItemDoc = {
+    item: parsed,
+    observationDigests: {},
+    settlementDigests: {},
+    retryUsage: {},
+    updatedAt: now,
+  };
+  await writeFamilyInTx(tx, ItemDocFamily, parsed.id, doc);
+  addUnique(index.items, parsed.id);
+  updateReverseDependencies(index, parsed.id, [], parsed.dependencies ?? []);
+  await appendAudit(tx, index, [
+    {
+      at: now,
+      kind: "item_registered",
+      itemId: parsed.id,
+      revision: parsed.revision,
+      epoch: parsed.epoch,
+    },
+  ]);
+  return { status: "applied", item: parsed };
+}
+
+async function applyObservationInTx(
+  tx: Tx,
+  index: CoordinationIndex,
+  observation: Observation,
+  digest: string,
+  inbox: NewInboxInput | undefined,
+  now: number,
+  options: ApplyOptions,
+): Promise<StoreResult> {
+  const loaded = await loadItemStateInTx(tx, index, observation.itemId);
+  if (loaded === undefined) return { status: "conflict", code: "item_unknown" } as StoreResult;
+
+  const prior = loaded.doc.observationDigests[observation.id];
+  if (prior !== undefined) {
+    return prior === digest
+      ? ({ status: "duplicate", item: loaded.doc.item } as StoreResult)
+      : ({ status: "conflict", code: "observation_conflict", item: loaded.doc.item } as StoreResult);
+  }
+
+  const reduced = reduceObservation(loaded.state, observation, now, options);
+  if (reduced.status === "duplicate" || reduced.status === "conflict") {
+    return mapReduceResult(reduced, loaded.doc.item);
+  }
+
+  await persistStateInTx(tx, index, loaded, reduced.state, now);
+
+  let inboxResult: InboxEntry | undefined;
+  if (inbox !== undefined) {
+    const written = await upsertInboxInTx(tx, index, inbox, now);
+    inboxResult = written.entry;
+    await appendAudit(tx, index, [
+      {
+        at: now,
+        kind: written.status === "applied" ? "inbox_opened" : "inbox_seen",
+        itemId: written.entry.itemId,
+        revision: written.entry.revision,
+        ...(written.entry.epoch === undefined ? {} : { epoch: written.entry.epoch }),
+        ...(written.entry.stageId === undefined ? {} : { stageId: written.entry.stageId }),
+        inboxId: written.entry.id,
+        observationId: observation.id,
+      },
+    ]);
+  }
+
+  await appendAudit(tx, index, [
+    {
+      at: now,
+      kind: `observation_${reduced.status}`,
+      itemId: reduced.state.item.id,
+      revision: reduced.state.item.revision,
+      epoch: reduced.state.item.epoch,
+      observationId: observation.id,
+      ...(observation.dispatchId === undefined ? {} : { dispatchId: observation.dispatchId }),
+      ...(observation.stageId === undefined ? {} : { stageId: observation.stageId }),
+      ...(reduced.code === undefined ? {} : { code: reduced.code }),
+      ...(observation.kind === undefined ? {} : { detail: observation.kind }),
+    },
+  ]);
+  return {
+    ...mapReduceResult(reduced, loaded.doc.item),
+    ...(inboxResult === undefined ? {} : { inbox: inboxResult }),
+  };
 }
 
 // ------------------------------------------------------------------ persisted state helpers
@@ -772,52 +917,9 @@ export class CoordinationStore {
     const parsed = parseWorkItem(itemInput);
     return await this.harness.commit(async (tx) => {
       const index = await readIndexInTx(tx);
-      if (index.items.includes(parsed.id)) {
-        const doc = await readItemDocInTx(tx, index, parsed.id);
-        if (doc !== undefined && canonicalJson(doc.item) === canonicalJson(parsed)) {
-          return { status: "duplicate", item: doc.item };
-        }
-        return { status: "conflict", code: "item_exists", ...(doc === undefined ? {} : { item: doc.item }) };
-      }
-      const dependencies = parsed.dependencies ?? [];
-      if (dependencies.length > 0) {
-        const itemsById: Record<string, { id: string; dependencies?: readonly Dependency[] }> = {};
-        for (const indexedId of index.items) {
-          const existing = await readItemDocInTx(tx, index, indexedId);
-          if (existing === undefined) continue;
-          itemsById[indexedId] = {
-            id: indexedId,
-            ...(existing.item.dependencies === undefined
-              ? {}
-              : { dependencies: existing.item.dependencies }),
-          };
-        }
-        const cycle = findDependencyCycle(parsed.id, dependencies, itemsById);
-        if (cycle !== null) {
-          return { status: "conflict", code: "dependency_cycle", cycle } as StoreResult;
-        }
-      }
-      const doc: ItemDoc = {
-        item: parsed,
-        observationDigests: {},
-        settlementDigests: {},
-        retryUsage: {},
-        updatedAt: now,
-      };
-      await writeFamilyInTx(tx, ItemDocFamily, parsed.id, doc);
-      addUnique(index.items, parsed.id);
-      updateReverseDependencies(index, parsed.id, [], parsed.dependencies ?? []);
-      await appendAudit(tx, index, [
-        {
-          at: now,
-          kind: "item_registered",
-          itemId: parsed.id,
-          revision: parsed.revision,
-          epoch: parsed.epoch,
-        },
-      ]);
-      await writeIndexInTx(tx, index);
-      return { status: "applied", item: parsed };
+      const result = await registerItemInTx(tx, index, parsed, now);
+      if (result.status === "applied") await writeIndexInTx(tx, index);
+      return result;
     }, this.context);
   }
 
@@ -835,61 +937,148 @@ export class CoordinationStore {
 
     return await this.harness.commit(async (tx) => {
       const index = await readIndexInTx(tx);
-      const loaded = await loadItemStateInTx(tx, index, observation.itemId);
-      if (loaded === undefined) return { status: "conflict", code: "item_unknown" } as StoreResult;
-
-      const prior = loaded.doc.observationDigests[observation.id];
-      if (prior !== undefined) {
-        return prior === digest
-          ? ({ status: "duplicate", item: loaded.doc.item } as StoreResult)
-          : ({ status: "conflict", code: "observation_conflict", item: loaded.doc.item } as StoreResult);
+      const result = await applyObservationInTx(
+        tx,
+        index,
+        observation,
+        digest,
+        inbox,
+        now,
+        options,
+      );
+      if (result.status === "applied" || result.status === "noop" || result.status === "stale") {
+        await writeIndexInTx(tx, index);
       }
-
-      const reduced = reduceObservation(loaded.state, observation, now, options);
-      if (reduced.status === "duplicate" || reduced.status === "conflict") {
-        return mapReduceResult(reduced, loaded.doc.item);
-      }
-
-      await persistStateInTx(tx, index, loaded, reduced.state, now);
-
-      let inboxResult: InboxEntry | undefined;
-      if (inbox !== undefined) {
-        const written = await upsertInboxInTx(tx, index, inbox, now);
-        inboxResult = written.entry;
-        await appendAudit(tx, index, [
-          {
-            at: now,
-            kind: written.status === "applied" ? "inbox_opened" : "inbox_seen",
-            itemId: written.entry.itemId,
-            revision: written.entry.revision,
-            ...(written.entry.epoch === undefined ? {} : { epoch: written.entry.epoch }),
-            ...(written.entry.stageId === undefined ? {} : { stageId: written.entry.stageId }),
-            inboxId: written.entry.id,
-            observationId: observation.id,
-          },
-        ]);
-      }
-
-      await appendAudit(tx, index, [
-        {
-          at: now,
-          kind: `observation_${reduced.status}`,
-          itemId: reduced.state.item.id,
-          revision: reduced.state.item.revision,
-          epoch: reduced.state.item.epoch,
-          observationId: observation.id,
-          ...(observation.dispatchId === undefined ? {} : { dispatchId: observation.dispatchId }),
-          ...(observation.stageId === undefined ? {} : { stageId: observation.stageId }),
-          ...(reduced.code === undefined ? {} : { code: reduced.code }),
-          ...(observation.kind === undefined ? {} : { detail: observation.kind }),
-        },
-      ]);
-      await writeIndexInTx(tx, index);
-      return {
-        ...mapReduceResult(reduced, loaded.doc.item),
-        ...(inboxResult === undefined ? {} : { inbox: inboxResult }),
-      };
+      return result;
     }, this.context);
+  }
+
+  /**
+   * Apply one shadow fixture batch (new registrations and observations) in a single transaction.
+   * Any rejected item or observation throws so the commit rolls back every earlier write; the
+   * caller gets a conflict result instead of a partial publish.
+   */
+  async applyFixtureBatch(input: FixtureBatchInput): Promise<FixtureBatchResult> {
+    assertNow(input.now);
+    const items = input.items.map((value) => parseWorkItem(value));
+    const observations = input.observations.map((value) => parseObservation(value));
+    try {
+      return await this.harness.commit(async (tx): Promise<FixtureBatchResult> => {
+        const index = await readIndexInTx(tx);
+        let registered = 0;
+        let observationsApplied = 0;
+        let mutated = false;
+
+        for (const item of items) {
+          if (item.namespace !== input.namespace || item.policyHash !== input.policyHash) {
+            throw new FixtureBatchRejection(
+              "fixture_invalid",
+              `fixture item ${item.id} does not belong to policy namespace/hash`,
+            );
+          }
+          if (index.items.includes(item.id)) {
+            const doc = await readItemDocInTx(tx, index, item.id);
+            if (doc === undefined) {
+              throw new FixtureBatchRejection(
+                "fixture_conflict",
+                `fixture item ${item.id} is indexed but its document is missing`,
+              );
+            }
+            const prior = doc.item;
+            if (prior.namespace !== input.namespace || prior.policyHash !== input.policyHash) {
+              throw new FixtureBatchRejection(
+                "fixture_conflict",
+                `fixture item ${item.id} collides with an item outside policy namespace/hash`,
+              );
+            }
+            if (prior.externalKey !== item.externalKey) {
+              throw new FixtureBatchRejection(
+                "fixture_conflict",
+                `fixture item ${item.id} collides with an item for another externalKey`,
+              );
+            }
+            if (prior.version === 0 && canonicalJson(prior) !== canonicalJson(item)) {
+              throw new FixtureBatchRejection(
+                "fixture_conflict",
+                `fixture item ${item.id} collides with a different stored item`,
+              );
+            }
+            continue;
+          }
+          const result = await registerItemInTx(tx, index, item, input.now);
+          if (result.status === "conflict") {
+            throw new FixtureBatchRejection(
+              result.code ?? "fixture_conflict",
+              `fixture item ${item.id} could not be registered`,
+            );
+          }
+          if (result.status === "applied") {
+            registered += 1;
+            mutated = true;
+          }
+        }
+
+        for (const raw of observations) {
+          const doc = await readItemDocInTx(tx, index, raw.itemId);
+          if (doc === undefined) {
+            throw new FixtureBatchRejection(
+              "item_unknown",
+              `observation ${raw.id} names an unknown item`,
+            );
+          }
+          if (doc.item.namespace !== input.namespace || doc.item.policyHash !== input.policyHash) {
+            throw new FixtureBatchRejection(
+              "fixture_conflict",
+              `observation ${raw.id} targets an item outside policy namespace/hash`,
+            );
+          }
+          const observation: Observation = {
+            ...raw,
+            ...(raw.expectedVersion === undefined
+              ? { expectedVersion: doc.item.version }
+              : {}),
+          };
+          const digest = observationDigest(observation);
+          const result = await applyObservationInTx(
+            tx,
+            index,
+            observation,
+            digest,
+            undefined,
+            input.now,
+            {},
+          );
+          if (result.status === "conflict") {
+            throw new FixtureBatchRejection(
+              result.code ?? "observation_conflict",
+              `observation ${raw.id} conflicted`,
+            );
+          }
+          if (result.status === "applied" || result.status === "noop") observationsApplied += 1;
+          if (
+            result.status === "applied" ||
+            result.status === "noop" ||
+            result.status === "stale"
+          ) {
+            mutated = true;
+          }
+        }
+
+        if (mutated) await writeIndexInTx(tx, index);
+        return { status: "applied", registered, observationsApplied };
+      }, this.context);
+    } catch (error) {
+      if (error instanceof FixtureBatchRejection) {
+        return {
+          status: "conflict",
+          code: error.code,
+          message: error.message,
+          registered: 0,
+          observationsApplied: 0,
+        };
+      }
+      throw error;
+    }
   }
 
   async applySettlement(

@@ -159,8 +159,9 @@ describe("shadow discovery (spec 03 Phase 3 FR3/FR6, ADR 02 P1)", () => {
         version: 1,
         state: "ready",
       });
-      // The active namespace item is untouched.
-      expect(items.find((item) => item.id === "active-item")).toMatchObject({ version: 0 });
+      // The active namespace item is isolated from shadow reads and untouched.
+      expect(items.find((item) => item.id === "active-item")).toBeUndefined();
+      expect(await store.getItem("active-item")).toMatchObject({ version: 0 });
       expect(await store.listEvidence("active-item")).toEqual([]);
 
       const bVerify = result.predictions.find(

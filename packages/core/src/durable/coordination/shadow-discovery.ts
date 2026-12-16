@@ -20,6 +20,7 @@ import { canonicalJson } from "../../playbook/hash.js";
 import {
   DEFAULT_PILOT_CAPACITY,
   DEFAULT_REPO_CAPACITY,
+  type Blocker,
   type Claim,
   type Evidence,
   type Operation,
@@ -240,7 +241,9 @@ export class CoordinationRuntime {
   // ---------------------------------------------------------------- reads
 
   async listItems(query: { readonly state?: WorkItemState | undefined } = {}): Promise<WorkItem[]> {
-    const items = await this.store.listItems();
+    const items = (await this.store.listItems()).filter(
+      (item) => this.#policyForItem(item) !== undefined,
+    );
     return query.state === undefined
       ? items
       : items.filter((item) => item.state === query.state);
@@ -250,20 +253,19 @@ export class CoordinationRuntime {
     const state = await this.store.readItemState(itemId);
     if (state === undefined) return undefined;
     const entry = this.#policyForItem(state.item);
-    const policy = entry?.policy;
+    if (entry === undefined) return undefined;
+    const policy = entry.policy;
     const stages: ItemStageDetail[] = [];
-    if (entry !== undefined && policy !== undefined) {
-      const snapshot = await this.#buildSnapshot(policy);
-      for (const stage of policy.stages) {
-        stages.push({
-          stageId: stage.id,
-          playbook: stage.playbook,
-          provides: [...stage.provides],
-          requires: [...(stage.requires ?? [])],
-          resources: [...(stage.resources ?? [])],
-          evaluation: evaluate(state.item, stage.id, snapshot, now),
-        });
-      }
+    const snapshot = await this.#buildSnapshot(policy);
+    for (const stage of policy.stages) {
+      stages.push({
+        stageId: stage.id,
+        playbook: stage.playbook,
+        provides: [...stage.provides],
+        requires: [...(stage.requires ?? [])],
+        resources: [...(stage.resources ?? [])],
+        evaluation: evaluate(state.item, stage.id, snapshot, now),
+      });
     }
     const inbox = sortInbox(await this.store.listInbox(itemId));
     const sortedEvidence = sortById(state.evidence);
@@ -272,16 +274,12 @@ export class CoordinationRuntime {
     const sortedAttempts = sortByDispatch(state.attempts);
     return {
       item: state.item,
-      ...(entry === undefined
-        ? {}
-        : {
-            policy: {
-              id: entry.policy.id,
-              namespace: entry.policy.namespace,
-              repo: entry.policy.repo,
-              goal: entry.policy.goal,
-            },
-          }),
+      policy: {
+        id: entry.policy.id,
+        namespace: entry.policy.namespace,
+        repo: entry.policy.repo,
+        goal: entry.policy.goal,
+      },
       stages,
       evidence: sortedEvidence,
       claims: sortedClaims,
@@ -293,7 +291,7 @@ export class CoordinationRuntime {
 
   async getItemHistory(itemId: string): Promise<ItemHistory | undefined> {
     const item = await this.store.getItem(itemId);
-    if (item === undefined) return undefined;
+    if (item === undefined || this.#policyForItem(item) === undefined) return undefined;
     const audit = await this.store.readAudit({ limit: AUDIT_READ_LIMIT });
     const events = [...audit.entries]
       .reverse()
@@ -309,22 +307,21 @@ export class CoordinationRuntime {
 
   async listInbox(): Promise<InboxEntry[]> {
     const entries = await this.store.listInbox();
-    return sortInbox(entries.filter((entry) => entry.status === "open"));
+    if (entries.length === 0) return [];
+    const items = await this.store.listItems();
+    const visible = new Set(
+      items.filter((item) => this.#policyForItem(item) !== undefined).map((item) => item.id),
+    );
+    return sortInbox(
+      entries.filter((entry) => entry.status === "open" && visible.has(entry.itemId)),
+    );
   }
 
   async explainStage(itemId: string, stageId: string, now: number): Promise<Evaluation> {
     const item = await this.store.getItem(itemId);
-    if (item === undefined) {
+    const entry = item === undefined ? undefined : this.#policyForItem(item);
+    if (item === undefined || entry === undefined) {
       throw new ArgosError("item_unknown", `unknown coordination item ${JSON.stringify(itemId)}`);
-    }
-    const entry =
-      this.#policyForItem(item) ??
-      this.config.policies.find((candidate) => candidate.policy.namespace === item.namespace);
-    if (entry === undefined) {
-      throw new ArgosError(
-        "invalid_request",
-        "no coordination policy is loaded for this item; start argos serve in shadow mode",
-      );
     }
     const snapshot = await this.#buildSnapshot(entry.policy);
     return evaluate(item, stageId, snapshot, now);
@@ -336,7 +333,7 @@ export class CoordinationRuntime {
     now: number,
   ): Promise<ItemRecheckResult> {
     const current = await this.store.getItem(itemId);
-    if (current === undefined) {
+    if (current === undefined || this.#policyForItem(current) === undefined) {
       throw new ArgosError("item_unknown", `unknown coordination item ${JSON.stringify(itemId)}`);
     }
     if (current.version !== input.version) throw conflict(itemId, "version_conflict");
@@ -403,9 +400,18 @@ export class CoordinationRuntime {
     const claims: Claim[] = [];
     const attempts: StageAttempt[] = [];
     const operations: Operation[] = [];
+    const blockers: Blocker[] = [];
+    const policyHash = this.#policyHash(policy);
     const seen = { evidence: new Set<string>(), claims: new Set<string>(), attempts: new Set<string>(), operations: new Set<string>() };
     for (const item of items) {
       itemsById[item.id] = item;
+      if (item.namespace === policy.namespace && item.policyHash === policyHash) {
+        for (const blocker of item.blockers ?? []) {
+          if (blocker.scope !== "item" || blocker.code === "human_required") {
+            blockers.push(blocker);
+          }
+        }
+      }
       const state = await this.store.readItemState(item.id);
       if (state === undefined) continue;
       for (const entry of state.evidence) {
@@ -441,6 +447,7 @@ export class CoordinationRuntime {
       items: itemsById,
       evidence,
       claims,
+      blockers,
       attempts,
       operations,
       resourceAliases: index.resourceAliases,
@@ -577,51 +584,65 @@ export class CoordinationRuntime {
           `fixture item ${item.id} does not belong to policy namespace/hash`,
         );
       }
+      const prior = existingById.get(item.id);
+      if (prior !== undefined) {
+        if (prior.namespace !== entry.namespace || prior.policyHash !== entry.hash) {
+          return failures(
+            "fixture_conflict",
+            `fixture item ${item.id} collides with an item outside policy namespace/hash`,
+          );
+        }
+        if (prior.externalKey !== item.externalKey) {
+          return failures(
+            "fixture_conflict",
+            `fixture item ${item.id} collides with an item for another externalKey`,
+          );
+        }
+        if (prior.version === 0 && canonicalJson(prior) !== canonicalJson(item)) {
+          return failures(
+            "fixture_conflict",
+            `fixture item ${item.id} collides with a different stored item`,
+          );
+        }
+      }
       // Fixture items are initial registrations. On replay the stored item may have advanced
       // through observations; observations carry later mutations and dedupe by id+payload.
     }
-    const knownItemIds = new Set<string>([...existingById.keys(), ...fixtureIds]);
-    for (const observation of snapshot.observations ?? []) {
-      if (!knownItemIds.has(observation.itemId)) {
+    const fixtureObservations = snapshot.observations ?? [];
+    for (const observation of fixtureObservations) {
+      const fixtureTarget = fixtureIds.has(observation.itemId);
+      const existingTarget = existingById.get(observation.itemId);
+      if (!fixtureTarget && existingTarget === undefined) {
         return failures(
           "fixture_invalid",
           `observation ${observation.id} names an unknown item`,
         );
       }
+      if (
+        existingTarget !== undefined &&
+        (existingTarget.namespace !== entry.namespace || existingTarget.policyHash !== entry.hash)
+      ) {
+        return failures(
+          "fixture_conflict",
+          `observation ${observation.id} targets an item outside policy namespace/hash`,
+        );
+      }
     }
 
-    let observationsApplied = 0;
-    for (const item of fixtureItems) {
-      const prior = existingById.get(item.id);
-      if (prior !== undefined) continue;
-      const registered = await this.store.registerItem(item, now);
-      if (registered.status === "conflict") {
-        return failures(
-          registered.code ?? "fixture_conflict",
-          `fixture item ${item.id} could not be registered`,
-        );
-      }
-    }
-    for (const observation of snapshot.observations ?? []) {
-      const current = await this.store.getItem(observation.itemId);
-      if (current === undefined) {
-        return failures("item_unknown", `observation ${observation.id} names an unknown item`);
-      }
-      const applied = await this.store.applyObservation(
-        {
-          ...observation,
-          expectedVersion: observation.expectedVersion ?? current.version,
-        },
-        now,
+    const batch = await this.store.applyFixtureBatch({
+      namespace: entry.namespace,
+      policyHash: entry.hash,
+      items: fixtureItems,
+      observations: fixtureObservations,
+      now,
+    });
+    if (batch.status === "conflict") {
+      return failures(
+        batch.code ?? "fixture_conflict",
+        batch.message ?? "fixture batch rejected",
       );
-      if (applied.status === "conflict") {
-        return failures(
-          applied.code ?? "observation_conflict",
-          `observation ${observation.id} conflicted`,
-        );
-      }
-      if (applied.status === "applied" || applied.status === "noop") observationsApplied += 1;
     }
+    const observationsApplied = batch.observationsApplied;
 
     const built = await this.#buildSnapshot(entry.policy);
     const { predictions, selected } = this.#predict(entry.policy, built, now);
@@ -659,24 +680,27 @@ export class CoordinationRuntime {
       (item) => item.namespace === entry.namespace && item.policyHash === entry.hash,
     );
     if (applyApiErrorObservations) {
-      for (const item of items) {
-        const observationId = `shadow-api-error-${sha256Text(
+      const observations = items.map((item) => ({
+        id: `shadow-api-error-${sha256Text(
           canonicalJson([entry.id, observedAt, item.id]),
-        ).slice(0, 32)}`;
-        const applied = await this.store.applyObservation(
-          {
-            id: observationId,
-            itemId: item.id,
-            epoch: item.epoch,
-            revision: item.revision,
-            kind: "api_error",
-            observedAt,
-            expectedVersion: item.version,
-            outcome: "unknown",
-          },
+        ).slice(0, 32)}`,
+        itemId: item.id,
+        epoch: item.epoch,
+        revision: item.revision,
+        kind: "api_error" as const,
+        observedAt,
+        expectedVersion: item.version,
+        outcome: "unknown" as const,
+      }));
+      if (observations.length > 0) {
+        const batch = await this.store.applyFixtureBatch({
+          namespace: entry.namespace,
+          policyHash: entry.hash,
+          items: [],
+          observations,
           now,
-        );
-        if (applied.status === "applied") observationsApplied += 1;
+        });
+        if (batch.status === "applied") observationsApplied = batch.observationsApplied;
       }
     }
     const record: ShadowRecord = {

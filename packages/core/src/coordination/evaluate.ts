@@ -342,6 +342,52 @@ function blockerReasons(item: WorkItem, repo: string, blockers: readonly Blocker
   return reasons;
 }
 
+/**
+ * Blockers owned by another item are shared only when their scope says so (repo,
+ * cross_repo, unknown), or when a clearly item-scoped human_required names the evaluated
+ * item. An item-scoped blocker on another item belongs to that item and must not leak to an
+ * unrelated item.
+ */
+function sharedBlockerReasons(item: WorkItem, repo: string, blockers: readonly Blocker[]): Reason[] {
+  const reasons: Reason[] = [];
+  for (const blocker of blockers) {
+    if (blocker.code === "human_required") {
+      if (blocker.scope === "item") {
+        if (blocker.itemId === item.id) {
+          reasons.push({
+            code: "human_required",
+            itemId: item.id,
+            ...(blocker.reasonKey === undefined ? {} : { reasonKey: blocker.reasonKey }),
+          });
+        } else if (blocker.itemId === undefined) {
+          reasons.push({
+            code: "repo_blocked",
+            repo,
+            ...(blocker.reasonKey === undefined ? {} : { reasonKey: blocker.reasonKey }),
+          });
+        }
+      } else if (blockerAffectsRepo(blocker, repo)) {
+        reasons.push({
+          code: "repo_blocked",
+          repo,
+          ...(blocker.reasonKey === undefined ? {} : { reasonKey: blocker.reasonKey }),
+        });
+      }
+      continue;
+    }
+    if (blocker.scope === "repo" || blocker.scope === "cross_repo" || blocker.scope === "unknown") {
+      if (blockerAffectsRepo(blocker, repo)) {
+        reasons.push({
+          code: "repo_blocked",
+          repo,
+          ...(blocker.reasonKey === undefined ? {} : { reasonKey: blocker.reasonKey }),
+        });
+      }
+    }
+  }
+  return reasons;
+}
+
 // ------------------------------------------------------------------ dependency checks
 
 function dependencySatisfied(
@@ -470,9 +516,18 @@ export function evaluate(
       reasons.push({ code: "retry_exhausted", stageId });
     }
 
-    // 2. Item/repo/cross-repo blockers, from the item record and the snapshot-wide list.
+    // 2. Item/repo/cross-repo blockers: the evaluated item's own blockers, the snapshot-wide
+    //    list, and shared blockers carried by other items in the snapshot.
+    const otherItemBlockers = Object.entries(snapshot.items)
+      .filter(([id]) => id !== item.id)
+      .flatMap(([, other]) =>
+        other.namespace === policy.namespace && other.policyHash === item.policyHash
+          ? [...(other.blockers ?? [])]
+          : [],
+      );
     reasons.push(
       ...blockerReasons(item, policy.repo, [...(item.blockers ?? []), ...(snapshot.blockers ?? [])]),
+      ...sharedBlockerReasons(item, policy.repo, otherItemBlockers),
     );
 
     // Dependencies: unknown item, failed/cancelled dependency, missing or stale fact, or a cycle
