@@ -39,13 +39,22 @@ function checkpointOf(task: TaskInspection | undefined): ScriptCheckpoint | unde
 }
 
 /**
- * The task id of the script child. A terminal task carries no checkpoint, so the id has to be
- * captured while it is still live and its receipt read afterwards with `getTaskRecord`.
+ * The task id of the script child. A terminal task carries no checkpoint, so the id is read from
+ * the durable task records (not from the live-only `inspect()` snapshot: a fast Linux script can
+ * settle before the first poll, which made waiting on `inspect()` a fixture race). The receipt is
+ * read afterwards with `getTaskRecord`.
  */
 async function scriptTaskId(host: ArgosHost, stepId = "run"): Promise<string> {
   let id: string | undefined;
   await waitForReal(async () => {
-    id = (await scriptTaskOf(host, stepId))?.record.id as unknown as string | undefined;
+    const page = await host.harness.commit(
+      (tx) => tx.scanTasks({ kind: "argos.script" }, 100, undefined),
+      host.context,
+    );
+    const match = page.items.find(
+      (candidate) => (candidate.input as { stepId?: string }).stepId === stepId,
+    );
+    id = match?.id as unknown as string | undefined;
     return id !== undefined;
   });
   return id as string;

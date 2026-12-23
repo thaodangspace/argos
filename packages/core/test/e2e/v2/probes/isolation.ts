@@ -24,9 +24,11 @@ import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
   accessSync,
+  chmodSync,
   constants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -36,6 +38,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -46,6 +49,70 @@ export const EVAL_TIMEOUT_MS = 1_000;
 export const EVAL_HEAP_LIMIT_MB = 64;
 export const COMPILE_HEAP_LIMIT_MB = 128;
 export const COMPILE_TIMEOUT_MS = 30_000;
+/**
+ * Operator-approved sampled total-RSS threshold for the workload tree (helper plus compiler/eval
+ * descendants) under decision B. This is a sampled monitor, not a hard cap: transient overshoot is
+ * possible and interval occurrence is not guaranteed. The entire tree is killed on observed
+ * excess; unavailable or incomplete accounting fails closed. An explicit hard-only requirement is
+ * still refused by `probeHardTreeRssCapability` before launch.
+ */
+export const WORKLOAD_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+export const EVAL_CPU_LIMIT_MS = 2_000;
+export const EVAL_PARENT_WATCHDOG_MS = 5_000;
+export const RESOURCE_SAMPLE_INTERVAL_MS = 20;
+
+/** Stable refusal code for approved execution when no hard aggregate-RSS mechanism is proven. */
+export const HARD_TREE_RSS_CAP_REFUSAL_CODE = "hard_tree_rss_cap_unsupported" as const;
+
+export interface HardTreeRssCapability {
+  readonly supported: boolean;
+  readonly platform: string;
+  readonly mechanism: null;
+  readonly code?: typeof HARD_TREE_RSS_CAP_REFUSAL_CODE;
+  readonly reason: string;
+}
+
+/**
+ * Conservative preflight for the operator-approved hard 256 MiB total-RSS ceiling across the whole
+ * workload tree (helper + compiler/evaluator descendants). Only a proven unprivileged kernel hard
+ * aggregate mechanism may return `supported: true`. Local round 3 observations found none on
+ * macOS or Ubuntu Orb: macOS has no cgroup memory controller, Seatbelt has no memory limit and
+ * per-process rlimits are not aggregate; Linux cgroup v2 memory limits require root or a delegated
+ * writable hierarchy (unprivileged cgroup2 mount returns EPERM and memory.max is root-owned).
+ * Per-process limits, heap ceilings, cgroup charge and VM size are not substitutes. Sampling is
+ * diagnostic only and is never an approved fallback.
+ */
+export function probeHardTreeRssCapability(platform: NodeJS.Platform = process.platform): HardTreeRssCapability {
+  if (platform === "darwin") {
+    return {
+      supported: false,
+      platform,
+      mechanism: null,
+      code: HARD_TREE_RSS_CAP_REFUSAL_CODE,
+      reason:
+        "macOS provides no unprivileged kernel hard aggregate-RSS limit for a workload tree " +
+        "(no cgroup memory controller, Seatbelt has no memory limit, and per-process rlimits are not aggregate)",
+    };
+  }
+  if (platform === "linux") {
+    return {
+      supported: false,
+      platform,
+      mechanism: null,
+      code: HARD_TREE_RSS_CAP_REFUSAL_CODE,
+      reason:
+        "Linux cgroup v2 memory limits require root or a delegated writable cgroup hierarchy " +
+        "(unprivileged cgroup2 mount returns EPERM and memory.max is not writable); per-process rlimits are not aggregate",
+    };
+  }
+  return {
+    supported: false,
+    platform,
+    mechanism: null,
+    code: HARD_TREE_RSS_CAP_REFUSAL_CODE,
+    reason: `no proven unprivileged hard aggregate-RSS mechanism exists for ${platform}`,
+  };
+}
 
 /** The only variables the helper receives; the launcher strips everything else with `env -i`. */
 export const PROBE_MINIMUM_ENV = Object.freeze({ LANG: "C", LC_ALL: "C", TZ: "UTC" }) satisfies Readonly<Record<string, string>>;
@@ -132,6 +199,20 @@ export interface FrameSizes {
   readonly responseFrameBytes: number;
 }
 
+export interface ProbeResourceMetrics {
+  /** Sampled total RSS threshold for the entire workload tree (helper + compiler/eval descendants). */
+  readonly memoryLimitBytes: number;
+  readonly sampleIntervalMs: number;
+  readonly samples: number;
+  readonly peakTreeRssBytes: number;
+  readonly peakTreeCpuMs: number;
+  readonly peakProcessCount: number;
+  readonly memoryLimitTriggered: boolean;
+  readonly cpuLimitMs: number | null;
+  readonly cpuLimitTriggered: boolean;
+  readonly monitor: "native-sampled-process-tree";
+}
+
 export interface ProbeProcessInfo {
   readonly pid?: number;
   readonly exitCode: number | null;
@@ -149,6 +230,8 @@ export interface ProbeResult<T = unknown> {
   readonly frame: FrameSizes;
   readonly wallMs: number;
   readonly process: ProbeProcessInfo;
+  /** Sampling/limit evidence for the whole workload tree (parent-measured). */
+  readonly resources?: ProbeResourceMetrics;
   /** Per-run marker carried in the helper argv so the E2E test can prove no process leaked. */
   readonly marker?: string;
 }
@@ -167,6 +250,29 @@ export interface IsolatedProbeOptions {
    * helper). The launcher must strip them before any helper/compiler workload starts.
    */
   readonly launcherEnv?: Readonly<Record<string, string>>;
+  /** Total-RSS threshold for the sampled monitor (default 256 MiB; not a hard cap). */
+  readonly memoryLimitBytes?: number;
+  /** Sampling interval for the parent tree monitor (default 20 ms). */
+  readonly sampleIntervalMs?: number;
+  /** Eval CPU limit in ms (default 2000); installed as RLIMIT_CPU, not only sampled. */
+  readonly evalCpuLimitMs?: number;
+  /** Test-only override for the compiled native addon path (fail-closed path tests). */
+  readonly nativeAddonPath?: string;
+  /** Test-only deterministic benign compiler fixture (30 s timeout and tree-memory proofs). */
+  readonly syntheticCompiler?: {
+    readonly mode: "timeout" | "allocate";
+    readonly megabytes?: number;
+    readonly marker: string;
+    /** Optional pre-allocation delay (ms) so the benign child can be observed before excess. */
+    readonly delayMs?: number;
+  };
+  /**
+   * Explicit hard-only requirement gate (retained for callers that demand a proven unprivileged
+   * hard aggregate-RSS mechanism): refuse before resolving primitives, building monitors or
+   * spawning when none exists. Approved execution under operator decision B uses the sampled
+   * workload-tree monitor and does not set this; there is no unmonitored fallback.
+   */
+  readonly requireHardTreeRssCap?: boolean;
 }
 
 export interface BaselineProbeOptions {
@@ -216,6 +322,389 @@ interface CompilerLocation {
   readonly binary: string;
 }
 
+export interface NativeAddonApi {
+  lockFcntl(fd: number): number;
+  unlockFcntl(fd: number): number;
+  lockFlock(fd: number): number;
+  unlockFlock(fd: number): number;
+  sampleProcessTree(rootPid: number):
+    | { readonly ok: true; readonly rssBytes: number; readonly cpuMs: number; readonly processCount: number }
+    | { readonly ok: false; readonly error: string; readonly code?: string };
+}
+
+export interface NativeAddonBuildResult {
+  readonly ok: boolean;
+  readonly path?: string;
+  readonly error?: ProbeError;
+}
+
+function findNodeIncludeDir(): string | null {
+  const candidates: string[] = [];
+  const nodedir = (process.config.variables as Record<string, unknown>)["nodedir"];
+  if (typeof nodedir === "string" && nodedir.length > 0) {
+    candidates.push(join(nodedir, "include", "node"));
+  }
+  candidates.push(
+    resolve(dirname(process.execPath), "..", "include", "node"),
+    join(dirname(process.execPath), "include", "node"),
+    "/usr/local/include/node",
+    "/opt/homebrew/include/node",
+    "/usr/include/node",
+  );
+  for (const candidate of candidates) {
+    if (existsSync(join(candidate, "node_api.h"))) return candidate;
+  }
+  return null;
+}
+
+function findNativeCompilerDriver(): string | null {
+  const override = process.env["CC"];
+  if (override !== undefined && override.trim().length > 0 && isExecutableFile(override.trim())) {
+    return override.trim();
+  }
+  const candidates = ["/usr/bin/cc", "/usr/bin/clang", "/usr/bin/gcc"];
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  const pathEnv = process.env["PATH"] ?? "";
+  for (const directory of pathEnv.split(":")) {
+    if (directory.length === 0) continue;
+    for (const name of ["cc", "clang", "gcc"]) {
+      const candidate = join(directory, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Compile the E2E-only `native.c` addon with the platform compiler and Node headers. Returns a
+ * refusal (never a fake fallback) when the toolchain or source asset is unavailable.
+ */
+export function buildNativeProbeAddon(outputDirectory: string): NativeAddonBuildResult {
+  const source = join(probesDir, "native.c");
+  if (!existsSync(source)) {
+    return {
+      ok: false,
+      error: { code: "resource_monitor_unavailable", message: `native probe addon source is missing: ${source}` },
+    };
+  }
+  const includeDir = findNodeIncludeDir();
+  if (includeDir === null) {
+    return {
+      ok: false,
+      error: { code: "resource_monitor_unavailable", message: "Node-API headers (node_api.h) are unavailable" },
+    };
+  }
+  const driver = findNativeCompilerDriver();
+  if (driver === null) {
+    return {
+      ok: false,
+      error: { code: "resource_monitor_unavailable", message: "a C compiler (cc/clang/gcc) is unavailable" },
+    };
+  }
+  mkdirSync(outputDirectory, { recursive: true, mode: 0o700 });
+  const output = join(outputDirectory, "argos_v2_probe_native.node");
+  const args = [
+    ...(process.platform === "darwin"
+      ? ["-dynamiclib", "-undefined", "dynamic_lookup"]
+      : ["-shared"]),
+    "-O2",
+    "-fPIC",
+    "-I",
+    includeDir,
+    "-o",
+    output,
+    source,
+  ];
+  const compiled = spawnSync(driver, args, {
+    encoding: "utf8",
+    timeout: 20_000,
+    env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", LANG: "C", LC_ALL: "C", TZ: "UTC" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (compiled.error !== undefined || compiled.status !== 0 || !existsSync(output)) {
+    try {
+      rmSync(output, { force: true });
+    } catch {
+      // Nothing was emitted.
+    }
+    const detail = `${compiled.stderr ?? ""} ${compiled.error?.message ?? ""}`.trim().slice(0, 400);
+    return {
+      ok: false,
+      error: {
+        code: "resource_monitor_unavailable",
+        message: `could not compile the native probe addon: ${detail || `exit ${String(compiled.status)}`}`,
+      },
+    };
+  }
+  chmodSync(output, 0o600);
+  return { ok: true, path: output };
+}
+
+function loadNativeAddon(path: string): NativeAddonApi | string {
+  try {
+    if (!existsSync(path) || !lstatSync(path).isFile()) return `native addon file is unavailable: ${path}`;
+    const require = createRequire(import.meta.url);
+    const loaded = require(path) as Partial<NativeAddonApi>;
+    const required: readonly (keyof NativeAddonApi)[] = [
+      "lockFcntl",
+      "unlockFcntl",
+      "lockFlock",
+      "unlockFlock",
+      "sampleProcessTree",
+    ];
+    for (const key of required) {
+      if (typeof loaded[key] !== "function") return `native addon is missing ${key}`;
+    }
+    return loaded as NativeAddonApi;
+  } catch (error) {
+    return error instanceof Error ? error.message.slice(0, 300) : "native addon failed to load";
+  }
+}
+
+let cachedMonitorAddon: { readonly path: string; readonly api: NativeAddonApi } | undefined;
+let cachedMonitorAddonDir: string | undefined;
+let monitorAddonExitRegistered = false;
+
+/** Remove the process-wide compiled addon cache (tests call it in afterAll; exit also cleans). */
+export function cleanupNativeProbeAddonCache(): void {
+  if (cachedMonitorAddonDir !== undefined) {
+    try {
+      rmSync(cachedMonitorAddonDir, { recursive: true, force: true });
+    } catch {
+      // Best effort.
+    }
+    cachedMonitorAddonDir = undefined;
+  }
+  cachedMonitorAddon = undefined;
+}
+
+function monitorAddonFor(
+  options: { readonly nativeAddonPath?: string } = {},
+): { readonly ok: true; readonly addon: NativeAddonApi } | { readonly ok: false; readonly error: ProbeError } {
+  if (options.nativeAddonPath !== undefined) {
+    const loaded = loadNativeAddon(options.nativeAddonPath);
+    if (typeof loaded === "string") {
+      return { ok: false, error: { code: "resource_monitor_unavailable", message: loaded } };
+    }
+    return { ok: true, addon: loaded };
+  }
+  if (cachedMonitorAddon !== undefined) return { ok: true, addon: cachedMonitorAddon.api };
+  const directory = mkdtempSync(join(tmpdir(), "argos-v2-native-"));
+  chmodSync(directory, 0o700);
+  cachedMonitorAddonDir = directory;
+  if (!monitorAddonExitRegistered) {
+    monitorAddonExitRegistered = true;
+    process.once("exit", () => cleanupNativeProbeAddonCache());
+  }
+  const built = buildNativeProbeAddon(directory);
+  if (!built.ok || built.path === undefined) {
+    cleanupNativeProbeAddonCache();
+    return {
+      ok: false,
+      error: built.error ?? { code: "resource_monitor_unavailable", message: "native probe addon build failed" },
+    };
+  }
+  const loaded = loadNativeAddon(built.path);
+  if (typeof loaded === "string") {
+    cleanupNativeProbeAddonCache();
+    return { ok: false, error: { code: "resource_monitor_unavailable", message: loaded } };
+  }
+  // The addon is mapped into this process once loaded; unlink the temp artifact immediately so a
+  // worker killed without running exit hooks cannot leave a native file behind. POSIX keeps the
+  // mapped library alive until the process exits.
+  try {
+    rmSync(directory, { recursive: true, force: true });
+  } catch {
+    // The exit hook still cleans the directory if the unlink failed.
+  }
+  cachedMonitorAddonDir = undefined;
+  cachedMonitorAddon = { path: built.path, api: loaded };
+  return { ok: true, addon: loaded };
+}
+
+export interface RssMonitorPreflightResult {
+  readonly ok: boolean;
+  readonly error?: ProbeError;
+}
+
+/**
+ * Pre-launch accounting preflight for approved execution: load/build the native tree sampler and
+ * prove it can observe a live process tree (this process). It never spawns a compiler or workload.
+ * Any build/load/sample/validation failure refuses before any workload launch.
+ */
+export function preflightWorkloadRssMonitor(
+  options: { readonly nativeAddonPath?: string } = {},
+): RssMonitorPreflightResult {
+  const monitorAddon = monitorAddonFor(options);
+  if (!monitorAddon.ok) return { ok: false, error: monitorAddon.error };
+  let snapshot: ReturnType<NativeAddonApi["sampleProcessTree"]>;
+  try {
+    snapshot = monitorAddon.addon.sampleProcessTree(process.pid);
+  } catch (error) {
+    return {
+      ok: false,
+      error: {
+        code: "resource_monitor_unavailable",
+        message: `the workload tree monitor preflight threw: ${error instanceof Error ? error.message : String(error)}`,
+      },
+    };
+  }
+  if (!snapshot.ok) {
+    return {
+      ok: false,
+      error: {
+        code: "resource_monitor_unavailable",
+        message: `the workload tree monitor preflight could not sample accounting: ${snapshot.error}`,
+      },
+    };
+  }
+  if (
+    !Number.isFinite(snapshot.rssBytes) ||
+    !Number.isFinite(snapshot.cpuMs) ||
+    !Number.isInteger(snapshot.processCount) ||
+    snapshot.rssBytes < 0 ||
+    snapshot.cpuMs < 0 ||
+    snapshot.processCount <= 0
+  ) {
+    return {
+      ok: false,
+      error: {
+        code: "resource_monitor_unavailable",
+        message: "the workload tree monitor preflight returned a malformed or zero-process snapshot",
+      },
+    };
+  }
+  return { ok: true };
+}
+
+interface SyntheticCompilerFixture {
+  readonly location: CompilerLocation;
+  readonly root: string;
+}
+
+function createSyntheticCompilerFixture(
+  platform: "darwin" | "linux",
+  spec: NonNullable<IsolatedProbeOptions["syntheticCompiler"]>,
+): { readonly ok: true; readonly fixture: SyntheticCompilerFixture } | { readonly ok: false; readonly error: ProbeError } {
+  if (!/^[A-Za-z0-9._-]{1,80}$/u.test(spec.marker)) {
+    return { ok: false, error: { code: "invalid_request", message: "synthetic compiler marker must be a bounded token" } };
+  }
+  const megabytes = spec.megabytes ?? 0;
+  if (spec.mode === "allocate" && (!Number.isInteger(megabytes) || megabytes < 1 || megabytes > 1024)) {
+    return { ok: false, error: { code: "invalid_request", message: "synthetic compiler megabytes must be 1..1024" } };
+  }
+  const delayMs = spec.delayMs ?? 0;
+  if (!Number.isInteger(delayMs) || delayMs < 0 || delayMs > 10_000) {
+    return { ok: false, error: { code: "invalid_request", message: "synthetic compiler delayMs must be 0..10000" } };
+  }
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "argos-v2-compiler-")));
+  chmodSync(root, 0o700);
+  const binary = join(root, "tsc");
+  if (platform === "darwin") {
+    const interpreter = REAL_NODE;
+    const markerLiteral = JSON.stringify(spec.marker);
+    const body =
+      spec.mode === "timeout"
+        ? [
+            `process.title = ${markerLiteral};`,
+            "const { spawn } = require('node:child_process');",
+            `const child = spawn(process.execPath, ['-e', "process.title = ${spec.marker}; setInterval(() => {}, 1000);"], { stdio: 'ignore' });`,
+            "void child;",
+            "setInterval(() => {}, 1000);",
+            "",
+          ].join("\n")
+        : [
+            `process.title = ${markerLiteral};`,
+            `const megabytes = ${String(megabytes)};`,
+            `const delayMs = ${String(delayMs)};`,
+            "const buffers = [];",
+            "function allocate() {",
+            "  for (let index = 0; index < megabytes; index += 1) {",
+            "    buffers.push(Buffer.alloc(1024 * 1024, index & 255));",
+            "  }",
+            "}",
+            "if (delayMs > 0) {",
+            "  setTimeout(allocate, delayMs);",
+            "} else {",
+            "  allocate();",
+            "}",
+            "setInterval(() => {}, 1000);",
+            "",
+          ].join("\n");
+    try {
+      writeFileSync(binary, `#!${interpreter}\n${body}`, { mode: 0o755 });
+      chmodSync(binary, 0o755);
+    } catch (error) {
+      rmSync(root, { recursive: true, force: true });
+      return {
+        ok: false,
+        error: {
+          code: "resource_monitor_unavailable",
+          message: `could not create the synthetic compiler fixture: ${error instanceof Error ? error.message : "unknown"}`,
+        },
+      };
+    }
+    return { ok: true, fixture: { location: { libDir: root, binary }, root } };
+  }
+  // Linux chroot: compile a native benign fixture (a shebang script's interpreter path inside
+  // the mount namespace returned EACCES). It overwrites argv[0] with the bounded marker so ps can
+  // prove child cleanup, then either forks a quiet child or holds touched memory and pauses.
+  const driver = findNativeCompilerDriver();
+  if (driver === null) {
+    rmSync(root, { recursive: true, force: true });
+    return {
+      ok: false,
+      error: { code: "resource_monitor_unavailable", message: "a C compiler is unavailable for the synthetic compiler fixture" },
+    };
+  }
+  const markerC = spec.marker.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+  const source = [
+    "#include <stdlib.h>",
+    "#include <string.h>",
+    "#include <time.h>",
+    "#include <unistd.h>",
+    "#include <sys/types.h>",
+    "#define FIXTURE_MARKER \"" + markerC + "\"",
+    "static void retitle(int argc, char **argv) {",
+    "  if (argc > 0 && argv[0] != NULL) {",
+    "    size_t len = strlen(argv[0]);",
+    "    size_t mlen = strlen(FIXTURE_MARKER);",
+    "    size_t n = mlen < len ? mlen : len - 1;",
+    "    if (n > 0) { memcpy(argv[0], FIXTURE_MARKER, n); argv[0][n] = '\\0'; }",
+    "  }",
+    "}",
+    "int main(int argc, char **argv) {",
+    "  retitle(argc, argv);",
+    spec.mode === "timeout"
+      ? "  pid_t child = fork(); if (child == 0) { for (;;) pause(); } for (;;) pause();"
+      : `  if (${String(delayMs)} > 0) { struct timespec ts; ts.tv_sec = ${String(Math.floor(delayMs / 1000))}; ts.tv_nsec = ${String((delayMs % 1000) * 1_000_000)}L; nanosleep(&ts, NULL); } size_t bytes = (size_t)${String(megabytes)} * 1024u * 1024u; char *p = (char *)malloc(bytes); if (p == NULL) return 3; for (size_t i = 0; i < bytes; i += 4096u) p[i] = (char)(i & 255); for (;;) pause();`,
+    "  return 0;",
+    "}",
+    "",
+  ].join("\n");
+  const compiled = spawnSync(driver, ["-O2", "-x", "c", "-o", binary, "-"], {
+    input: source,
+    encoding: "utf8",
+    timeout: 20_000,
+    env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", LANG: "C", LC_ALL: "C", TZ: "UTC" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  if (compiled.error !== undefined || compiled.status !== 0 || !existsSync(binary)) {
+    rmSync(root, { recursive: true, force: true });
+    return {
+      ok: false,
+      error: {
+        code: "resource_monitor_unavailable",
+        message: `could not compile the synthetic compiler fixture: ${(compiled.stderr ?? compiled.error?.message ?? "").slice(0, 300)}`,
+      },
+    };
+  }
+  chmodSync(binary, 0o755);
+  return { ok: true, fixture: { location: { libDir: root, binary }, root } };
+}
+
 interface LinuxTools {
   readonly unshare: string;
   readonly sh: string;
@@ -232,6 +721,18 @@ interface LinuxTools {
   readonly benignExecutable: string;
 }
 
+interface MonitorState {
+  readonly memoryLimitBytes: number;
+  readonly sampleIntervalMs: number;
+  readonly cpuLimitMs: number | null;
+  samples: number;
+  peakTreeRssBytes: number;
+  peakTreeCpuMs: number;
+  peakProcessCount: number;
+  memoryTriggered: boolean;
+  failure?: string;
+}
+
 interface ChildRun {
   readonly stdout: Buffer;
   readonly stderr: string;
@@ -243,6 +744,7 @@ interface ChildRun {
   readonly wallMs: number;
   readonly pid?: number;
   readonly marker: string;
+  readonly monitor?: MonitorState;
 }
 
 function isExecutableFile(candidate: string): boolean {
@@ -334,10 +836,11 @@ function linuxSeccompWrapperSource(): string {
     "import errno",
     "import os",
     "import platform",
+    "import resource",
     "import struct",
     "import sys",
     "",
-    "root, heap, mode, marker, handshake = sys.argv[1:6]",
+    "root, heap, mode, marker, handshake, cpu_seconds = sys.argv[1:7]",
     "machine = platform.machine()",
     "if machine == \"aarch64\":",
     "    clone_nr = 220",
@@ -392,6 +895,13 @@ function linuxSeccompWrapperSource(): string {
     "    node_args.append(\"--handshake\")",
     "node_args.append(\"--probe-marker=\" + marker)",
     "minimal_env = {\"LANG\": \"C\", \"LC_ALL\": \"C\", \"TZ\": \"UTC\"}",
+    "cpu_limit = int(cpu_seconds)",
+    "if cpu_limit > 0:",
+    "    try:",
+    "        resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit + 1))",
+    "    except Exception as error:",
+    "        print(\"argos-v2-probe: RLIMIT_CPU unavailable: \" + str(error), file=sys.stderr)",
+    "        sys.exit(125)",
     "os.chroot(root)",
     "os.chdir(\"/\")",
     "if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:",
@@ -416,8 +926,9 @@ function linuxSetupScript(input: {
   readonly marker: string;
   readonly heapLimitMb: number;
   readonly restrictProcesses: boolean;
+  readonly cpuLimitSeconds: number;
 }): string {
-  const { root, tools, libraries, helperSource, workMode, compiler, handshake, marker, heapLimitMb, restrictProcesses } = input;
+  const { root, tools, libraries, helperSource, workMode, compiler, handshake, marker, heapLimitMb, restrictProcesses, cpuLimitSeconds } = input;
   const at = (suffix: string): string => shellQuote(`${root}${suffix}`);
   const lines: string[] = [];
   lines.push("set -e");
@@ -463,7 +974,7 @@ function linuxSetupScript(input: {
     lines.push(...linuxSeccompWrapperSource().split("\n"));
     lines.push("ARGOS_SECCOMP_WRAPPER");
     lines.push(
-      `${shellQuote(tools.env)} -i LANG=C LC_ALL=C TZ=UTC ${shellQuote(tools.python)} ${at("/probe/seccomp_exec.py")} ${shellQuote(root)} ${shellQuote(String(heapLimitMb))} ${shellQuote(workMode)} ${shellQuote(marker)} ${handshake ? "1" : "0"} <&3 &`,
+      `${shellQuote(tools.env)} -i LANG=C LC_ALL=C TZ=UTC ${shellQuote(tools.python)} ${at("/probe/seccomp_exec.py")} ${shellQuote(root)} ${shellQuote(String(heapLimitMb))} ${shellQuote(workMode)} ${shellQuote(marker)} ${handshake ? "1" : "0"} ${shellQuote(String(cpuLimitSeconds))} <&3 &`,
     );
   } else {
     lines.push(`${shellQuote(tools.env)} -i LANG=C LC_ALL=C TZ=UTC ${shellQuote(tools.chroot)} ${shellQuote(root)} /usr/local/bin/node ${nodeArgsShell} <&3 &`);
@@ -680,7 +1191,11 @@ function darwinProfile(input: {
     "(deny default)",
     `(allow process-exec ${execFilters.join(" ")})`,
   ];
-  if (allowFork) lines.push("(allow process-fork)");
+  if (allowFork) {
+    lines.push("(allow process-fork)");
+    // The trusted compile helper must be able to stop its own compiler child at the 30 s timeout.
+    lines.push("(allow signal (target children))");
+  }
   lines.push("(allow signal (target self))");
   // Node/libuv probes the system temp directory even when TMPDIR is unset; metadata only
   // (no content read), and /private/tmp file contents remain denied (tested by the sentinel).
@@ -718,6 +1233,12 @@ function runChild(input: {
   readonly requestFd?: 0 | 3;
   readonly timeoutMs: number;
   readonly marker: string;
+  readonly monitor?: {
+    readonly addon: NativeAddonApi;
+    readonly memoryLimitBytes: number;
+    readonly sampleIntervalMs: number;
+    readonly cpuLimitMs: number | null;
+  };
 }): Promise<ChildRun> {
   const started = Date.now();
   return new Promise((resolvePromise) => {
@@ -727,6 +1248,19 @@ function runChild(input: {
       settled = true;
       resolvePromise(result);
     };
+    let monitorState: MonitorState | undefined;
+    if (input.monitor !== undefined) {
+      monitorState = {
+        memoryLimitBytes: input.monitor.memoryLimitBytes,
+        sampleIntervalMs: input.monitor.sampleIntervalMs,
+        cpuLimitMs: input.monitor.cpuLimitMs,
+        samples: 0,
+        peakTreeRssBytes: 0,
+        peakTreeCpuMs: 0,
+        peakProcessCount: 0,
+        memoryTriggered: false,
+      };
+    }
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(input.command, [...input.args], {
@@ -746,6 +1280,7 @@ function runChild(input: {
         spawnError: error instanceof Error ? error : new Error(String(error)),
         wallMs: Date.now() - started,
         marker: input.marker,
+        ...(monitorState === undefined ? {} : { monitor: monitorState }),
       });
       return;
     }
@@ -771,10 +1306,121 @@ function runChild(input: {
     const stderrLimit = 64 * 1024;
     let timedOut = false;
     let spawnError: Error | null = null;
-    const timer = setTimeout(() => {
+    let monitorTimer: ReturnType<typeof setInterval> | undefined;
+    let monitorDecisionTimer: ReturnType<typeof setTimeout> | undefined;
+    let childExited = false;
+    const clearTimers = (): void => {
+      clearTimeout(watchdogTimer);
+      if (monitorDecisionTimer !== undefined) {
+        clearTimeout(monitorDecisionTimer);
+        monitorDecisionTimer = undefined;
+      }
+      if (monitorTimer !== undefined) {
+        clearInterval(monitorTimer);
+        monitorTimer = undefined;
+      }
+    };
+    const rootExitVerified = (): boolean => {
+      if (childExited || child.exitCode !== null || child.signalCode !== null) return true;
+      if (typeof pid !== "number" || pid <= 0) return false;
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ESRCH";
+      }
+    };
+    child.once("exit", () => {
+      childExited = true;
+    });
+    const watchdogTimer = setTimeout(() => {
       timedOut = true;
       killGroup();
     }, input.timeoutMs);
+    const monitorInput = input.monitor;
+    if (monitorState !== undefined && monitorInput !== undefined) {
+      const stopMonitor = (): void => {
+        if (monitorTimer !== undefined) {
+          clearInterval(monitorTimer);
+          monitorTimer = undefined;
+        }
+      };
+      const failMonitor = (message: string): void => {
+        if (monitorState === undefined) return;
+        monitorState.failure = message;
+        stopMonitor();
+        killGroup();
+      };
+      const sample = (): void => {
+        if (settled || typeof pid !== "number" || pid <= 0) return;
+        if (monitorState.memoryTriggered || monitorState.failure !== undefined) {
+          return;
+        }
+        let snapshot: ReturnType<NativeAddonApi["sampleProcessTree"]>;
+        try {
+          snapshot = monitorInput.addon.sampleProcessTree(pid);
+        } catch (error) {
+          failMonitor(`native sampler threw: ${error instanceof Error ? error.message : String(error)}`);
+          return;
+        }
+        if (!snapshot.ok) {
+          if (rootExitVerified()) {
+            // Verified exit of the workload root (child exit event or no such process): a missing
+            // snapshot after exit is not missing accounting while the workload is active.
+            stopMonitor();
+            return;
+          }
+          if (snapshot.code === "root_not_found") {
+            // A root that disappeared between spawn and the exit event is a verified exit once the
+            // child exit is observed; a root that is alive but unobservable is missing accounting
+            // and fails closed after the short confirmation window.
+            stopMonitor();
+            monitorDecisionTimer = setTimeout(() => {
+              monitorDecisionTimer = undefined;
+              if (settled || monitorState.memoryTriggered || monitorState.failure !== undefined) return;
+              if (rootExitVerified()) return;
+              failMonitor(snapshot.error.length > 0 ? snapshot.error : "root process is not present in the process snapshot");
+            }, 50);
+            return;
+          }
+          failMonitor(snapshot.error.length > 0 ? snapshot.error : "native sampler reported unavailable accounting");
+          return;
+        }
+        if (
+          !Number.isFinite(snapshot.rssBytes) ||
+          !Number.isFinite(snapshot.cpuMs) ||
+          !Number.isInteger(snapshot.processCount) ||
+          snapshot.rssBytes < 0 ||
+          snapshot.cpuMs < 0
+        ) {
+          if (rootExitVerified()) {
+            stopMonitor();
+            return;
+          }
+          failMonitor("native sampler returned a malformed process tree snapshot");
+          return;
+        }
+        if (snapshot.processCount <= 0) {
+          if (rootExitVerified()) {
+            stopMonitor();
+            return;
+          }
+          failMonitor("native sampler reported zero processes while the workload root was still active");
+          return;
+        }
+        monitorState.samples += 1;
+        if (snapshot.rssBytes > monitorState.peakTreeRssBytes) monitorState.peakTreeRssBytes = snapshot.rssBytes;
+        if (snapshot.cpuMs > monitorState.peakTreeCpuMs) monitorState.peakTreeCpuMs = snapshot.cpuMs;
+        if (snapshot.processCount > monitorState.peakProcessCount) monitorState.peakProcessCount = snapshot.processCount;
+        if (snapshot.rssBytes > monitorState.memoryLimitBytes) {
+          monitorState.memoryTriggered = true;
+          stopMonitor();
+          killGroup();
+        }
+      };
+      sample();
+      monitorTimer = setInterval(sample, monitorInput.sampleIntervalMs);
+    }
     child.stdout?.on("data", (chunk: Buffer) => {
       if (stdoutOverflow) return;
       if (stdoutBytes + chunk.length > MAX_FRAME_BYTES + 4 + 1) {
@@ -792,7 +1438,7 @@ function runChild(input: {
     });
     child.once("error", (error) => {
       spawnError = error;
-      clearTimeout(timer);
+      clearTimers();
       killGroup();
       finish({
         stdout: Buffer.alloc(0),
@@ -805,6 +1451,7 @@ function runChild(input: {
         wallMs: Date.now() - started,
         ...(typeof pid === "number" ? { pid } : {}),
         marker: input.marker,
+        ...(monitorState === undefined ? {} : { monitor: monitorState }),
       });
     });
     child.stdin?.on("error", () => {
@@ -832,7 +1479,7 @@ function runChild(input: {
       }
     }
     child.once("close", (code, signal) => {
-      clearTimeout(timer);
+      clearTimers();
       if (typeof pid === "number" && pid > 0) {
         try {
           process.kill(-pid, "SIGKILL");
@@ -853,6 +1500,7 @@ function runChild(input: {
         wallMs: Date.now() - started,
         ...(typeof pid === "number" ? { pid } : {}),
         marker: input.marker,
+        ...(monitorState === undefined ? {} : { monitor: monitorState }),
       };
       finish(result);
     });
@@ -950,6 +1598,32 @@ function resultFromRun(mode: string, run: ChildRun, requestPayloadBytes: number,
     timedOut: run.timedOut,
     stderr: run.stderr,
   };
+  const monitor = run.monitor;
+  const cpuLimitMs = monitor === undefined ? null : monitor.cpuLimitMs;
+  const cpuTriggered =
+    cpuLimitMs !== null &&
+    monitor !== undefined &&
+    !monitor.memoryTriggered &&
+    !run.timedOut &&
+    (run.signal === "SIGXCPU" ||
+      // A POSIX shell/unshare parent reports the child's SIGXCPU (24) as exit code 128 + 24.
+      run.exitCode === 128 + 24 ||
+      (run.signal === "SIGKILL" && monitor.peakTreeCpuMs >= cpuLimitMs * 0.75));
+  const resources: ProbeResourceMetrics | undefined =
+    monitor === undefined
+      ? undefined
+      : {
+          memoryLimitBytes: monitor.memoryLimitBytes,
+          sampleIntervalMs: monitor.sampleIntervalMs,
+          samples: monitor.samples,
+          peakTreeRssBytes: monitor.peakTreeRssBytes,
+          peakTreeCpuMs: monitor.peakTreeCpuMs,
+          peakProcessCount: monitor.peakProcessCount,
+          memoryLimitTriggered: monitor.memoryTriggered,
+          cpuLimitMs,
+          cpuLimitTriggered: cpuTriggered,
+          monitor: "native-sampled-process-tree",
+        };
   const emptyFrame: FrameSizes = {
     requestPayloadBytes,
     requestFrameBytes,
@@ -963,13 +1637,38 @@ function resultFromRun(mode: string, run: ChildRun, requestPayloadBytes: number,
     frame: emptyFrame,
     wallMs: run.wallMs,
     process: processInfo,
+    ...(resources === undefined ? {} : { resources }),
     marker: run.marker,
   });
   if (run.spawnError !== null) {
     return refused({ code: "isolation_unavailable", message: run.spawnError.message });
   }
+  if (monitor?.failure !== undefined) {
+    return refused({
+      code: "resource_monitor_unavailable",
+      message: `the workload tree monitor failed closed: ${monitor.failure}`,
+    });
+  }
+  if (monitor?.memoryTriggered === true) {
+    return refused({
+      code: "memory_limit_exceeded",
+      message: `the workload tree exceeded its ${String(monitor.memoryLimitBytes)} byte sampled total-RSS threshold`,
+    });
+  }
+  if (cpuTriggered) {
+    return refused({
+      code: "evaluation_cpu_limit",
+      message: `the evaluation exceeded its ${String(cpuLimitMs)} ms OS CPU limit`,
+    });
+  }
   if (run.timedOut) {
     return refused({ code: "probe_timeout", message: `helper exceeded the parent wall watchdog` });
+  }
+  if (run.exitCode === 125 && run.stdout.length < 4) {
+    return refused({
+      code: "resource_limit_unavailable",
+      message: "the launcher could not install the OS CPU limit (fail closed)",
+    });
   }
   if (run.stdoutOverflow) {
     return refused({ code: "frame_too_large", message: "helper response exceeded the parent frame bound" });
@@ -995,6 +1694,7 @@ function resultFromRun(mode: string, run: ChildRun, requestPayloadBytes: number,
       frame,
       wallMs: run.wallMs,
       process: processInfo,
+      ...(resources === undefined ? {} : { resources }),
       marker: run.marker,
     };
   }
@@ -1011,6 +1711,7 @@ function resultFromRun(mode: string, run: ChildRun, requestPayloadBytes: number,
     frame,
     wallMs: run.wallMs,
     process: processInfo,
+    ...(resources === undefined ? {} : { resources }),
     marker: run.marker,
     ...(decoded.metrics !== undefined ? { metrics: decoded.metrics } : {}),
   };
@@ -1032,7 +1733,43 @@ function refusal(mode: string, code: string, message: string): ProbeResult {
 }
 
 function modeTimeout(mode: ProbeMode): number {
-  return mode === "compile" ? 45_000 : 15_000;
+  if (mode === "compile") return 45_000;
+  if (mode === "eval") return EVAL_PARENT_WATCHDOG_MS;
+  return 15_000;
+}
+
+function effectiveProbeTimeout(mode: ProbeMode, options: IsolatedProbeOptions): number {
+  const requested = options.timeoutMs ?? modeTimeout(mode);
+  // One independent whole-eval parent watchdog (5 s) even when a test passes a larger override;
+  // the OS CPU limit and helper VM timeout are separate controls, not substitutes for it.
+  return mode === "eval" ? Math.min(requested, EVAL_PARENT_WATCHDOG_MS) : requested;
+}
+
+function resourceLimitsFor(
+  mode: ProbeMode,
+  options: IsolatedProbeOptions,
+): { readonly ok: true; readonly memoryLimitBytes: number; readonly sampleIntervalMs: number; readonly cpuLimitMs: number | null } | { readonly ok: false; readonly error: ProbeError } {
+  const memoryLimitBytes = options.memoryLimitBytes ?? WORKLOAD_MEMORY_LIMIT_BYTES;
+  if (!Number.isInteger(memoryLimitBytes) || memoryLimitBytes < 1) {
+    return { ok: false, error: { code: "invalid_request", message: "memoryLimitBytes must be a positive integer" } };
+  }
+  const sampleIntervalMs = options.sampleIntervalMs ?? RESOURCE_SAMPLE_INTERVAL_MS;
+  if (!Number.isInteger(sampleIntervalMs) || sampleIntervalMs < 1 || sampleIntervalMs > 1_000) {
+    return { ok: false, error: { code: "invalid_request", message: "sampleIntervalMs must be 1..1000" } };
+  }
+  const rawCpuLimit = mode === "eval" ? (options.evalCpuLimitMs ?? EVAL_CPU_LIMIT_MS) : null;
+  if (rawCpuLimit !== null && (!Number.isInteger(rawCpuLimit) || rawCpuLimit < 0)) {
+    return { ok: false, error: { code: "invalid_request", message: "evalCpuLimitMs must be a non-negative integer" } };
+  }
+  // 0 is a test-only control that isolates the wall budget from the CPU ceiling; the eval CPU
+  // default remains 2000 ms. Compile mode never installs a CPU limit.
+  const cpuLimitMs = rawCpuLimit === 0 ? null : rawCpuLimit;
+  return {
+    ok: true,
+    memoryLimitBytes,
+    sampleIntervalMs,
+    cpuLimitMs,
+  };
 }
 
 async function runMacIsolated(
@@ -1047,18 +1784,36 @@ async function runMacIsolated(
   if (envBinary === null) return refusal(mode, "isolation_unavailable", "the macOS environment sanitizer (/usr/bin/env) is unavailable");
   if (!isExecutableFile(REAL_NODE)) return refusal(mode, "isolation_unavailable", "the Node executable is unavailable");
   if (!existsSync(helperSourcePath)) return refusal(mode, "isolation_unavailable", "the probe helper source is unavailable");
-  const compiler = mode === "compile" ? resolveCompiler("darwin") : null;
-  if (mode === "compile" && compiler === null) {
-    return refusal(mode, "isolation_unavailable", "the pinned TypeScript darwin compiler asset is unavailable");
-  }
-  const grants = darwinBaseGrants(compiler);
-  if (typeof grants === "string") return refusal(mode, "isolation_unavailable", grants);
-  const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "argos-v2-probe-mac-")));
-  const workDir = join(tempRoot, "work");
-  const toolDir = join(tempRoot, "tool");
-  mkdirSync(workDir, { mode: 0o700 });
-  mkdirSync(toolDir, { mode: 0o700 });
+  const shell = mode === "eval" ? firstExecutable(["/bin/sh", "/usr/bin/sh"]) : null;
+  if (mode === "eval" && shell === null) return refusal(mode, "isolation_unavailable", "the macOS shell is unavailable for the CPU limit launcher");
+  const limits = resourceLimitsFor(mode, options);
+  if (!limits.ok) return refusal(mode, limits.error.code, limits.error.message);
+  const monitorAddon = monitorAddonFor(options);
+  if (!monitorAddon.ok) return refusal(mode, monitorAddon.error.code, monitorAddon.error.message);
+  let fixtureRoot: string | undefined;
+  let tempRoot: string | undefined;
   try {
+    let compiler: CompilerLocation | null = null;
+    if (mode === "compile") {
+      if (options.syntheticCompiler !== undefined) {
+        const fixture = createSyntheticCompilerFixture("darwin", options.syntheticCompiler);
+        if (!fixture.ok) return refusal(mode, fixture.error.code, fixture.error.message);
+        fixtureRoot = fixture.fixture.root;
+        compiler = fixture.fixture.location;
+      } else {
+        compiler = resolveCompiler("darwin");
+      }
+      if (compiler === null) {
+        return refusal(mode, "isolation_unavailable", "the pinned TypeScript darwin compiler asset is unavailable");
+      }
+    }
+    const grants = darwinBaseGrants(compiler);
+    if (typeof grants === "string") return refusal(mode, "isolation_unavailable", grants);
+    tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "argos-v2-probe-mac-")));
+    const workDir = join(tempRoot, "work");
+    const toolDir = join(tempRoot, "tool");
+    mkdirSync(workDir, { mode: 0o700 });
+    mkdirSync(toolDir, { mode: 0o700 });
     copyFileSync(helperSourcePath, join(toolDir, "helper.ts"));
     writeFileSync(join(toolDir, "package.json"), '{"type":"module"}\n', { mode: 0o600 });
     const profilePath = join(tempRoot, "profile.sb");
@@ -1071,21 +1826,33 @@ async function runMacIsolated(
     // sandbox-exec itself can inject CoreFoundation/locale variables before the workload; run the
     // helper through `env -i` inside the profile so only the pinned variables reach Node.
     const minimumEnvArgs = Object.entries(PROBE_MINIMUM_ENV).map(([key, value]) => `${key}=${value}`);
+    const sandboxArgs = ["-f", profilePath, envBinary, "-i", ...minimumEnvArgs, REAL_NODE, ...nodeArgs];
+    const cpuSeconds = limits.cpuLimitMs === null ? 0 : Math.ceil(limits.cpuLimitMs / 1000);
+    const wrapCpuLimit = mode === "eval" && shell !== null && limits.cpuLimitMs !== null;
     const run = await runChild({
-      command: primitive,
-      args: ["-f", profilePath, envBinary, "-i", ...minimumEnvArgs, REAL_NODE, ...nodeArgs],
+      command: wrapCpuLimit ? shell : primitive,
+      args: wrapCpuLimit
+        ? ["-c", `ulimit -t ${String(cpuSeconds)} || exit 125; exec "$@"`, "sh", primitive, ...sandboxArgs]
+        : sandboxArgs,
       env: { ...PROBE_MINIMUM_ENV, ...(options.launcherEnv ?? {}) },
       cwd: workDir,
       request,
       ...(rawHeaderBytes !== undefined ? { rawHeaderBytes } : {}),
-      timeoutMs: options.timeoutMs ?? modeTimeout(mode),
+      timeoutMs: effectiveProbeTimeout(mode, options),
       marker,
+      monitor: {
+        addon: monitorAddon.addon,
+        memoryLimitBytes: limits.memoryLimitBytes,
+        sampleIntervalMs: limits.sampleIntervalMs,
+        cpuLimitMs: limits.cpuLimitMs,
+      },
     });
     const payloadBytes = request === null ? 0 : request.length;
     const frameBytes = request === null ? (rawHeaderBytes !== undefined ? 4 : 0) : request.length + 4;
     return resultFromRun(mode, run, payloadBytes, frameBytes);
   } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
+    if (tempRoot !== undefined) rmSync(tempRoot, { recursive: true, force: true });
+    if (fixtureRoot !== undefined) rmSync(fixtureRoot, { recursive: true, force: true });
   }
 }
 
@@ -1099,14 +1866,30 @@ async function runLinuxIsolated(
   if (typeof tools === "string") return refusal(mode, "isolation_unavailable", tools);
   if (!isExecutableFile(REAL_NODE)) return refusal(mode, "isolation_unavailable", "the Node executable is unavailable");
   if (!existsSync(helperSourcePath)) return refusal(mode, "isolation_unavailable", "the probe helper source is unavailable");
-  const compiler = mode === "compile" ? resolveCompiler("linux") : null;
-  if (mode === "compile" && compiler === null) {
-    return refusal(mode, "isolation_unavailable", "the pinned TypeScript linux compiler asset is unavailable");
-  }
+  const limits = resourceLimitsFor(mode, options);
+  if (!limits.ok) return refusal(mode, limits.error.code, limits.error.message);
+  const monitorAddon = monitorAddonFor(options);
+  if (!monitorAddon.ok) return refusal(mode, monitorAddon.error.code, monitorAddon.error.message);
   const libraries = linuxLibraryPaths(tools.ldd);
   if (libraries === null) return refusal(mode, "isolation_unavailable", "could not enumerate the Node shared libraries with ldd");
-  const tempRoot = mkdtempSync(join(tmpdir(), "argos-v2-probe-linux-"));
+  let fixtureRoot: string | undefined;
+  let tempRoot: string | undefined;
   try {
+    let compiler: CompilerLocation | null = null;
+    if (mode === "compile") {
+      if (options.syntheticCompiler !== undefined) {
+        const fixture = createSyntheticCompilerFixture("linux", options.syntheticCompiler);
+        if (!fixture.ok) return refusal(mode, fixture.error.code, fixture.error.message);
+        fixtureRoot = fixture.fixture.root;
+        compiler = fixture.fixture.location;
+      } else {
+        compiler = resolveCompiler("linux");
+      }
+      if (compiler === null) {
+        return refusal(mode, "isolation_unavailable", "the pinned TypeScript linux compiler asset is unavailable");
+      }
+    }
+    tempRoot = mkdtempSync(join(tmpdir(), "argos-v2-probe-linux-"));
     const heap = options.heapLimitMb ?? (mode === "compile" ? COMPILE_HEAP_LIMIT_MB : EVAL_HEAP_LIMIT_MB);
     const marker = `argos-v2-probe-${randomUUID()}`;
     const script = linuxSetupScript({
@@ -1120,6 +1903,7 @@ async function runLinuxIsolated(
       marker,
       heapLimitMb: heap,
       restrictProcesses: mode !== "compile",
+      cpuLimitSeconds: limits.cpuLimitMs === null ? 0 : Math.ceil(limits.cpuLimitMs / 1000),
     });
     const run = await runChild({
       command: tools.unshare,
@@ -1128,14 +1912,21 @@ async function runLinuxIsolated(
       request,
       ...(rawHeaderBytes !== undefined ? { rawHeaderBytes } : {}),
       requestFd: 3,
-      timeoutMs: options.timeoutMs ?? modeTimeout(mode),
+      timeoutMs: effectiveProbeTimeout(mode, options),
       marker,
+      monitor: {
+        addon: monitorAddon.addon,
+        memoryLimitBytes: limits.memoryLimitBytes,
+        sampleIntervalMs: limits.sampleIntervalMs,
+        cpuLimitMs: limits.cpuLimitMs,
+      },
     });
     const payloadBytes = request === null ? 0 : request.length;
     const frameBytes = request === null ? (rawHeaderBytes !== undefined ? 4 : 0) : request.length + 4;
     return resultFromRun(mode, run, payloadBytes, frameBytes);
   } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
+    if (tempRoot !== undefined) rmSync(tempRoot, { recursive: true, force: true });
+    if (fixtureRoot !== undefined) rmSync(fixtureRoot, { recursive: true, force: true });
   }
 }
 
@@ -1149,6 +1940,13 @@ export async function runIsolatedProbe<T = unknown>(
   options: IsolatedProbeOptions = {},
 ): Promise<ProbeResult<T>> {
   const platform = options.platformOverride ?? process.platform;
+  if (options.requireHardTreeRssCap === true) {
+    // Explicit hard-only requirement (not used by approved decision-B sampled execution).
+    const capability = probeHardTreeRssCapability(platform);
+    if (!capability.supported) {
+      return refusal(mode, HARD_TREE_RSS_CAP_REFUSAL_CODE, capability.reason) as ProbeResult<T>;
+    }
+  }
   if (platform !== "darwin" && platform !== "linux") {
     return refusal(mode, "unsupported_platform", `OS confinement is not implemented for ${platform}`) as ProbeResult<T>;
   }
@@ -1179,6 +1977,11 @@ export async function runIsolatedProbe<T = unknown>(
  */
 export async function runOversizedFrameProbe(options: IsolatedProbeOptions = {}): Promise<ProbeResult> {
   const platform = options.platformOverride ?? process.platform;
+  if (options.requireHardTreeRssCap === true) {
+    // Explicit hard-only requirement (not used by approved decision-B sampled execution).
+    const capability = probeHardTreeRssCapability(platform);
+    if (!capability.supported) return refusal("eval", HARD_TREE_RSS_CAP_REFUSAL_CODE, capability.reason);
+  }
   if (platform !== "darwin" && platform !== "linux") return refusal("eval", "unsupported_platform", `unsupported platform ${platform}`);
   if (platform !== process.platform) return refusal("eval", "unsupported_platform", `cannot run a ${platform} confinement on ${process.platform}`);
   if (options.primitiveOverride !== undefined && !isExecutableFile(options.primitiveOverride)) {
@@ -1211,7 +2014,7 @@ export async function runBaselineProbe(
       args,
       env: options.env ?? { ...PROBE_MINIMUM_ENV },
       request: payload,
-      timeoutMs: options.timeoutMs ?? modeTimeout(mode),
+      timeoutMs: effectiveProbeTimeout(mode, options),
       marker,
     });
     return resultFromRun(mode, run, payload.length, payload.length + 4);
