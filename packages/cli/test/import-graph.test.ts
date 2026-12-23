@@ -136,4 +136,37 @@ describe("CLI import graph", () => {
       expect((statSync(entry).mode & 0o111) !== 0).toBe(true);
     }
   });
+  it("keeps the v2 development CLI on the narrow named core subpaths and away from the launcher", () => {
+    const allowed = new Set([
+      "@thaodangspace/argos-core/v2/contracts",
+      "@thaodangspace/argos-core/v2/errors",
+      "@thaodangspace/argos-core/v2/evaluator",
+    ]);
+    const v2Source = join(cliSource, "v2");
+    const files = sourceFiles(v2Source);
+    const offenders: string[] = [];
+    for (const file of files) {
+      const text = readFileSync(file, "utf8");
+      const imports = [...text.matchAll(/from\s+["'](@thaodangspace\/argos-core\/[^"']+)["']/g)];
+      for (const match of imports) {
+        const specifier = match[1] ?? "";
+        if (!allowed.has(specifier)) offenders.push(`${file}: ${specifier}`);
+      }
+      if (/v2\/platform\/helper|v2\/platform\/isolation/.test(text)) offenders.push(`${file}: platform helper`);
+      if (/["']node:child_process["']/.test(text)) offenders.push(`${file}: child_process`);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("publishes only the narrow v2 development exports from core", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("../../core/package.json", import.meta.url), "utf8"),
+    ) as { exports?: Record<string, unknown> };
+    const keys = Object.keys(manifest.exports ?? {})
+      .filter((key) => key.startsWith("./v2"))
+      .sort();
+    expect(keys).toEqual(["./v2/contracts", "./v2/errors", "./v2/evaluator"]);
+    expect(keys.some((key) => key.includes("platform") || key.includes("helper"))).toBe(false);
+  });
+
 });

@@ -25,7 +25,12 @@ function sourceFiles(directory: string): string[] {
   return files;
 }
 
-const ALLOWED = [join("src", "git", ""), join("src", "durable", "tasks", "script.ts")];
+const ALLOWED = [
+  join("src", "git", ""),
+  join("src", "durable", "tasks", "script.ts"),
+  // The v2 isolated helper launcher is the single new process-spawning boundary.
+  join("src", "v2", "platform", "helper.ts"),
+];
 
 function isAllowed(file: string): boolean {
   const relative = file.slice(SRC.length - "src".length);
@@ -35,7 +40,7 @@ function isAllowed(file: string): boolean {
 }
 
 describe("process isolation (D9)", () => {
-  it("imports node:child_process only from src/git/** and the argos.script task", () => {
+  it("imports node:child_process only from src/git/**, the argos.script task and the v2 helper launcher", () => {
     const offenders: string[] = [];
     for (const file of sourceFiles(SRC)) {
       if (isAllowed(file)) continue;

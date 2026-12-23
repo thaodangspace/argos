@@ -78,10 +78,23 @@
     "./rpc/server": {
       "types": "./dist/rpc/server.d.ts",
       "import": "./dist/rpc/server.js"
+    },
+    "./v2/contracts": {
+      "types": "./dist/v2/contracts.d.ts",
+      "import": "./dist/v2/contracts.js"
+    },
+    "./v2/errors": {
+      "types": "./dist/v2/errors.d.ts",
+      "import": "./dist/v2/errors.js"
+    },
+    "./v2/evaluator": {
+      "types": "./dist/v2/evaluator/supervisor.d.ts",
+      "import": "./dist/v2/evaluator/supervisor.js"
     }
   },
   "files": [
     "dist",
+    "assets",
     "!dist/.tsbuildinfo"
   ],
   "scripts": {
@@ -97,6 +110,7 @@
     "@earendil-works/pi-durable": "1.7.0",
     "@getpaseo/client": "0.15.4",
     "croner": "11.0.0",
+    "typescript": "7.0.2",
     "yaml": "2.9.1",
     "zod": "4.6.7"
   }
