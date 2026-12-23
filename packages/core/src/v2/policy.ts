@@ -1,0 +1,497 @@
+/**
+ * Strict operator policy for Argos v2 (`<v2-home>/policy.json`).
+ *
+ * The policy is the only authority for allowed project roots, roles/executors/targets, worker
+ * trust/write mode, approval mode and finite limits. No project file, workflow source, input or
+ * request option can add authority. Every load validates the private home and policy file and
+ * re-reads the file; there is no cached policy and an invalid edit fails closed. Current policy
+ * always overrides frozen grants: a frozen run can never widen current authority.
+ */
+
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+import { ArgosV2Error } from "./errors.js";
+import {
+  resolveV2HomePath,
+  verifyV2Home,
+  type V2HomeIdentity,
+} from "./home.js";
+import {
+  V2_POLICY_LIMIT_KEYS,
+  validatePolicyLimits,
+  type V2PolicyLimits,
+} from "./limits.js";
+import { canonicalJsonDigest } from "./json.js";
+
+export const POLICY_VERSION = 1;
+export const POLICY_FILE_NAME = "policy.json";
+export const POLICY_MAX_BYTES = 64 * 1024;
+
+export type PolicyExecutorId = "hc" | "paseo" | "rex";
+
+export type WorkerWriteMode = "read-only" | "isolated-worktree";
+
+export type RoleGrantValue = {
+  readonly executor: PolicyExecutorId;
+  readonly target: string;
+};
+
+export type V2PolicyValue = {
+  readonly version: 1;
+  readonly allowedProjectRoots: readonly string[];
+  readonly roles: Readonly<Record<string, RoleGrantValue>>;
+  readonly workers: {
+    readonly trust: "trusted";
+    readonly write: WorkerWriteMode;
+  };
+  readonly approvals: { readonly mode: "voluntary" };
+  readonly limits: V2PolicyLimits;
+};
+
+export type V2PolicyExecutorId = PolicyExecutorId;
+
+/** Normalized, JSON-safe frozen policy provenance stored with every admitted run. */
+export type PolicySnapshotValue = {
+  version: number;
+  allowedProjectRoots: string[];
+  roles: Record<string, { executor: string; target: string }>;
+  workers: { trust: string; write: string };
+  approvals: { mode: string };
+  limits: Record<string, number>;
+};
+
+export type FrozenGrant = {
+  readonly projectRoot: string;
+  readonly role: string;
+  readonly executor: string;
+  readonly target: string;
+  /** Frozen worker write mode; omitted defaults to the most restrictive `read-only`. */
+  readonly write?: WorkerWriteMode;
+};
+
+export interface ProjectAuthorization {
+  readonly projectRoot: string;
+  readonly matchedRoot: string;
+}
+
+function policyError(code: "policy_invalid" | "policy_missing" | "policy_not_owned" | "policy_permissions" | "policy_too_large", message: string): never {
+  throw new ArgosV2Error(code, message);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  return prototype === Object.prototype || prototype === null;
+}
+
+function assertExactPolicyKeys(record: Record<string, unknown>, expected: readonly string[]): void {
+  const wanted = [...expected].sort();
+  const keys = Object.keys(record);
+  if (keys.length !== wanted.length) {
+    policyError("policy_invalid", "the operator policy must contain exactly the required top-level keys");
+  }
+  const sorted = [...keys].sort();
+  for (let index = 0; index < sorted.length; index += 1) {
+    if (sorted[index] !== wanted[index]) {
+      policyError("policy_invalid", "the operator policy contains an unknown or missing key");
+    }
+  }
+}
+
+function assertExactGrantKeys(record: Record<string, unknown>): void {
+  const keys = Object.keys(record).sort();
+  if (keys.length !== 2 || keys[0] !== "executor" || keys[1] !== "target") {
+    policyError("policy_invalid", "each role grant must contain exactly executor and target");
+  }
+}
+
+function canonicalizeRoot(entry: unknown): string {
+  if (typeof entry !== "string" || entry.length === 0 || entry.length > 1_024 || entry.includes("\0")) {
+    policyError("policy_invalid", "allowedProjectRoots entries must be bounded absolute path strings");
+  }
+  if (!entry.startsWith("/")) {
+    policyError("policy_invalid", "allowedProjectRoots entries must be absolute paths");
+  }
+  let real: string;
+  try {
+    real = realpathSync(entry);
+    if (!statSync(real).isDirectory()) {
+      policyError("policy_invalid", "allowedProjectRoots entries must be existing directories");
+    }
+  } catch {
+    policyError("policy_invalid", "allowedProjectRoots entries must be existing real directories");
+  }
+  return real;
+}
+
+function validateRoles(raw: unknown): Readonly<Record<string, RoleGrantValue>> {
+  if (!isPlainRecord(raw)) policyError("policy_invalid", "roles must be an object");
+  const names = Object.keys(raw);
+  if (names.length === 0 || names.length > 64) {
+    policyError("policy_invalid", "roles must declare between 1 and 64 grants");
+  }
+  // Null-prototype map: inherited names are absent unless explicitly declared as own keys.
+  const roles: Record<string, RoleGrantValue> = Object.create(null) as Record<string, RoleGrantValue>;
+  for (const role of names.sort()) {
+    if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(role)) {
+      policyError("policy_invalid", "role names must match ^[a-z][a-z0-9_-]{0,63}$");
+    }
+    const rawGrant = raw[role];
+    if (!isPlainRecord(rawGrant)) policyError("policy_invalid", "each role grant must be an object");
+    assertExactGrantKeys(rawGrant);
+    const executor = rawGrant["executor"];
+    const target = rawGrant["target"];
+    if (executor !== "hc" && executor !== "paseo" && executor !== "rex") {
+      policyError("policy_invalid", "role executor must be hc, paseo or rex");
+    }
+    if (
+      typeof target !== "string" ||
+      target.length === 0 ||
+      target.length > 200 ||
+      !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/u.test(target) ||
+      !target.startsWith(`${executor}/`) ||
+      target.length <= `${executor}/`.length
+    ) {
+      policyError("policy_invalid", "role target must be a canonical executor-prefixed target");
+    }
+    Object.defineProperty(roles, role, {
+      value: Object.freeze({ executor, target }),
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+  }
+  return Object.freeze(roles);
+}
+
+/** Parse and validate an operator policy value; roots are canonicalized with realpath. */
+export function validateV2Policy(raw: unknown): V2PolicyValue {
+  if (!isPlainRecord(raw)) policyError("policy_invalid", "policy must be a JSON object");
+  assertExactPolicyKeys(raw, ["version", "allowedProjectRoots", "roles", "workers", "approvals", "limits"]);
+  if (raw["version"] !== POLICY_VERSION) {
+    policyError("policy_invalid", `policy version must be ${String(POLICY_VERSION)}`);
+  }
+
+  const rawRoots = raw["allowedProjectRoots"];
+  if (!Array.isArray(rawRoots) || rawRoots.length === 0 || rawRoots.length > 64) {
+    policyError("policy_invalid", "allowedProjectRoots must be a bounded non-empty array");
+  }
+  const roots: string[] = [];
+  for (const entry of rawRoots) {
+    const real = canonicalizeRoot(entry);
+    if (roots.includes(real)) {
+      policyError("policy_invalid", "allowedProjectRoots must not contain duplicate canonical roots");
+    }
+    roots.push(real);
+  }
+
+  const roles = validateRoles(raw["roles"]);
+
+  const rawWorkers = raw["workers"];
+  if (!isPlainRecord(rawWorkers)) policyError("policy_invalid", "workers must be an object");
+  {
+    const keys = Object.keys(rawWorkers).sort();
+    if (keys.length !== 2 || keys[0] !== "trust" || keys[1] !== "write") {
+      policyError("policy_invalid", "workers must contain exactly trust and write");
+    }
+  }
+  if (rawWorkers["trust"] !== "trusted") {
+    if (rawWorkers["trust"] === "untrusted" || rawWorkers["trust"] === "isolated") {
+      throw new ArgosV2Error(
+        "worker_isolation_unsupported",
+        "this release has no enforced worker isolation; only trusted workers may run",
+      );
+    }
+    policyError("policy_invalid", "workers.trust must be trusted");
+  }
+  const write = rawWorkers["write"];
+  if (write !== "read-only" && write !== "isolated-worktree") {
+    if (typeof write === "string") {
+      throw new ArgosV2Error("write_mode_unsupported", "the worker write mode must be read-only or isolated-worktree");
+    }
+    policyError("policy_invalid", "workers.write must be read-only or isolated-worktree");
+  }
+
+  const rawApprovals = raw["approvals"];
+  if (!isPlainRecord(rawApprovals)) policyError("policy_invalid", "approvals must be an object");
+  {
+    const keys = Object.keys(rawApprovals);
+    if (keys.length !== 1 || keys[0] !== "mode") {
+      policyError("policy_invalid", "approvals must contain exactly mode");
+    }
+  }
+  if (rawApprovals["mode"] !== "voluntary") {
+    if (rawApprovals["mode"] === "mandatory" || rawApprovals["mode"] === "required") {
+      throw new ArgosV2Error(
+        "mandatory_approval_unsupported",
+        "mandatory human approval cannot be proven with the shared local token; only voluntary gates are allowed",
+      );
+    }
+    policyError("policy_invalid", "approvals.mode must be voluntary");
+  }
+
+  const limits = validatePolicyLimits(raw["limits"]);
+  const policy: V2PolicyValue = {
+    version: POLICY_VERSION,
+    allowedProjectRoots: Object.freeze(roots),
+    roles,
+    workers: Object.freeze({ trust: "trusted", write }),
+    approvals: Object.freeze({ mode: "voluntary" }),
+    limits,
+  };
+  return Object.freeze(policy);
+}
+
+/**
+ * Load and validate the current operator policy. The home and policy file are checked on every
+ * call (no cache); a missing policy never falls back to a project-local file or an old snapshot.
+ */
+export function loadV2Policy(
+  home: V2HomeIdentity | string,
+  options: { readonly expectedUid?: number } = {},
+): V2PolicyValue {
+  let homeIdentity: V2HomeIdentity;
+  if (typeof home === "string") {
+    const resolved = resolveV2HomePath({ home });
+    let info: ReturnType<typeof lstatSync>;
+    try {
+      info = lstatSync(resolved);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        policyError("policy_missing", "no v2 home policy exists");
+      }
+      policyError("policy_invalid", "the v2 home is not accessible");
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      policyError("policy_invalid", "the v2 home must be a real directory, never a symlink");
+    }
+    homeIdentity = verifyV2Home({
+      home: resolved,
+      ...(options.expectedUid === undefined ? {} : { expectedUid: options.expectedUid }),
+    });
+  } else {
+    const fresh = verifyV2Home({ home: home.path, expectedUid: home.uid });
+    if (
+      fresh.identity !== home.identity ||
+      fresh.path !== home.path ||
+      fresh.realPath !== home.realPath ||
+      fresh.uid !== home.uid ||
+      fresh.dev !== home.dev ||
+      fresh.ino !== home.ino
+    ) {
+      throw new ArgosV2Error(
+        "home_invalid",
+        "the cached v2 home identity no longer matches the verified home",
+      );
+    }
+    homeIdentity = fresh;
+  }
+
+  const path = join(homeIdentity.path, POLICY_FILE_NAME);
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(path);
+  } catch {
+    policyError("policy_missing", "the operator policy file is missing");
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    policyError("policy_invalid", "the operator policy must be a regular file, never a symlink");
+  }
+  const expectedUid =
+    options.expectedUid ??
+    (typeof process.geteuid === "function"
+      ? process.geteuid()
+      : typeof process.getuid === "function"
+        ? process.getuid()
+        : undefined);
+  if (expectedUid !== undefined && info.uid !== expectedUid) {
+    policyError("policy_not_owned", "the operator policy file is not owned by the current operator");
+  }
+  if ((info.mode & 0o077) !== 0) {
+    policyError("policy_permissions", "the operator policy file must not be accessible to group or others");
+  }
+  if (info.size > POLICY_MAX_BYTES) {
+    policyError("policy_too_large", `the operator policy exceeds ${String(POLICY_MAX_BYTES)} bytes`);
+  }
+  let text: string;
+  try {
+    const bytes = readFileSync(path);
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    policyError("policy_invalid", "the operator policy is not valid UTF-8");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    policyError("policy_invalid", "the operator policy is not valid JSON");
+  }
+  return validateV2Policy(parsed);
+}
+
+/** Resolve and authorize a caller cwd against the policy's canonical real project roots. */
+export function authorizeProject(policy: V2PolicyValue, cwd: string): ProjectAuthorization {
+  if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.includes("\0")) {
+    throw new ArgosV2Error("invalid_request", "cwd must be an absolute NUL-free path");
+  }
+  let real: string;
+  try {
+    real = realpathSync(cwd);
+    if (!statSync(real).isDirectory()) {
+      throw new ArgosV2Error("invalid_request", "cwd must be an existing directory");
+    }
+  } catch (error) {
+    if (error instanceof ArgosV2Error) throw error;
+    throw new ArgosV2Error("invalid_request", "cwd must be an existing directory");
+  }
+  for (const root of policy.allowedProjectRoots) {
+    const prefix = root === "/" ? "/" : `${root}/`;
+    if (real === root || real.startsWith(prefix)) {
+      return Object.freeze({ projectRoot: real, matchedRoot: root });
+    }
+  }
+  throw new ArgosV2Error("project_not_allowed", "the project root is not allowed by the operator policy");
+}
+
+/**
+ * Authorize a frozen project path without following a redirect: the path's current canonical
+ * real path must equal the frozen canonical path exactly, and it must still be allowed now.
+ */
+export function authorizeFrozenProject(
+  policy: V2PolicyValue,
+  projectRoot: string,
+): ProjectAuthorization {
+  if (
+    typeof projectRoot !== "string" ||
+    projectRoot.length === 0 ||
+    !projectRoot.startsWith("/") ||
+    projectRoot.includes("\0")
+  ) {
+    throw new ArgosV2Error("project_not_allowed", "the frozen project path is not canonical");
+  }
+  let real: string;
+  try {
+    real = realpathSync(projectRoot);
+    if (!statSync(real).isDirectory()) {
+      throw new ArgosV2Error("project_not_allowed", "the frozen project path is not a directory");
+    }
+  } catch (error) {
+    if (error instanceof ArgosV2Error) throw error;
+    throw new ArgosV2Error("project_not_allowed", "the frozen project path is no longer available");
+  }
+  if (real !== projectRoot) {
+    throw new ArgosV2Error(
+      "project_not_allowed",
+      "the frozen project path was redirected and is refused",
+    );
+  }
+  for (const root of policy.allowedProjectRoots) {
+    const prefix = root === "/" ? "/" : `${root}/`;
+    if (real === root || real.startsWith(prefix)) {
+      return Object.freeze({ projectRoot: real, matchedRoot: root });
+    }
+  }
+  throw new ArgosV2Error("project_not_allowed", "the frozen project root is not allowed by the current policy");
+}
+
+/** Intersect frozen and current worker write modes; a current policy can only narrow. */
+export function intersectWorkerWriteMode(frozen: unknown, current: unknown): WorkerWriteMode {
+  if (current !== "read-only" && current !== "isolated-worktree") {
+    throw new ArgosV2Error("policy_invalid", "the current worker write mode is invalid");
+  }
+  if (frozen !== "read-only" && frozen !== "isolated-worktree") {
+    throw new ArgosV2Error("policy_denied", "the frozen worker write mode is invalid");
+  }
+  return frozen === "read-only" || current === "read-only" ? "read-only" : "isolated-worktree";
+}
+
+function ownRole(policy: V2PolicyValue, role: unknown): RoleGrantValue {
+  if (typeof role !== "string" || role.length === 0 || !Object.prototype.hasOwnProperty.call(policy.roles, role)) {
+    throw new ArgosV2Error("policy_denied", "no operator grant exists for the requested role");
+  }
+  const grant = policy.roles[role];
+  if (grant === undefined) {
+    throw new ArgosV2Error("policy_denied", "no operator grant exists for the requested role");
+  }
+  return grant;
+}
+
+/** Own-key role resolution; inherited Object.prototype names are never grants unless declared. */
+export function requireRoleGrant(policy: V2PolicyValue, role: unknown): RoleGrantValue {
+  return ownRole(policy, role);
+}
+
+/** Frozen equivalent of own-key role resolution against the stored policy snapshot. */
+export function requireFrozenRoleGrant(snapshot: PolicySnapshotValue, role: unknown): RoleGrantValue {
+  if (typeof role !== "string" || role.length === 0 || !Object.prototype.hasOwnProperty.call(snapshot.roles, role)) {
+    throw new ArgosV2Error("policy_denied", "the frozen run has no operator grant for the requested role");
+  }
+  const grant = snapshot.roles[role];
+  if (grant === undefined || typeof grant.executor !== "string" || typeof grant.target !== "string") {
+    throw new ArgosV2Error("policy_denied", "the frozen run has no operator grant for the requested role");
+  }
+  if (grant.executor !== "hc" && grant.executor !== "paseo" && grant.executor !== "rex") {
+    throw new ArgosV2Error("policy_denied", "the frozen role grant has an unsupported executor");
+  }
+  return Object.freeze({ executor: grant.executor, target: grant.target }) as RoleGrantValue;
+}
+
+/**
+ * Recheck current restrictions against one frozen grant. The policy is reloaded every time; the
+ * frozen project root must still be allowed, the role must still exist with the same executor
+ * and target, and a later grant cannot replace or widen the frozen mapping.
+ */
+export function recheckCurrentGrant(
+  home: V2HomeIdentity | string,
+  frozen: FrozenGrant,
+  options: { readonly expectedUid?: number } = {},
+): {
+  readonly policy: V2PolicyValue;
+  readonly projectRoot: string;
+  readonly grant: RoleGrantValue;
+  readonly workerWriteMode: WorkerWriteMode;
+} {
+  const policy = loadV2Policy(home, options);
+  const project = authorizeFrozenProject(policy, frozen.projectRoot);
+  const grant = ownRole(policy, frozen.role);
+  if (grant.executor !== frozen.executor || grant.target !== frozen.target) {
+    throw new ArgosV2Error("policy_denied", "the frozen role grant no longer matches the current operator policy");
+  }
+  const workerWriteMode = intersectWorkerWriteMode(frozen.write ?? "read-only", policy.workers.write);
+  return { policy, projectRoot: project.projectRoot, grant, workerWriteMode };
+}
+
+/** Build the detached normalized policy snapshot frozen into an admitted run. */
+export function createPolicySnapshot(
+  policy: V2PolicyValue,
+  project: ProjectAuthorization,
+  effectiveLimits: V2PolicyLimits,
+): PolicySnapshotValue {
+  const roles: Record<string, { executor: string; target: string }> = {};
+  for (const role of Object.keys(policy.roles).sort()) {
+    const grant = policy.roles[role];
+    if (grant === undefined) continue;
+    Object.defineProperty(roles, role, {
+      value: { executor: grant.executor, target: grant.target },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  const limits: Record<string, number> = {};
+  for (const key of V2_POLICY_LIMIT_KEYS) limits[key] = effectiveLimits[key];
+  return {
+    version: policy.version,
+    allowedProjectRoots: [...policy.allowedProjectRoots].sort(),
+    roles,
+    workers: { trust: policy.workers.trust, write: policy.workers.write },
+    approvals: { mode: policy.approvals.mode },
+    limits,
+  };
+}
+
+/** Digest of a frozen policy snapshot, for diagnostics/tests (never stored as request identity). */
+export function policySnapshotDigest(snapshot: PolicySnapshotValue): string {
+  return canonicalJsonDigest(snapshot);
+}

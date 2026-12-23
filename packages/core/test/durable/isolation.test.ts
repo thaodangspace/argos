@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -18,11 +18,16 @@ function sourceFiles(directory: string): string[] {
 }
 
 describe("durable isolation (FR2/FR5)", () => {
-  it("imports @earendil-works only from src/durable", () => {
+  it("imports @earendil-works only from src/durable and the exact src/v2/durable boundary", () => {
     const srcRoot = fileURLToPath(new URL("../../src", import.meta.url));
+    const allowedRoots = ["durable", join("v2", "durable")];
+    const allowed = (file: string): boolean => {
+      const rel = relative(srcRoot, file);
+      return allowedRoots.some((root) => rel === root || rel.startsWith(`${root}${sep}`));
+    };
     const offenders: string[] = [];
     for (const file of sourceFiles(srcRoot)) {
-      if (file.includes(`${join("src", "durable")}`)) continue;
+      if (allowed(file)) continue;
       const text = readFileSync(file, "utf8");
       if (text.includes("@earendil-works/")) offenders.push(file);
     }
