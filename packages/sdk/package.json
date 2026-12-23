@@ -1,0 +1,43 @@
+{
+  "name": "@thaodangspace/argos-sdk",
+  "version": "0.1.6",
+  "private": true,
+  "type": "module",
+  "description": "Argos v2 author SDK: typed durable workflows with a restricted serializable schema surface",
+  "license": "MIT",
+  "keywords": [
+    "argos",
+    "workflow",
+    "durable",
+    "sdk"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thaodangspace/argos.git",
+    "directory": "packages/sdk"
+  },
+  "homepage": "https://github.com/thaodangspace/argos#readme",
+  "bugs": {
+    "url": "https://github.com/thaodangspace/argos/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/.tsbuildinfo"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "prepublishOnly": "npm run build",
+    "test": "vitest run",
+    "typecheck": "tsc -b",
+    "typecheck:tests": "tsc --noEmit -p tsconfig.test.json"
+  }
+}

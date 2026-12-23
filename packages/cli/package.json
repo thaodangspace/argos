@@ -22,7 +22,7 @@
     "url": "https://github.com/thaodangspace/argos/issues"
   },
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.19.0"
   },
   "publishConfig": {
     "access": "public"

@@ -339,7 +339,7 @@ export async function doctorCommand(args: ParsedArgs, io: CliIo): Promise<number
   const version = process.versions.node;
   if (!nodeVersionOk(version)) {
     io.stderr(
-      `argos: Node ${version} is too old; Argos needs ${REQUIRED_NODE_VERSION} (built-in SQLite)\n`,
+      `argos: Node ${version} is too old; Argos needs ${REQUIRED_NODE_VERSION} (pi-durable 1.7.0 requires it)\n`,
     );
     return EXIT_RUNTIME;
   }

@@ -1,7 +1,7 @@
 {
   "node": {
     "version": "<node>",
-    "required": ">=22.13",
+    "required": ">=22.19.0",
     "ok": true
   },
   "home": "<home>",
@@ -112,7 +112,7 @@
     {
       "name": "node",
       "ok": true,
-      "detail": "v<node> (requires >=22.13)"
+      "detail": "v<node> (requires >=22.19.0)"
     },
     {
       "name": "storage",

@@ -30,13 +30,13 @@ export const EXIT_RUNTIME = 1;
 export const EXIT_VALIDATION = 2;
 export const EXIT_UNREACHABLE = 3;
 
-/** Minimum Node for the built-in SQLite the durable host uses: unflagged from 22.13. */
-export const REQUIRED_NODE_VERSION = ">=22.13";
+/** Minimum Node for the v1 built-in SQLite host and the v2 pi-durable 1.7.0 runtime. */
+export const REQUIRED_NODE_VERSION = ">=22.19.0";
 
 export function nodeVersionOk(version: string = process.versions.node): boolean {
   const [major, minor] = version.split(".").map((part) => Number.parseInt(part, 10));
   if (!Number.isInteger(major) || !Number.isInteger(minor)) return false;
-  return (major as number) > 22 || ((major as number) === 22 && (minor as number) >= 13);
+  return (major as number) > 22 || ((major as number) === 22 && (minor as number) >= 19);
 }
 
 export function printJson(io: CliIo, value: unknown): void {

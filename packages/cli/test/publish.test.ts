@@ -37,16 +37,19 @@ const root = manifest(".");
 const core = manifest("packages/core");
 const cli = manifest("packages/cli");
 const web = manifest("packages/web");
+const sdk = manifest("packages/sdk");
 const published = [core, cli];
+const NODE_FLOOR = ">=22.19.0";
 
 describe("npm package manifests", () => {
   it("keeps the whole repo on one publishable version", () => {
     const version = root.version;
     expect(version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(version).not.toBe("0.0.0");
-    for (const packageManifest of [core, cli, web]) {
+    for (const packageManifest of [core, cli, web, sdk]) {
       expect(packageManifest.version, packageManifest.name).toBe(version);
     }
+    expect(root.engines?.node).toBe(NODE_FLOOR);
   });
 
   it("publishes core and the CLI, and pins core to the shipped version", () => {
@@ -56,13 +59,18 @@ describe("npm package manifests", () => {
     // The UI is an implementation detail of `argos serve`, shipped inside the CLI tarball.
     expect(web.name).toBe("@thaodangspace/argos-web");
     expect(web.private).toBe(true);
+    // The v2 author SDK is initially a private workspace too; its dist is built by the root graph
+    // and it carries no runtime dependency graph of its own.
+    expect(sdk.name).toBe("@thaodangspace/argos-sdk");
+    expect(sdk.private).toBe(true);
+    expect(sdk.dependencies ?? {}).toEqual({});
   });
 
   it.each(published)("gives $name publishable metadata", (packageManifest) => {
     expect(packageManifest.private).toBeUndefined();
     expect(packageManifest.publishConfig?.access).toBe("public");
     expect(packageManifest.license).toBe("MIT");
-    expect(packageManifest.engines?.node).toBe(">=22.13");
+    expect(packageManifest.engines?.node).toBe(NODE_FLOOR);
     expect(packageManifest.files).toContain("dist");
     expect(packageManifest.repository?.url).toContain("github.com/thaodangspace/argos");
     // The CLI also copies the SvelteKit build into `ui/` before publishing (spec FR18).

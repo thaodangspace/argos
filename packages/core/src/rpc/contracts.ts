@@ -92,9 +92,9 @@ export const ARGOS_RPC_VERSION = 1;
  */
 export const ARGOS_SCHEMA_VERSION = 1;
 
-/** Minimum Node runtime: `node:sqlite` exists from 22.5 but needs no `--experimental-sqlite`
- * only from 22.13, so that is the floor for `argos serve`. */
-export const REQUIRED_NODE_VERSION = "22.13";
+/** Minimum Node runtime: the v2 floor is 22.19.0 (`pi-durable@1.7.0` requires it; v1's
+ * `node:sqlite` became unflagged at 22.13). Doctor and workspace manifests share this floor. */
+export const REQUIRED_NODE_VERSION = "22.19.0";
 
 /** D3 defaults surfaced by `argos doctor` and the server info. */
 export const DEFAULT_ARGOS_PORT = 7676;

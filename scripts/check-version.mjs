@@ -27,8 +27,12 @@ const PUBLISHED = [
   { dir: "packages/cli", dependsOn: { "@thaodangspace/argos-core": null } },
 ];
 /** Workspaces that stay private (installed by path, not by npm). */
-const UNPUBLISHED = ["packages/web"];
+const UNPUBLISHED = ["packages/sdk", "packages/web"];
 const ALL_WORKSPACES = [...PUBLISHED.map((entry) => entry.dir), ...UNPUBLISHED];
+
+/** The single Node floor shared by the root, workspace manifests and doctor. */
+const NODE_FLOOR = ">=22.19.0";
+const SDK_NAME = "@thaodangspace/argos-sdk";
 
 /** The internal dependency every workspace pins to the released version. */
 const CORE = "@thaodangspace/argos-core";
@@ -50,6 +54,9 @@ const problems = [];
 const tag = process.argv[2] ?? refTag() ?? "";
 const rootManifest = readManifest(".");
 const expected = rootManifest.version;
+if (rootManifest.engines?.node !== NODE_FLOOR) {
+  problems.push(`root package.json: engines.node must be "${NODE_FLOOR}"`);
+}
 
 for (const { dir, dependsOn } of PUBLISHED) {
   const manifest = readManifest(dir);
@@ -62,6 +69,9 @@ for (const { dir, dependsOn } of PUBLISHED) {
   if (manifest.version === "0.0.0") problems.push(`${name}: version 0.0.0 is not publishable`);
   if (manifest.publishConfig?.access !== "public") problems.push(`${name}: publishConfig.access must be "public"`);
   if (!manifest.engines?.node) problems.push(`${name}: no engines.node`);
+  else if (manifest.engines.node !== NODE_FLOOR) {
+    problems.push(`${name}: engines.node is ${manifest.engines.node}, expected ${NODE_FLOOR}`);
+  }
   if (!Array.isArray(manifest.files) || !manifest.files.includes("dist")) {
     problems.push(`${name}: "files" must include dist`);
   }
@@ -81,6 +91,15 @@ for (const dir of UNPUBLISHED) {
   if (manifest.version !== expected) {
     problems.push(`${manifest.name}: version ${manifest.version} does not match the root version ${expected}`);
   }
+}
+
+const sdk = readManifest("packages/sdk");
+if (sdk.name !== SDK_NAME) problems.push(`${sdk.name}: package name must be ${SDK_NAME}`);
+if (sdk.engines?.node !== NODE_FLOOR) {
+  problems.push(`${SDK_NAME}: engines.node must be "${NODE_FLOOR}"`);
+}
+if (!Array.isArray(sdk.files) || !sdk.files.includes("dist")) {
+  problems.push(`${SDK_NAME}: "files" must include dist`);
 }
 
 // Every workspace that depends on core pins the exact released version. A stale pin in an
