@@ -12,6 +12,7 @@
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineDocFamily, defineTask, type SignalKey } from "@earendil-works/pi-durable";
 
+import type { Failure, OperationKind, RunStatus } from "../contracts.js";
 import type { PolicySnapshotValue } from "../policy.js";
 
 export const V2_RUN_DOC_KIND = "argos.v2.run";
@@ -19,6 +20,7 @@ export const V2_ARTIFACT_DOC_KIND = "argos.v2.artifact";
 export const V2_RECEIPT_DOC_KIND = "argos.v2.receipt";
 export const V2_EVENTS_DOC_KIND = "argos.v2.events";
 export const V2_RUNS_INDEX_DOC_KIND = "argos.v2.runs";
+export const V2_HISTORY_DOC_KIND = "argos.v2.history";
 
 export const V2_ROOT_TASK_NAME = "argos.v2.root";
 export const V2_EXTENSION_NAME = "argos.v2";
@@ -43,6 +45,10 @@ export type RunDocumentValue = {
   submittedOptions: JsonValue;
   policy: PolicySnapshotValue;
   versions: { sdk: string; compiler: string; runtime: string };
+  deadlineAt?: number | null;
+  suspensionReason?: string | null;
+  result?: JsonValue | null;
+  failure?: Failure | null;
 };
 
 function emptyPolicySnapshot(): PolicySnapshotValue {
@@ -121,6 +127,10 @@ export const RunDocumentFamily = defineDocFamily<RunDocumentValue, RunDocumentVa
     submittedOptions: seed.submittedOptions,
     policy: clonePolicySnapshot(seed.policy),
     versions: { ...seed.versions },
+    ...(seed.deadlineAt === undefined ? {} : { deadlineAt: seed.deadlineAt }),
+    ...(seed.suspensionReason === undefined ? {} : { suspensionReason: seed.suspensionReason }),
+    ...(seed.result === undefined ? {} : { result: seed.result }),
+    ...(seed.failure === undefined ? {} : { failure: seed.failure }),
   }),
   checkpointWhen: () => true,
 });
@@ -224,6 +234,154 @@ export const EventsDocumentFamily = defineDocFamily<EventsDocumentValue, EventsD
   family: true,
   scope: "session",
   initial: (seed) => ({ runId: seed.runId, events: [...seed.events] }),
+  checkpointWhen: () => true,
+});
+
+// ------------------------------------------------------------------ replay history document
+
+export type V2HistoryEntryValue = {
+  key: string;
+  invocationId: string;
+  branchPath: string;
+  ordinal: number;
+  kind: OperationKind;
+  args: JsonValue;
+  schema: JsonValue | null;
+  argDigest: string;
+  schemaDigest: string | null;
+  executor: string | null;
+  target: string | null;
+  branchCount: number | null;
+  concurrency: number | null;
+  status: "pending" | "settled" | "failed";
+  attempt: number;
+  attempts: number;
+  childTaskId: string | null;
+  launchIds: string[];
+  result: JsonValue | null;
+  failure: Failure | null;
+  attemptFailures: Array<{ attempt: number; launchId: string; failure: Failure }>;
+};
+
+export type V2ReservationCounts = {
+  operations: number;
+  workers: number;
+  attempts: number;
+  activeWorkers: number;
+};
+
+export type V2HistorySuspension = {
+  reason: string;
+  code: string | null;
+};
+
+export type V2HistoryDocumentValue = {
+  version: 1;
+  runId: string;
+  status: RunStatus;
+  cursor: number;
+  createdAt: number;
+  updatedAt: number;
+  deadlineAt: number;
+  artifactDigest: string;
+  versions: { sdk: string; compiler: string; runtime: string };
+  started: boolean;
+  entries: V2HistoryEntryValue[];
+  reservations: V2ReservationCounts;
+  result: JsonValue | null;
+  failure: Failure | null;
+  fence: { cancelled: boolean; at: number | null };
+  suspension: V2HistorySuspension | null;
+};
+
+function cloneFailure(value: Failure | null): Failure | null {
+  return value === null ? null : { code: value.code, message: value.message };
+}
+
+function cloneHistoryEntry(entry: V2HistoryEntryValue): V2HistoryEntryValue {
+  return {
+    key: entry.key,
+    invocationId: entry.invocationId,
+    branchPath: entry.branchPath,
+    ordinal: entry.ordinal,
+    kind: entry.kind,
+    args: JSON.parse(JSON.stringify(entry.args)) as JsonValue,
+    schema: entry.schema === null ? null : (JSON.parse(JSON.stringify(entry.schema)) as JsonValue),
+    argDigest: entry.argDigest,
+    schemaDigest: entry.schemaDigest,
+    executor: entry.executor,
+    target: entry.target,
+    branchCount: entry.branchCount,
+    concurrency: entry.concurrency,
+    status: entry.status,
+    attempt: entry.attempt,
+    attempts: entry.attempts,
+    childTaskId: entry.childTaskId,
+    launchIds: [...entry.launchIds],
+    result: entry.result === null ? null : (JSON.parse(JSON.stringify(entry.result)) as JsonValue),
+    failure: cloneFailure(entry.failure),
+    attemptFailures: entry.attemptFailures.map((attempt) => ({
+      attempt: attempt.attempt,
+      launchId: attempt.launchId,
+      failure: cloneFailure(attempt.failure) as Failure,
+    })),
+  };
+}
+
+function cloneHistory(seed: V2HistoryDocumentValue): V2HistoryDocumentValue {
+  return {
+    version: 1,
+    runId: seed.runId,
+    status: seed.status,
+    cursor: seed.cursor,
+    createdAt: seed.createdAt,
+    updatedAt: seed.updatedAt,
+    deadlineAt: seed.deadlineAt,
+    artifactDigest: seed.artifactDigest,
+    versions: { ...seed.versions },
+    started: seed.started,
+    entries: seed.entries.map(cloneHistoryEntry),
+    reservations: { ...seed.reservations },
+    result: seed.result === null ? null : (JSON.parse(JSON.stringify(seed.result)) as JsonValue),
+    failure: cloneFailure(seed.failure),
+    fence: { ...seed.fence },
+    suspension:
+      seed.suspension === null
+        ? null
+        : { reason: seed.suspension.reason, code: seed.suspension.code },
+  };
+}
+
+export function emptyHistoryDocSeed(runId: string): V2HistoryDocumentValue {
+  return {
+    version: 1,
+    runId,
+    status: "queued",
+    cursor: 0,
+    createdAt: 0,
+    updatedAt: 0,
+    deadlineAt: 0,
+    artifactDigest: "",
+    versions: { sdk: "", compiler: "", runtime: "" },
+    started: false,
+    entries: [],
+    reservations: { operations: 0, workers: 0, attempts: 0, activeWorkers: 0 },
+    result: null,
+    failure: null,
+    fence: { cancelled: false, at: null },
+    suspension: null,
+  };
+}
+
+export const HistoryDocumentFamily = defineDocFamily<
+  V2HistoryDocumentValue,
+  V2HistoryDocumentValue
+>({
+  kind: V2_HISTORY_DOC_KIND,
+  version: 1,
+  family: true,
+  scope: "session",
+  initial: (seed) => cloneHistory(seed),
   checkpointWhen: () => true,
 });
 

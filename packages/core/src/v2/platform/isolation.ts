@@ -77,7 +77,7 @@ const REAL_NODE = ((): string => {
   }
 })();
 
-export type IsolatedHelperMode = "compile" | "schema";
+export type IsolatedHelperMode = "compile" | "schema" | "replay";
 
 export interface CompilerConfinementAsset {
   readonly libDir: string;
@@ -808,7 +808,11 @@ export function interpretManagedChildResult(
   if (result.timedOut) {
     throw new ArgosV2Error(
       mode === "compile" ? "compilation_timeout" : "evaluation_wall_limit",
-      mode === "compile" ? "compilation exceeded its wall limit" : "schema extraction exceeded its wall limit",
+      mode === "compile"
+        ? "compilation exceeded its wall limit"
+        : mode === "schema"
+          ? "schema extraction exceeded its wall limit"
+          : "workflow evaluation exceeded its wall limit",
     );
   }
   if (result.exitCode === 125 && result.stdout.length < 4) {
@@ -838,8 +842,8 @@ async function runMacIsolated(input: IsolatedHelperLaunch, addon: NativeMonitorA
   const envBinary = firstExecutable(["/usr/bin/env", "/bin/env"]);
   if (envBinary === null) throw new ArgosV2Error("isolation_unavailable", "the macOS environment sanitizer (/usr/bin/env) is unavailable");
   if (!isExecutableFile(REAL_NODE)) throw new ArgosV2Error("isolation_unavailable", "the Node executable is unavailable");
-  const shell = input.mode === "schema" ? firstExecutable(["/bin/sh", "/usr/bin/sh"]) : null;
-  if (input.mode === "schema" && shell === null) {
+  const shell = input.mode !== "compile" ? firstExecutable(["/bin/sh", "/usr/bin/sh"]) : null;
+  if (input.mode !== "compile" && shell === null) {
     throw new ArgosV2Error("isolation_unavailable", "the macOS shell is unavailable for the CPU limit launcher");
   }
   const compiler = input.mode === "compile" ? (input.compiler ?? null) : null;
@@ -879,7 +883,7 @@ async function runMacIsolated(input: IsolatedHelperLaunch, addon: NativeMonitorA
     const minimumEnvArgs = Object.entries(MIN_ENV).map(([key, value]) => `${key}=${value}`);
     const sandboxArgs = ["-f", profilePath, envBinary, "-i", ...minimumEnvArgs, REAL_NODE, ...nodeArgs];
     const cpuSeconds = Math.ceil(V2_LIMITS.evalCpuMs / 1000);
-    const wrapCpuLimit = input.mode === "schema" && shell !== null;
+    const wrapCpuLimit = input.mode !== "compile" && shell !== null;
     const result = await spawnManagedChild({
       command: wrapCpuLimit ? shell : sandboxExec,
       args: wrapCpuLimit
@@ -894,7 +898,7 @@ async function runMacIsolated(input: IsolatedHelperLaunch, addon: NativeMonitorA
         addon,
         memoryLimitBytes: V2_LIMITS.helperMemoryBytes,
         sampleIntervalMs: RESOURCE_SAMPLE_INTERVAL_MS,
-        cpuLimitMs: input.mode === "schema" ? V2_LIMITS.evalCpuMs : null,
+        cpuLimitMs: input.mode !== "compile" ? V2_LIMITS.evalCpuMs : null,
       },
     });
     return interpretManagedChildResult(input.mode, result);
@@ -940,7 +944,7 @@ async function runLinuxIsolated(input: IsolatedHelperLaunch, addon: NativeMonito
         addon,
         memoryLimitBytes: V2_LIMITS.helperMemoryBytes,
         sampleIntervalMs: RESOURCE_SAMPLE_INTERVAL_MS,
-        cpuLimitMs: input.mode === "schema" ? V2_LIMITS.evalCpuMs : null,
+        cpuLimitMs: input.mode !== "compile" ? V2_LIMITS.evalCpuMs : null,
       },
     });
     return interpretManagedChildResult(input.mode, result);
@@ -956,7 +960,7 @@ async function runLinuxIsolated(input: IsolatedHelperLaunch, addon: NativeMonito
  * missing isolation primitive or unavailable workload-tree accounting before any launch.
  */
 export async function runIsolatedHelper(input: IsolatedHelperLaunch): Promise<IsolatedHelperExecution> {
-  if (input.mode !== "compile" && input.mode !== "schema") {
+  if (input.mode !== "compile" && input.mode !== "schema" && input.mode !== "replay") {
     throw new ArgosV2Error("invalid_request", "unsupported isolated helper mode");
   }
   if (!(input.requestFrame instanceof Uint8Array)) {

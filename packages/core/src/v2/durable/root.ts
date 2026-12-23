@@ -1,0 +1,2317 @@
+/**
+ * Argos v2 Phase 9 workflow task definitions and isolated replay evaluator.
+ *
+ * One `argos.v2.root` task per run owns the authoritative history document, drives one isolated
+ * evaluation per frontier, commits dispatch intent + child task + projection + cursor atomically,
+ * waits on its operation children through pi-durable and commits settlement before replaying.
+ * `argos.v2.operation` children execute exactly one frozen attempt through the adapter port and
+ * deliver a typed result envelope. A durable wait discards the evaluator; explicit suspension
+ * parks the root task on a signal that only an authorized resume can deliver.
+ */
+
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import {
+  defineSignal,
+  defineTask,
+  type NextTaskState,
+  type TaskId,
+  type TaskOutcome,
+  type TaskRuntime,
+  type Tx,
+} from "@earendil-works/pi-durable";
+
+import type {
+  ArtifactEnvelope,
+  ArtifactVersions,
+  CommandEnvelope,
+  Failure,
+  OperationKind,
+  ResultEnvelope,
+  SchemaDescriptor,
+} from "../contracts.js";
+import {
+  BRANCH_PATH_LIMIT,
+  OPERATION_KEY_LIMIT,
+  V2_CONTRACT_VERSION,
+  V2_PROTOCOL_MAJOR,
+  operationKey,
+  schemaDigest,
+  validateCommandEnvelope,
+  validateEventSequence,
+  validateResultEnvelope,
+  validateSchemaDescriptor,
+} from "../contracts.js";
+import { ArgosV2Error, isArgosV2Error, isV2ErrorCode, type V2ErrorCode } from "../errors.js";
+import { isRecoverableOperationFailure } from "../adapters/port.js";
+import {
+  canonicalJsonByteLength,
+  canonicalJsonDigest,
+  JSON_MAX_DEPTH,
+  sha256HexText,
+  validateJsonValue,
+} from "../json.js";
+import { validatePolicyLimits, type V2PolicyLimits } from "../limits.js";
+import type { PolicySnapshotValue } from "../policy.js";
+import {
+  decodeHelperResponseFrame,
+  encodeHelperRequestFrame,
+  validateReplayOutcome,
+  type HelperReplayRequest,
+  type ReplayCommandDraft,
+  type ReplayOutcome,
+} from "../evaluator/bridge.js";
+import { resolvePinnedAssets } from "../evaluator/compiler.js";
+import { runIsolatedHelper } from "../platform/isolation.js";
+import {
+  hydrateArtifactDocument,
+  artifactDigestOf,
+} from "./artifacts.js";
+import {
+  checkEventCapacity,
+  checkReplayCapacity,
+  releaseActiveWorker,
+  reserveOperation,
+} from "./budgets.js";
+import {
+  EventsDocumentFamily,
+  HistoryDocumentFamily,
+  RunDocumentFamily,
+  ArtifactDocumentFamily,
+  V2_ROOT_TASK_NAME,
+  emptyEventsDocSeed,
+  emptyHistoryDocSeed,
+  emptyRunDocSeed,
+  type EventsDocumentValue,
+  type RunDocumentValue,
+  type V2HistoryDocumentValue,
+  type V2HistoryEntryValue,
+} from "./documents.js";
+import {
+  checkBranchInHistory,
+  checkSchemaValue,
+  evaluatorHistory,
+  historyDocumentBytes,
+  historyEntryDigests,
+  storedSchemaDescriptor,
+  validateHistoryDocument,
+  type EvaluatorHistoryEntry,
+} from "./history.js";
+import {
+  appendRunEvent,
+  appendStartedEvent,
+  isTerminalStatus,
+  markRunCompleted,
+  markRunFailed,
+  markRunSuspended,
+  projectHistoryOntoRun,
+} from "./transitions.js";
+
+export const V2_OPERATION_TASK_NAME = "argos.v2.operation";
+export const V2_OPERATION_TASK_VERSION = 1;
+export const V2_ROOT_STATE_VERSION = 1;
+
+/** Resume signal delivered only by an authorized explicit resume. */
+const ResumeSignalSchema = { type: "object", additionalProperties: true } as const;
+export const V2_ROOT_RESUME_SIGNAL = defineSignal({
+  name: "argos.v2.root.resume",
+  version: 1,
+  schema: ResumeSignalSchema,
+});
+export const V2_OPERATION_RESUME_SIGNAL = defineSignal({
+  name: "argos.v2.operation.resume",
+  version: 1,
+  schema: ResumeSignalSchema,
+});
+
+export type V2RootCheckpoint =
+  | { readonly version: 1; readonly phase: "evaluate"; readonly step: number }
+  | { readonly version: 1; readonly phase: "settle"; readonly step: number };
+
+export interface V2RootTaskInput {
+  readonly runId: string;
+  readonly requestId: string;
+  readonly artifactDigest: string;
+  readonly requestDigest: string;
+  readonly createdAt: number;
+  readonly mode?: "workflow";
+  readonly deadlineAt?: number;
+}
+
+export interface V2OperationTaskInput {
+  readonly runId: string;
+  readonly operationKey: string;
+  readonly branchPath: string;
+  readonly ordinal: number;
+  readonly kind: OperationKind;
+  readonly attempt: number;
+  readonly launchId: string;
+}
+
+export type V2OperationCheckpoint = { readonly version: 1; readonly phase: "run" };
+export type V2RootTaskResult = JsonValue;
+export type V2OperationTaskResult = JsonValue;
+
+export interface V2EvaluateRequest {
+  readonly invocationId: string;
+  readonly runId: string;
+  readonly compiled: string;
+  readonly input: JsonValue;
+  readonly history: readonly EvaluatorHistoryEntry[];
+  readonly wallMs: number;
+}
+
+export type V2EvaluateResult =
+  | {
+      readonly ok: true;
+      readonly invocationId: string;
+      readonly runId: string;
+      readonly runtimeVersion: string;
+      readonly outcome: ReplayOutcome;
+    }
+  | { readonly ok: false; readonly failure: Failure };
+
+export type V2WorkflowEvaluator = (request: V2EvaluateRequest) => Promise<V2EvaluateResult>;
+
+export interface V2WorkflowHooks {
+  beforeIntent?(info: {
+    readonly runId: string;
+    readonly operationKeys: readonly string[];
+  }): void | Promise<void>;
+  afterIntent?(info: {
+    readonly runId: string;
+    readonly operationKeys: readonly string[];
+  }): void | Promise<void>;
+  beforeSettlement?(info: {
+    readonly runId: string;
+    readonly operationKeys: readonly string[];
+  }): void | Promise<void>;
+  afterSettlement?(info: {
+    readonly runId: string;
+    readonly operationKeys: readonly string[];
+  }): void | Promise<void>;
+}
+
+export interface V2DispatchAuthorizationEntry {
+  readonly role: string;
+  readonly executor: string;
+  readonly target: string;
+  readonly limits: V2PolicyLimits;
+  readonly workerWriteMode: string;
+}
+
+export type V2DispatchCheckResult =
+  | { readonly ok: true; readonly authorizations: readonly V2DispatchAuthorizationEntry[] }
+  | { readonly ok: false; readonly suspend: { readonly reason: string; readonly code: string } }
+  | { readonly ok: false; readonly fatal: Failure };
+
+export interface V2OperationTaskParams {
+  readonly input: V2OperationTaskInput;
+  readonly run: RunDocumentValue;
+  readonly history: V2HistoryDocumentValue;
+  readonly entry: V2HistoryEntryValue;
+  readonly limits: V2PolicyLimits;
+}
+
+export type V2OperationExecutionResult =
+  | { readonly kind: "result"; readonly envelope: ResultEnvelope }
+  | { readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } }
+  | { readonly kind: "fatal"; readonly failure: Failure };
+
+export interface V2RootTaskServices {
+  readonly now: () => number;
+  readonly engineVersions: ArtifactVersions;
+  readonly evaluate: V2WorkflowEvaluator;
+  readonly dispatchAuthorization: (
+    run: RunDocumentValue,
+    history: V2HistoryDocumentValue,
+    commands: readonly CommandEnvelope[],
+  ) => V2DispatchCheckResult | Promise<V2DispatchCheckResult>;
+  readonly runOperation: (params: V2OperationTaskParams) => Promise<V2OperationExecutionResult>;
+  readonly hooks?: V2WorkflowHooks;
+  readonly notifyWorkChanged?: () => void;
+}
+
+type RootRuntime = TaskRuntime<V2RootTaskInput, V2RootCheckpoint, V2RootTaskResult, object>;
+type OperationRuntime = TaskRuntime<V2OperationTaskInput, V2OperationCheckpoint, V2OperationTaskResult, object>;
+
+interface RootDocsSnapshot {
+  readonly run: RunDocumentValue;
+  readonly history: V2HistoryDocumentValue;
+  readonly events: EventsDocumentValue;
+}
+
+function failure(code: V2ErrorCode, message: string): Failure {
+  const clean = message.replaceAll("\0", " ").slice(0, 500);
+  return { code, message: clean.length === 0 ? code : clean };
+}
+
+function validatedFailure(value: unknown, fallbackMessage: string): Failure {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    isV2ErrorCode((value as Record<string, unknown>)["code"])
+  ) {
+    const record = value as Record<string, unknown>;
+    const message = record["message"];
+    if (typeof message === "string" && message.length > 0 && message.length <= 500 && !message.includes("\0")) {
+      return { code: record["code"] as V2ErrorCode, message };
+    }
+  }
+  return failure("operation_failed", fallbackMessage);
+}
+
+/** Daemon-owned public diagnostic for an evaluator failure; never echoes helper text. */
+function publicEvaluatorFailureMessage(code: V2ErrorCode): string {
+  switch (code) {
+    case "version_incompatible":
+      return "the isolated evaluator is incompatible with the frozen artifact";
+    case "evaluation_timeout":
+    case "evaluation_cpu_limit":
+    case "evaluation_wall_limit":
+      return "the isolated evaluation exceeded its limit";
+    case "non_sdk_import":
+      return "the workflow used a module that is not allowed";
+    case "malformed_module":
+      return "the workflow could not be evaluated";
+    case "workflow_error":
+      return "workflow evaluation failed";
+    case "nondeterministic_workflow":
+      return "the evaluator replayed history that does not match the durable run";
+    default:
+      return "the isolated evaluator failed";
+  }
+}
+
+function limitsForRun(run: RunDocumentValue): V2PolicyLimits {
+  const snapshot = run.policy as PolicySnapshotValue;
+  try {
+    return validatePolicyLimits(snapshot.limits);
+  } catch {
+    throw new ArgosV2Error("invalid_run_state", "the stored policy snapshot limits are invalid");
+  }
+}
+
+function validateRunDoc(run: unknown, runId: string): RunDocumentValue {
+  if (typeof run !== "object" || run === null) {
+    throw new ArgosV2Error("invalid_run_state", "stored run document is missing");
+  }
+  const record = run as Partial<RunDocumentValue>;
+  if (record.runId !== runId || typeof record.rootTaskId !== "string" || record.rootTaskId.length === 0) {
+    throw new ArgosV2Error("invalid_run_state", "stored run document does not match the run");
+  }
+  if (typeof record.status !== "string" || typeof record.cursor !== "number") {
+    throw new ArgosV2Error("invalid_run_state", "stored run document shape is invalid");
+  }
+  return record as RunDocumentValue;
+}
+
+function validateEventsDoc(events: unknown, runId: string): EventsDocumentValue {
+  if (typeof events !== "object" || events === null) {
+    throw new ArgosV2Error("invalid_run_state", "stored event document is missing");
+  }
+  const record = events as EventsDocumentValue;
+  if (record.runId !== runId) {
+    throw new ArgosV2Error("invalid_run_state", "stored event document has the wrong run id");
+  }
+  try {
+    validateEventSequence(record.events as unknown[]);
+  } catch {
+    throw new ArgosV2Error("invalid_run_state", "stored event document is invalid");
+  }
+  return record;
+}
+
+function validateRootSnapshot(
+  runRaw: Readonly<RunDocumentValue> | undefined,
+  historyRaw: Readonly<V2HistoryDocumentValue> | undefined,
+  eventsRaw: Readonly<EventsDocumentValue> | undefined,
+  runId: string,
+): RootDocsSnapshot {
+  const run = validateRunDoc(runRaw, runId);
+  const history = validateHistoryDocument(historyRaw, runId);
+  const events = validateEventsDoc(eventsRaw, runId);
+  if (run.status !== history.status) {
+    throw new ArgosV2Error("invalid_run_state", "stored run and history statuses disagree");
+  }
+  return { run, history, events };
+}
+
+async function snapshotRootDocs(
+  runtime: RootRuntime | OperationRuntime,
+  runId: string,
+  context: Context,
+): Promise<RootDocsSnapshot> {
+  const run = await runtime.snapshot(RunDocumentFamily, runId, context);
+  const history = await runtime.snapshot(HistoryDocumentFamily, runId, context);
+  const events = await runtime.snapshot(EventsDocumentFamily, runId, context);
+  return validateRootSnapshot(run, history, events, runId);
+}
+
+async function loadDraftDocs(
+  tx: Tx,
+  runId: string,
+): Promise<{
+  readonly run: RunDocumentValue;
+  readonly history: V2HistoryDocumentValue;
+  readonly events: EventsDocumentValue;
+}> {
+  const run = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+  const history = (await tx.doc(
+    HistoryDocumentFamily,
+    runId,
+    emptyHistoryDocSeed(runId),
+  )) as unknown as V2HistoryDocumentValue;
+  const events = (await tx.doc(
+    EventsDocumentFamily,
+    runId,
+    emptyEventsDocSeed(runId),
+  )) as unknown as EventsDocumentValue;
+  return { run, history, events };
+}
+
+function validateDraftDocs(docs: RootDocsSnapshot, runId: string): void {
+  validateRunDoc(docs.run, runId);
+  validateHistoryDocument(JSON.parse(JSON.stringify(docs.history)) as unknown, runId);
+  validateEventsDoc(JSON.parse(JSON.stringify(docs.events)) as unknown, runId);
+}
+
+function terminalOutcomeFailed(fail: Failure): {
+  readonly status: "failed";
+  readonly error: { readonly message: string; readonly detail: JsonValue };
+} {
+  return {
+    status: "failed",
+    error: {
+      message: fail.code,
+      detail: { failure: { code: fail.code, message: fail.message } } as unknown as JsonValue,
+    },
+  };
+}
+
+function terminalOutcomeFromHistory(
+  history: V2HistoryDocumentValue,
+): NextTaskState<V2RootCheckpoint, V2RootTaskResult> {
+  if (history.status === "completed") {
+    return {
+      status: "terminal",
+      outcome: {
+        status: "completed",
+        result: (history.result === null ? null : history.result) as JsonValue,
+      },
+    };
+  }
+  if (history.status === "failed") {
+    const fail = history.failure ?? failure("workflow_error", "run failed");
+    return { status: "terminal", outcome: terminalOutcomeFailed(fail) };
+  }
+  return {
+    status: "terminal",
+    outcome: { status: "aborted", result: { cancelled: true } as unknown as JsonValue },
+  };
+}
+
+async function commitSuspend(
+  runtime: RootRuntime,
+  context: Context,
+  services: V2RootTaskServices,
+  runId: string,
+  reason: string,
+  code: string,
+  checkpoint: V2RootCheckpoint,
+): Promise<void> {
+  const publicReason = reason.replaceAll("\0", " ").slice(0, 500);
+  await runtime.commit(async (tx: Tx) => {
+    const docs = await loadDraftDocs(tx, runId);
+    validateDraftDocs(docs, runId);
+    if (isTerminalStatus(docs.history.status) || docs.history.fence.cancelled) {
+      return terminalOutcomeFromHistory(docs.history);
+    }
+    const now = services.now();
+    const limits = limitsForRun(docs.run);
+    if (now >= docs.history.deadlineAt) {
+      appendStartedEvent(docs.history, docs.events, now, limits);
+      markRunFailed(
+        docs.history,
+        docs.run,
+        docs.events,
+        { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+        now,
+        limits,
+      );
+      return terminalOutcomeFromHistory(docs.history);
+    }
+    appendStartedEvent(docs.history, docs.events, now, limits);
+    markRunSuspended(
+      docs.history,
+      docs.run,
+      docs.events,
+      { reason: publicReason.length === 0 ? code : publicReason, code },
+      now,
+      limits,
+    );
+    return {
+      status: "sleeping",
+      signals: [V2_ROOT_RESUME_SIGNAL.key(runId)],
+      checkpoint,
+    };
+  }, context);
+  services.notifyWorkChanged?.();
+}
+
+async function commitTerminalFailure(
+  runtime: RootRuntime,
+  context: Context,
+  services: V2RootTaskServices,
+  runId: string,
+  fail: Failure,
+): Promise<void> {
+  await runtime.commit(async (tx: Tx) => {
+    const docs = await loadDraftDocs(tx, runId);
+    validateDraftDocs(docs, runId);
+    if (isTerminalStatus(docs.history.status) || docs.history.fence.cancelled) {
+      return terminalOutcomeFromHistory(docs.history);
+    }
+    const now = services.now();
+    const limits = limitsForRun(docs.run);
+    appendStartedEvent(docs.history, docs.events, now, limits);
+    const effectiveFailure =
+      now >= docs.history.deadlineAt && fail.code !== "run_deadline_exceeded"
+        ? { code: "run_deadline_exceeded" as const, message: "the run deadline elapsed" }
+        : fail;
+    markRunFailed(docs.history, docs.run, docs.events, effectiveFailure, now, limits);
+    return terminalOutcomeFromHistory(docs.history);
+  }, context);
+  services.notifyWorkChanged?.();
+}
+
+async function commitTerminalComplete(
+  runtime: RootRuntime,
+  context: Context,
+  services: V2RootTaskServices,
+  runId: string,
+  result: JsonValue,
+): Promise<void> {
+  await runtime.commit(async (tx: Tx) => {
+    const docs = await loadDraftDocs(tx, runId);
+    validateDraftDocs(docs, runId);
+    if (isTerminalStatus(docs.history.status) || docs.history.fence.cancelled) {
+      return terminalOutcomeFromHistory(docs.history);
+    }
+    const now = services.now();
+    const limits = limitsForRun(docs.run);
+    appendStartedEvent(docs.history, docs.events, now, limits);
+    if (now >= docs.history.deadlineAt) {
+      markRunFailed(
+        docs.history,
+        docs.run,
+        docs.events,
+        { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+        now,
+        limits,
+      );
+      return terminalOutcomeFromHistory(docs.history);
+    }
+    const projected = JSON.parse(JSON.stringify(docs.history)) as V2HistoryDocumentValue;
+    projected.status = "completed";
+    projected.result = result;
+    projected.failure = null;
+    projected.suspension = null;
+    projected.updatedAt = now;
+    projected.cursor = docs.history.cursor + 1;
+    let projectedBytes: number;
+    try {
+      projectedBytes = historyDocumentBytes(projected);
+    } catch {
+      markRunFailed(
+        docs.history,
+        docs.run,
+        docs.events,
+        { code: "invalid_run_state", message: "projected history is not finite JSON" },
+        now,
+        limits,
+      );
+      return terminalOutcomeFromHistory(docs.history);
+    }
+    const replayFailure = checkReplayCapacity(projectedBytes, limits, false);
+    if (replayFailure !== null) {
+      markRunFailed(docs.history, docs.run, docs.events, replayFailure, now, limits);
+      return terminalOutcomeFromHistory(docs.history);
+    }
+    markRunCompleted(docs.history, docs.run, docs.events, result, now, limits);
+    return terminalOutcomeFromHistory(docs.history);
+  }, context);
+  services.notifyWorkChanged?.();
+}
+
+function responselessAbort(): NextTaskState<V2RootCheckpoint, V2RootTaskResult> {
+  return {
+    status: "terminal",
+    outcome: { status: "aborted", result: { cancelled: true } as unknown as JsonValue },
+  };
+}
+
+interface ValidatedEvaluatorOutcome {
+  readonly kind: "fatal" | "operation_failure" | "complete" | "blocked";
+  readonly failure?: Failure;
+  readonly result?: JsonValue;
+  readonly commands?: readonly CommandEnvelope[];
+  readonly pendingKeys?: readonly string[];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  return prototype === Object.prototype || prototype === null;
+}
+
+function validateConsumedHistory(
+  consumed: readonly unknown[],
+  history: V2HistoryDocumentValue,
+  limits: V2PolicyLimits,
+): { readonly ok: true } | { readonly ok: false; readonly message: string } {
+  if (!Array.isArray(consumed) || consumed.length > 1_000) {
+    return { ok: false, message: "consumed history trace is invalid" };
+  }
+  const traceKeys: string[] = [];
+  const known = new Set(history.entries.map((entry) => entry.key));
+  const seen = new Set<string>();
+  for (const raw of consumed) {
+    if (!isPlainRecord(raw)) {
+      return { ok: false, message: "consumed history trace entry is invalid" };
+    }
+    const traceKeysRaw = Object.keys(raw).sort();
+    const expectedKeys = ["args", "branchPath", "key", "kind", "ordinal", "schema"];
+    if (
+      traceKeysRaw.length !== expectedKeys.length ||
+      traceKeysRaw.some((key, index) => key !== expectedKeys[index])
+    ) {
+      return { ok: false, message: "consumed history trace entry is invalid" };
+    }
+    const key = raw["key"];
+    const branchPath = raw["branchPath"];
+    const ordinal = raw["ordinal"];
+    const kind = raw["kind"];
+    if (typeof key !== "string" || key.length === 0 || key.length > OPERATION_KEY_LIMIT) {
+      return { ok: false, message: "consumed history trace identity is invalid" };
+    }
+    if (
+      typeof branchPath !== "string" ||
+      branchPath.length > BRANCH_PATH_LIMIT ||
+      !/^(?:\d+\.\d+)?(?:\/\d+\.\d+)*$/u.test(branchPath)
+    ) {
+      return { ok: false, message: "consumed history trace branch path is invalid" };
+    }
+    if (typeof ordinal !== "number" || !Number.isInteger(ordinal) || ordinal < 0) {
+      return { ok: false, message: "consumed history trace ordinal is invalid" };
+    }
+    if (typeof kind !== "string" || !["agent", "gate", "parallel", "sleep"].includes(kind)) {
+      return { ok: false, message: "consumed history trace kind is invalid" };
+    }
+    if (seen.has(key)) return { ok: false, message: `operation consumed twice: ${key}` };
+    if (!known.has(key)) return { ok: false, message: `consumed unknown history: ${key}` };
+    seen.add(key);
+    traceKeys.push(key);
+  }
+  for (const entry of history.entries) {
+    if (!seen.has(entry.key)) {
+      return { ok: false, message: `full history was not consumed: ${entry.key}` };
+    }
+  }
+  for (let index = 0; index < history.entries.length; index += 1) {
+    const entry = history.entries[index] as V2HistoryEntryValue;
+    if (traceKeys[index] !== entry.key) {
+      return { ok: false, message: `history consumed out of order at ${entry.key}` };
+    }
+    let expectedKey: string;
+    try {
+      expectedKey = operationKey({
+        runId: history.runId,
+        branchPath: entry.branchPath,
+        ordinal: entry.ordinal,
+      });
+    } catch {
+      return { ok: false, message: `history entry identity is invalid: ${entry.key}` };
+    }
+    if (expectedKey !== entry.key) {
+      return { ok: false, message: `history entry identity does not match its key: ${entry.key}` };
+    }
+    let digests: { readonly argDigest: string; readonly schemaDigest: string | null };
+    try {
+      digests = historyEntryDigests({ args: entry.args, schema: entry.schema });
+    } catch {
+      return { ok: false, message: `history entry payload is invalid: ${entry.key}` };
+    }
+    if (digests.argDigest !== entry.argDigest || digests.schemaDigest !== entry.schemaDigest) {
+      return { ok: false, message: `history entry digest was altered: ${entry.key}` };
+    }
+    if (entry.kind === "agent" && storedSchemaDescriptor(entry.schema) === null) {
+      return { ok: false, message: `history entry schema is missing: ${entry.key}` };
+    }
+    const trace = consumed[index];
+    if (!isPlainRecord(trace)) {
+      return { ok: false, message: `consumed history trace entry is invalid: ${entry.key}` };
+    }
+    const traceBranchPath = trace["branchPath"] as string;
+    const traceOrdinal = trace["ordinal"] as number;
+    let traceKey: string;
+    try {
+      traceKey = operationKey({ runId: history.runId, branchPath: traceBranchPath, ordinal: traceOrdinal });
+    } catch {
+      return { ok: false, message: `replayed operation identity is invalid: ${entry.key}` };
+    }
+    if (
+      traceKey !== entry.key ||
+      traceBranchPath !== entry.branchPath ||
+      traceOrdinal !== entry.ordinal
+    ) {
+      return { ok: false, message: `replayed operation identity does not match history: ${entry.key}` };
+    }
+    if (trace["kind"] !== entry.kind) {
+      return { ok: false, message: `replayed operation kind does not match history: ${entry.key}` };
+    }
+    let traceDigests: { readonly argDigest: string; readonly schemaDigest: string | null };
+    try {
+      const traceArgs = validateJsonValue(trace["args"], {
+        maxDepth: JSON_MAX_DEPTH,
+        maxBytes: limits.maxJsonValueBytes,
+      });
+      const traceSchemaRaw = trace["schema"];
+      let traceSchema: JsonValue | null;
+      if (traceSchemaRaw === null) {
+        traceSchema = null;
+      } else {
+        validateJsonValue(traceSchemaRaw, {
+          maxDepth: JSON_MAX_DEPTH,
+          maxBytes: limits.schemaBytes,
+        });
+        validateSchemaDescriptor(traceSchemaRaw);
+        traceSchema = traceSchemaRaw as JsonValue;
+      }
+      traceDigests = historyEntryDigests({ args: traceArgs, schema: traceSchema });
+    } catch {
+      return { ok: false, message: `replayed operation evidence is invalid: ${entry.key}` };
+    }
+    if (traceDigests.argDigest !== entry.argDigest) {
+      return { ok: false, message: `replayed operation arguments do not match history: ${entry.key}` };
+    }
+    if (traceDigests.schemaDigest !== entry.schemaDigest) {
+      return { ok: false, message: `replayed operation schema does not match history: ${entry.key}` };
+    }
+  }
+  return { ok: true };
+}
+
+function buildReplayCommandEnvelope(
+  draft: ReplayCommandDraft,
+  invocationId: string,
+  runId: string,
+): CommandEnvelope {
+  if (draft.kind !== "agent") {
+    throw new ArgosV2Error(
+      "invalid_command",
+      `operation kind ${draft.kind} is not supported in this engine phase`,
+    );
+  }
+  const schema: SchemaDescriptor = validateSchemaDescriptor(draft.schema);
+  const args = validateJsonValue(draft.args, { maxDepth: JSON_MAX_DEPTH });
+  const argDigest = canonicalJsonDigest(args, { maxDepth: JSON_MAX_DEPTH });
+  const sDigest = schemaDigest(schema);
+  return validateCommandEnvelope({
+    protocol: V2_PROTOCOL_MAJOR,
+    version: V2_CONTRACT_VERSION,
+    type: "command",
+    invocationId,
+    runId,
+    branchPath: draft.branchPath,
+    ordinal: draft.ordinal,
+    kind: "agent",
+    args,
+    schema,
+    argDigest,
+    schemaDigest: sDigest,
+    branchCount: null,
+    concurrency: null,
+  });
+}
+
+function validateEvaluatorOutcome(
+  outcome: ReplayOutcome,
+  history: V2HistoryDocumentValue,
+  invocationId: string,
+  runId: string,
+  limits: V2PolicyLimits,
+): { readonly ok: true; readonly validated: ValidatedEvaluatorOutcome } | { readonly ok: false; readonly failure: Failure } {
+  if (outcome.kind === "fatal") {
+    const code = isV2ErrorCode(outcome.code) ? outcome.code : "workflow_error";
+    const message = outcome.message.length > 0 && outcome.message.length <= 500 ? outcome.message : "workflow failed";
+    return { ok: true, validated: { kind: "fatal", failure: { code, message } } };
+  }
+  const consumed = validateConsumedHistory(outcome.consumed, history, limits);
+  if (!consumed.ok) {
+    return {
+      ok: false,
+      failure: failure("nondeterministic_workflow", consumed.message),
+    };
+  }
+  if (outcome.kind === "complete") {
+    let result: JsonValue;
+    try {
+      result = validateJsonValue(outcome.result, {
+        maxDepth: JSON_MAX_DEPTH,
+        maxBytes: limits.maxResultBytes,
+      });
+    } catch (error) {
+      const code = isArgosV2Error(error) ? error.code : "invalid_result";
+      const boundedCode = isV2ErrorCode(code) ? code : "invalid_result";
+      return { ok: false, failure: failure(boundedCode, "workflow result exceeded the frozen result bound") };
+    }
+    return { ok: true, validated: { kind: "complete", result } };
+  }
+  if (outcome.kind === "operation_failure") {
+    if (!isV2ErrorCode(outcome.failure.code)) {
+      return { ok: false, failure: failure("invalid_result", "workflow failure code is not a stable v2 code") };
+    }
+    const message = outcome.failure.message;
+    if (message.length === 0 || message.length > 500 || message.includes("\0")) {
+      return { ok: false, failure: failure("invalid_result", "workflow failure message is invalid") };
+    }
+    return {
+      ok: true,
+      validated: { kind: "operation_failure", failure: { code: outcome.failure.code, message } },
+    };
+  }
+  // blocked
+  const pendingEntries = history.entries.filter((entry) => entry.status === "pending");
+  const pendingKeys: string[] = [];
+  const pendingSeen = new Set<string>();
+  for (const key of outcome.pendingKeys) {
+    if (pendingSeen.has(key)) {
+      return { ok: false, failure: failure("nondeterministic_workflow", "duplicate pending key") };
+    }
+    pendingSeen.add(key);
+    const entry = history.entries.find((candidate) => candidate.key === key);
+    if (entry === undefined || entry.status !== "pending") {
+      return { ok: false, failure: failure("nondeterministic_workflow", "pending key is not pending history") };
+    }
+    pendingKeys.push(key);
+  }
+  if (
+    pendingKeys.length !== pendingEntries.length ||
+    pendingKeys.some((key, index) => key !== pendingEntries[index]?.key)
+  ) {
+    return {
+      ok: false,
+      failure: failure("nondeterministic_workflow", "pending frontier does not match pending history"),
+    };
+  }
+  if (outcome.commands.length > 1) {
+    return {
+      ok: false,
+      failure: failure("nondeterministic_workflow", "multiple distinct frontier commands are not supported"),
+    };
+  }
+  const commands: CommandEnvelope[] = [];
+  const commandKeys = new Set<string>();
+  for (const draft of outcome.commands) {
+    if (!isPlainRecord(draft)) {
+      return { ok: false, failure: failure("invalid_command", "evaluator command is invalid") };
+    }
+    const draftKeys = Object.keys(draft).sort();
+    const expectedKeys = ["args", "branchPath", "kind", "ordinal", "schema"];
+    if (draftKeys.length !== expectedKeys.length || draftKeys.some((key, index) => key !== expectedKeys[index])) {
+      return { ok: false, failure: failure("invalid_command", "evaluator command has unexpected fields") };
+    }
+    let envelope: CommandEnvelope;
+    try {
+      envelope = buildReplayCommandEnvelope(draft, invocationId, runId);
+    } catch (error) {
+      const code = isArgosV2Error(error) ? error.code : "invalid_command";
+      const bounded = isV2ErrorCode(code) ? code : "invalid_command";
+      return { ok: false, failure: failure(bounded, "evaluator command is invalid") };
+    }
+    if (envelope.runId !== runId || envelope.invocationId !== invocationId) {
+      return { ok: false, failure: failure("invalid_command", "command invocation or run identity mismatch") };
+    }
+    const key = operationKey(envelope);
+    if (commandKeys.has(key)) {
+      return { ok: false, failure: failure("nondeterministic_workflow", "duplicate new command identity") };
+    }
+    commandKeys.add(key);
+    if (history.entries.some((entry) => entry.key === key)) {
+      return {
+        ok: false,
+        failure: failure("nondeterministic_workflow", `command already exists in history: ${key}`),
+      };
+    }
+    if (pendingEntries.length > 0) {
+      return {
+        ok: false,
+        failure: failure(
+          "nondeterministic_workflow",
+          "sequential wait cannot release a new command while history is pending",
+        ),
+      };
+    }
+    if (envelope.branchPath !== "") {
+      return {
+        ok: false,
+        failure: failure("nondeterministic_workflow", "sequential wait permits only a new root command"),
+      };
+    }
+    const nextOrdinal = history.entries.filter((entry) => entry.branchPath === "").length;
+    if (envelope.ordinal !== nextOrdinal) {
+      return {
+        ok: false,
+        failure: failure(
+          "nondeterministic_workflow",
+          "new root command ordinal is not the contiguous next branch-local ordinal",
+        ),
+      };
+    }
+    const branchError = checkBranchInHistory(history, envelope.branchPath);
+    if (branchError !== null) {
+      return { ok: false, failure: failure("nondeterministic_workflow", branchError) };
+    }
+    if (envelope.kind === "agent") {
+      const argBytes = canonicalJsonByteLength(envelope.args, { maxDepth: JSON_MAX_DEPTH });
+      if (argBytes > limits.maxJsonValueBytes) {
+        return {
+          ok: false,
+          failure: failure(
+            "json_too_large",
+            `command arguments are ${String(argBytes)} bytes; cap is ${String(limits.maxJsonValueBytes)}`,
+          ),
+        };
+      }
+      const schemaBytes = canonicalJsonByteLength(envelope.schema, { maxDepth: JSON_MAX_DEPTH });
+      if (schemaBytes > limits.schemaBytes) {
+        return {
+          ok: false,
+          failure: failure("schema_limit", "command schema exceeds the frozen schema byte cap"),
+        };
+      }
+    }
+    commands.push(envelope);
+  }
+  return { ok: true, validated: { kind: "blocked", commands, pendingKeys } };
+}
+
+function versionMismatch(
+  frozen: { readonly sdk: string; readonly compiler: string; readonly runtime: string },
+  current: ArtifactVersions,
+): string | null {
+  if (frozen.sdk !== current.sdk) return `frozen SDK ${frozen.sdk} does not match engine ${current.sdk}`;
+  if (frozen.compiler !== current.compiler) {
+    return `frozen compiler ${frozen.compiler} does not match engine ${current.compiler}`;
+  }
+  if (frozen.runtime !== current.runtime) {
+    return `frozen runtime ${frozen.runtime} does not match engine ${current.runtime}`;
+  }
+  return null;
+}
+
+function newOperationEntry(
+  runId: string,
+  command: CommandEnvelope,
+  invocationId: string,
+  childTaskId: string,
+  authorization: V2DispatchAuthorizationEntry,
+): V2HistoryEntryValue {
+  const key = operationKey(command);
+  return {
+    key,
+    invocationId,
+    branchPath: command.branchPath,
+    ordinal: command.ordinal,
+    kind: command.kind,
+    args: command.args as unknown as JsonValue,
+    schema:
+      command.kind === "agent" ? (command.schema as unknown as JsonValue) : null,
+    argDigest: command.argDigest,
+    schemaDigest: command.schemaDigest,
+    executor: authorization.executor,
+    target: authorization.target,
+    branchCount: command.kind === "parallel" ? command.branchCount : null,
+    concurrency: command.kind === "parallel" ? command.concurrency : null,
+    status: "pending",
+    attempt: 1,
+    attempts: 1,
+    childTaskId,
+    launchIds: [`${key}#1`],
+    result: null,
+    failure: null,
+    attemptFailures: [],
+  };
+}
+
+type ParsedOperationResult =
+  | { readonly kind: "settled"; readonly value: JsonValue }
+  | { readonly kind: "failed"; readonly failure: Failure }
+  | { readonly kind: "fatal"; readonly failure: Failure };
+
+function parseResultEnvelopeFromOutcome(
+  outcome: TaskOutcome<V2OperationTaskResult>,
+  entry: V2HistoryEntryValue,
+  history: V2HistoryDocumentValue,
+): ParsedOperationResult {
+  if (outcome.status === "completed") {
+    let envelope: ResultEnvelope;
+    try {
+      envelope = validateResultEnvelope(outcome.result);
+    } catch {
+      return { kind: "fatal", failure: failure("invalid_result", "operation result envelope is invalid") };
+    }
+    if (envelope.status !== "settled") {
+      return { kind: "fatal", failure: failure("invalid_result", "completed operation did not carry a settled result") };
+    }
+    if (
+      envelope.runId !== history.runId ||
+      envelope.invocationId !== entry.invocationId ||
+      envelope.branchPath !== entry.branchPath ||
+      envelope.ordinal !== entry.ordinal ||
+      envelope.kind !== entry.kind ||
+      envelope.argDigest !== entry.argDigest ||
+      envelope.schemaDigest !== entry.schemaDigest
+    ) {
+      return { kind: "fatal", failure: failure("invalid_result", "operation result provenance does not match its intent") };
+    }
+    const descriptor = storedSchemaDescriptor(entry.schema);
+    if (descriptor === null) {
+      return { kind: "fatal", failure: failure("invalid_result", "agent result is missing its frozen schema") };
+    }
+    const schemaError = checkSchemaValue(envelope.value, descriptor);
+    if (schemaError !== null) {
+      return { kind: "failed", failure: failure("invalid_output", "operation result does not match the frozen schema") };
+    }
+    return { kind: "settled", value: envelope.value };
+  }
+  if (outcome.status === "failed" || outcome.status === "faulted") {
+    const detail = outcome.error.detail;
+    if (isPlainRecord(detail)) {
+      if (isPlainRecord(detail["fatal"])) {
+        const fail = validatedFailure(detail["fatal"], "operation failed");
+        return { kind: "fatal", failure: fail };
+      }
+      const rawResult = detail["result"];
+      if (rawResult !== undefined) {
+        try {
+          const envelope = validateResultEnvelope(rawResult);
+          if (envelope.status !== "failed") {
+            return { kind: "fatal", failure: failure("invalid_result", "failed operation did not carry a failed result") };
+          }
+          if (
+            envelope.runId !== history.runId ||
+            envelope.branchPath !== entry.branchPath ||
+            envelope.ordinal !== entry.ordinal ||
+            envelope.kind !== entry.kind ||
+            envelope.argDigest !== entry.argDigest ||
+            envelope.schemaDigest !== entry.schemaDigest
+          ) {
+            return { kind: "fatal", failure: failure("invalid_result", "operation failure provenance does not match its intent") };
+          }
+          if (!isRecoverableOperationFailure(envelope.failure.code)) {
+            return { kind: "fatal", failure: envelope.failure };
+          }
+          return { kind: "failed", failure: envelope.failure };
+        } catch {
+          return { kind: "fatal", failure: failure("invalid_result", "operation failure envelope is invalid") };
+        }
+      }
+    }
+    if (isV2ErrorCode(outcome.error.message)) {
+      if (!isRecoverableOperationFailure(outcome.error.message)) {
+        return {
+          kind: "fatal",
+          failure: failure(outcome.error.message, "operation failed"),
+        };
+      }
+      return {
+        kind: "failed",
+        failure: failure(outcome.error.message, "operation failed"),
+      };
+    }
+    return { kind: "failed", failure: failure("operation_failed", "operation task failed") };
+  }
+  return { kind: "failed", failure: failure("operation_failed", "operation task was aborted") };
+}
+
+// ------------------------------------------------------------------ task definitions
+
+export function createWorkflowRootTaskDefinition(
+  services: V2RootTaskServices,
+  childTask: ReturnType<typeof createWorkflowOperationTaskDefinition>,
+) {
+  return defineTask<V2RootTaskInput, V2RootCheckpoint, V2RootTaskResult>({
+    name: V2_ROOT_TASK_NAME,
+    version: 1,
+    initial: () => ({ version: 1, phase: "evaluate", step: 0 }),
+    phases: {
+      evaluate: async (task, runtime, context) => {
+        const runId = task.input.runId;
+        const checkpoint = task.state.checkpoint as V2RootCheckpoint;
+        const step = checkpoint.phase === "evaluate" ? checkpoint.step : 0;
+        const rootRuntime = runtime as RootRuntime;
+        const docs = await snapshotRootDocs(rootRuntime, runId, context);
+        const now = services.now();
+        if (isTerminalStatus(docs.history.status) || docs.history.fence.cancelled) {
+          await rootRuntime.commit(() => responselessAbort(), context);
+          return;
+        }
+        if (now >= docs.history.deadlineAt) {
+          await commitTerminalFailure(rootRuntime, context, services, runId, {
+            code: "run_deadline_exceeded",
+            message: "the run deadline elapsed",
+          });
+          return;
+        }
+        const mismatch = versionMismatch(docs.history.versions, services.engineVersions);
+        if (mismatch !== null) {
+          await commitSuspend(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            `version_incompatible: ${mismatch}`,
+            "version_incompatible",
+            { version: 1, phase: "evaluate", step },
+          );
+          return;
+        }
+        const artifactRaw = await rootRuntime.snapshot(
+          ArtifactDocumentFamily,
+          docs.history.artifactDigest,
+          context,
+        );
+        if (artifactRaw === undefined) {
+          await commitTerminalFailure(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            failure("invalid_artifact", "the frozen artifact document is missing"),
+          );
+          return;
+        }
+        let artifact: ArtifactEnvelope;
+        try {
+          artifact = hydrateArtifactDocument(
+            artifactRaw as unknown as Parameters<typeof hydrateArtifactDocument>[0],
+            docs.history.artifactDigest,
+          );
+        } catch {
+          await commitTerminalFailure(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            failure("invalid_artifact", "the frozen artifact document is invalid"),
+          );
+          return;
+        }
+        if (artifactDigestOf(artifact) !== docs.run.artifactDigest) {
+          await commitTerminalFailure(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            failure("digest_mismatch", "the frozen artifact digest does not match the run"),
+          );
+          return;
+        }
+        const artifactMismatch = versionMismatch(artifact.versions, services.engineVersions);
+        if (artifactMismatch !== null) {
+          await commitSuspend(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            `version_incompatible: ${artifactMismatch}`,
+            "version_incompatible",
+            { version: 1, phase: "evaluate", step },
+          );
+          return;
+        }
+        const limits = limitsForRun(docs.run);
+        const invocationId = `inv:${sha256HexText(`${runId}:${String(step)}`).slice(0, 48)}`;
+        const remainingEvalMs = docs.history.deadlineAt - now;
+        const evalRequest: V2EvaluateRequest = {
+          invocationId,
+          runId,
+          compiled: artifact.compiled.content,
+          input: docs.run.input,
+          history: evaluatorHistory(docs.history.entries),
+          wallMs: Math.max(1, Math.min(limits.evalWallMs, Math.floor(remainingEvalMs))),
+        };
+        let evalResult: V2EvaluateResult;
+        try {
+          evalResult = await services.evaluate(evalRequest);
+        } catch (error) {
+          const code = isArgosV2Error(error) && isV2ErrorCode(error.code) ? error.code : "workflow_error";
+          evalResult = { ok: false, failure: failure(code, publicEvaluatorFailureMessage(code)) };
+        }
+        if (!evalResult.ok) {
+          const code = isV2ErrorCode(evalResult.failure.code) ? evalResult.failure.code : "workflow_error";
+          if (code === "version_incompatible") {
+            await commitSuspend(
+              rootRuntime,
+              context,
+              services,
+              runId,
+              "version_incompatible: the isolated evaluator is incompatible with the frozen artifact",
+              "version_incompatible",
+              { version: 1, phase: "evaluate", step },
+            );
+            return;
+          }
+          await commitTerminalFailure(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            { code, message: publicEvaluatorFailureMessage(code) },
+          );
+          return;
+        }
+        if (evalResult.runId !== runId || evalResult.invocationId !== invocationId) {
+          await commitTerminalFailure(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            failure("invalid_result", "evaluator reply identity does not match the invocation"),
+          );
+          return;
+        }
+        if (evalResult.runtimeVersion !== services.engineVersions.runtime) {
+          await commitSuspend(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            "version_incompatible: the evaluator runtime does not match the engine runtime",
+            "version_incompatible",
+            { version: 1, phase: "evaluate", step },
+          );
+          return;
+        }
+        try {
+          validateReplayOutcome(evalResult.outcome);
+        } catch (error) {
+          const code =
+            isArgosV2Error(error) && error.code === "nondeterministic_workflow"
+              ? "nondeterministic_workflow"
+              : "invalid_result";
+          await commitTerminalFailure(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            failure(
+              code,
+              code === "nondeterministic_workflow"
+                ? publicEvaluatorFailureMessage(code)
+                : "evaluator outcome is invalid",
+            ),
+          );
+          return;
+        }
+        const validatedResult = validateEvaluatorOutcome(
+          evalResult.outcome,
+          docs.history,
+          invocationId,
+          runId,
+          limits,
+        );
+        if (!validatedResult.ok) {
+          await commitTerminalFailure(rootRuntime, context, services, runId, validatedResult.failure);
+          return;
+        }
+        const validated = validatedResult.validated;
+        if (validated.kind === "fatal") {
+          await commitTerminalFailure(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            validated.failure ?? failure("workflow_error", "workflow failed"),
+          );
+          return;
+        }
+        if (validated.kind === "operation_failure") {
+          await commitTerminalFailure(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            validated.failure ?? failure("operation_failed", "operation failed"),
+          );
+          return;
+        }
+        if (validated.kind === "complete") {
+          await commitTerminalComplete(
+            rootRuntime,
+            context,
+            services,
+            runId,
+            validated.result as JsonValue,
+          );
+          return;
+        }
+        const commands = validated.commands ?? [];
+        const pendingKeys = validated.pendingKeys ?? [];
+        if (commands.length === 0) {
+          const pendingEntries = docs.history.entries.filter(
+            (entry) =>
+              entry.status === "pending" &&
+              entry.childTaskId !== null &&
+              (pendingKeys.length === 0 || pendingKeys.includes(entry.key)),
+          );
+          if (pendingEntries.length === 0) {
+            await commitTerminalFailure(
+              rootRuntime,
+              context,
+              services,
+              runId,
+              failure("nondeterministic_workflow", "blocked outcome has neither commands nor pending history"),
+            );
+            return;
+          }
+          await rootRuntime.commit(async (tx: Tx) => {
+            const drafts = await loadDraftDocs(tx, runId);
+            validateDraftDocs(drafts, runId);
+            if (isTerminalStatus(drafts.history.status) || drafts.history.fence.cancelled) {
+              return responselessAbort();
+            }
+            const commitNow = services.now();
+            const commitLimits = limitsForRun(drafts.run);
+            if (commitNow >= drafts.history.deadlineAt) {
+              appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
+              markRunFailed(
+                drafts.history,
+                drafts.run,
+                drafts.events,
+                { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+                commitNow,
+                commitLimits,
+              );
+              return terminalOutcomeFromHistory(drafts.history);
+            }
+            appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
+            drafts.history.status = "waiting";
+            drafts.history.updatedAt = commitNow;
+            drafts.run.status = "waiting";
+            drafts.run.updatedAt = commitNow;
+            drafts.run.cursor = drafts.history.cursor;
+            const on = pendingEntries
+              .map((entry) => Number(entry.childTaskId))
+              .filter((id): id is number => Number.isInteger(id) && id > 0) as TaskId<V2OperationTaskResult>[];
+            if (on.length === 0) {
+              return responselessAbort();
+            }
+            return {
+              status: "waiting",
+              on,
+              policy: "allSettled",
+              checkpoint: { version: 1, phase: "settle", step: step + 1 },
+            };
+          }, context);
+          return;
+        }
+
+        const operationKeys = commands.map((command) => operationKey(command));
+        if (services.hooks?.beforeIntent !== undefined) {
+          await services.hooks.beforeIntent({ runId, operationKeys });
+        }
+        let created = false;
+        let suspendedDuringDispatch = false;
+        let terminalDuringDispatch = false;
+        await rootRuntime.commit(async (tx: Tx) => {
+          const drafts = await loadDraftDocs(tx, runId);
+          validateDraftDocs(drafts, runId);
+          if (isTerminalStatus(drafts.history.status) || drafts.history.fence.cancelled) {
+            return responselessAbort();
+          }
+          const commitNow = services.now();
+          const baseLimits = limitsForRun(drafts.run);
+          if (commitNow >= drafts.history.deadlineAt) {
+            appendStartedEvent(drafts.history, drafts.events, commitNow, baseLimits);
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+              commitNow,
+              baseLimits,
+            );
+            terminalDuringDispatch = true;
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const freshHistory = validateHistoryDocument(
+            JSON.parse(JSON.stringify(drafts.history)) as unknown,
+            runId,
+          );
+          if (commands.length > 1) {
+            appendStartedEvent(drafts.history, drafts.events, commitNow, baseLimits);
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "nondeterministic_workflow", message: "multiple distinct frontier commands are not supported" },
+              commitNow,
+              baseLimits,
+            );
+            terminalDuringDispatch = true;
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          for (const command of commands) {
+            const key = operationKey(command);
+            if (
+              command.runId !== runId ||
+              command.invocationId !== invocationId ||
+              command.branchPath !== "" ||
+              command.kind !== "agent" ||
+              command.ordinal !== freshHistory.entries.filter((entry) => entry.branchPath === "").length ||
+              canonicalJsonDigest(command.args, { maxDepth: JSON_MAX_DEPTH }) !== command.argDigest ||
+              schemaDigest(command.schema) !== command.schemaDigest
+            ) {
+              appendStartedEvent(drafts.history, drafts.events, commitNow, baseLimits);
+              markRunFailed(
+                drafts.history,
+                drafts.run,
+                drafts.events,
+                { code: "nondeterministic_workflow", message: "command frontier or digest does not match its committed history" },
+                commitNow,
+                baseLimits,
+              );
+              terminalDuringDispatch = true;
+              return terminalOutcomeFromHistory(drafts.history);
+            }
+            if (freshHistory.entries.some((entry) => entry.key === key)) {
+              appendStartedEvent(drafts.history, drafts.events, commitNow, baseLimits);
+              markRunFailed(
+                drafts.history,
+                drafts.run,
+                drafts.events,
+                { code: "nondeterministic_workflow", message: `command already exists in history: ${key}` },
+                commitNow,
+                baseLimits,
+              );
+              terminalDuringDispatch = true;
+              return terminalOutcomeFromHistory(drafts.history);
+            }
+          }
+          const authorizationResult = await services.dispatchAuthorization(
+            drafts.run,
+            freshHistory,
+            commands,
+          );
+          if (!authorizationResult.ok) {
+            if ("suspend" in authorizationResult) {
+              appendStartedEvent(drafts.history, drafts.events, commitNow, baseLimits);
+              markRunSuspended(
+                drafts.history,
+                drafts.run,
+                drafts.events,
+                authorizationResult.suspend,
+                commitNow,
+                baseLimits,
+              );
+              suspendedDuringDispatch = true;
+              return {
+                status: "sleeping",
+                signals: [V2_ROOT_RESUME_SIGNAL.key(runId)],
+                checkpoint: { version: 1, phase: "evaluate", step },
+              };
+            }
+            appendStartedEvent(drafts.history, drafts.events, commitNow, baseLimits);
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              validatedFailure(authorizationResult.fatal, "dispatch authorization failed"),
+              commitNow,
+              baseLimits,
+            );
+            terminalDuringDispatch = true;
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const authorizations = authorizationResult.authorizations;
+          if (authorizations.length !== commands.length) {
+            appendStartedEvent(drafts.history, drafts.events, commitNow, baseLimits);
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "internal_error", message: "dispatch authorization count mismatch" },
+              commitNow,
+              baseLimits,
+            );
+            terminalDuringDispatch = true;
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const effectiveLimits = authorizations[0]?.limits ?? baseLimits;
+          let reservations = { ...drafts.history.reservations };
+          for (let index = 0; index < commands.length; index += 1) {
+            const reservation = reserveOperation(reservations, effectiveLimits);
+            if (!reservation.ok) {
+              appendStartedEvent(drafts.history, drafts.events, commitNow, effectiveLimits);
+              markRunFailed(
+                drafts.history,
+                drafts.run,
+                drafts.events,
+                reservation.failure,
+                commitNow,
+                effectiveLimits,
+              );
+              terminalDuringDispatch = true;
+              return terminalOutcomeFromHistory(drafts.history);
+            }
+            reservations = reservation.reservations;
+          }
+          const placeholderEntries = commands.map((command, index) =>
+            newOperationEntry(
+              runId,
+              command,
+              invocationId,
+              "99999999999999999999",
+              authorizations[index] as V2DispatchAuthorizationEntry,
+            ),
+          );
+          const eventsNeeded = (drafts.history.started ? 0 : 1) + commands.length;
+          if (checkEventCapacity(drafts.events.events.length + eventsNeeded, effectiveLimits, false) !== null) {
+            appendStartedEvent(drafts.history, drafts.events, commitNow, effectiveLimits);
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "event_queue_limit", message: "the event queue cannot hold the dispatch events" },
+              commitNow,
+              effectiveLimits,
+            );
+            terminalDuringDispatch = true;
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const tentativeHistory: V2HistoryDocumentValue = {
+            version: 1,
+            runId,
+            status: "waiting",
+            cursor: drafts.history.cursor + eventsNeeded,
+            createdAt: drafts.history.createdAt,
+            updatedAt: commitNow,
+            deadlineAt: drafts.history.deadlineAt,
+            artifactDigest: drafts.history.artifactDigest,
+            versions: { ...drafts.history.versions },
+            started: true,
+            entries: [...drafts.history.entries, ...placeholderEntries],
+            reservations,
+            result: null,
+            failure: null,
+            fence: { cancelled: false, at: null },
+            suspension: null,
+          };
+          let tentativeBytes: number;
+          try {
+            tentativeBytes = historyDocumentBytes(tentativeHistory);
+          } catch {
+            appendStartedEvent(drafts.history, drafts.events, commitNow, effectiveLimits);
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "invalid_run_state", message: "projected history is not finite JSON" },
+              commitNow,
+              effectiveLimits,
+            );
+            terminalDuringDispatch = true;
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const replayFailure = checkReplayCapacity(tentativeBytes, effectiveLimits, false);
+          if (replayFailure !== null) {
+            appendStartedEvent(drafts.history, drafts.events, commitNow, effectiveLimits);
+            markRunFailed(drafts.history, drafts.run, drafts.events, replayFailure, commitNow, effectiveLimits);
+            terminalDuringDispatch = true;
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          appendStartedEvent(drafts.history, drafts.events, commitNow, effectiveLimits);
+          const childTaskIds: TaskId<V2OperationTaskResult>[] = [];
+          for (const command of commands) {
+            const key = operationKey(command);
+            const childInput: V2OperationTaskInput = {
+              runId,
+              operationKey: key,
+              branchPath: command.branchPath,
+              ordinal: command.ordinal,
+              kind: command.kind,
+              attempt: 1,
+              launchId: `${key}#1`,
+            };
+            const childId = await tx.createTask(childTask, childInput, {
+              ownership: { kind: "task" as const, taskId: task.id },
+            });
+            childTaskIds.push(childId as TaskId<V2OperationTaskResult>);
+          }
+          commands.forEach((command, index) => {
+            const childId = childTaskIds[index] as TaskId<V2OperationTaskResult>;
+            const entry = newOperationEntry(
+              runId,
+              command,
+              invocationId,
+              String(childId),
+              authorizations[index] as V2DispatchAuthorizationEntry,
+            );
+            drafts.history.entries.push(entry);
+            appendRunEvent(
+              drafts.history,
+              drafts.events,
+              {
+                kind: "operation_intent",
+                operationKey: entry.key,
+                branchPath: entry.branchPath,
+                ordinal: entry.ordinal,
+                operationKind: entry.kind,
+              },
+              commitNow,
+              effectiveLimits,
+            );
+          });
+          drafts.history.reservations = reservations;
+          drafts.history.status = "waiting";
+          drafts.history.started = true;
+          drafts.history.updatedAt = commitNow;
+          drafts.run.status = "waiting";
+          drafts.run.updatedAt = commitNow;
+          projectHistoryOntoRun(drafts.history, drafts.run);
+          drafts.run.cursor = drafts.history.cursor;
+          created = true;
+          return {
+            status: "waiting",
+            on: childTaskIds,
+            policy: "allSettled",
+            checkpoint: { version: 1, phase: "settle", step: step + 1 },
+          };
+        }, context);
+        services.notifyWorkChanged?.();
+        if (suspendedDuringDispatch || terminalDuringDispatch) return;
+        if (created && services.hooks?.afterIntent !== undefined) {
+          await services.hooks.afterIntent({ runId, operationKeys });
+        }
+      },
+
+      settle: async (task, runtime, context) => {
+        const runId = task.input.runId;
+        const checkpoint = task.state.checkpoint as V2RootCheckpoint;
+        const step = checkpoint.phase === "settle" ? checkpoint.step : checkpoint.step;
+        const rootRuntime = runtime as RootRuntime;
+        const docs = await snapshotRootDocs(rootRuntime, runId, context);
+        if (isTerminalStatus(docs.history.status) || docs.history.fence.cancelled) {
+          await rootRuntime.commit(() => responselessAbort(), context);
+          return;
+        }
+        const now = services.now();
+        if (now >= docs.history.deadlineAt) {
+          await commitTerminalFailure(rootRuntime, context, services, runId, {
+            code: "run_deadline_exceeded",
+            message: "the run deadline elapsed",
+          });
+          return;
+        }
+        const pendingEntries = docs.history.entries.filter(
+          (entry) => entry.status === "pending" && entry.childTaskId !== null,
+        );
+        if (pendingEntries.length === 0) {
+          await rootRuntime.commit(async (tx: Tx) => {
+            const drafts = await loadDraftDocs(tx, runId);
+            validateDraftDocs(drafts, runId);
+            if (isTerminalStatus(drafts.history.status) || drafts.history.fence.cancelled) {
+              return responselessAbort();
+            }
+            const commitNow = services.now();
+            drafts.history.status = "running";
+            drafts.history.updatedAt = commitNow;
+            drafts.run.status = "running";
+            drafts.run.updatedAt = commitNow;
+            return {
+              status: "running",
+              checkpoint: { version: 1, phase: "evaluate", step },
+            };
+          }, context);
+          return;
+        }
+        const terminalIds: TaskId<V2OperationTaskResult>[] = [];
+        for (const entry of pendingEntries) {
+          const childId = Number(entry.childTaskId) as TaskId<V2OperationTaskResult>;
+          const record = await rootRuntime.getTask(childId, context);
+          if (record === undefined) {
+            await commitTerminalFailure(
+              rootRuntime,
+              context,
+              services,
+              runId,
+              failure("invalid_run_state", "a pending operation child task is missing"),
+            );
+            return;
+          }
+          if (record.state.status === "terminal") {
+            terminalIds.push(childId);
+          }
+        }
+        if (terminalIds.length !== pendingEntries.length) {
+          const allIds = pendingEntries
+            .map((entry) => Number(entry.childTaskId))
+            .filter((id): id is number => Number.isInteger(id) && id > 0) as TaskId<V2OperationTaskResult>[];
+          await rootRuntime.commit(async (tx: Tx) => {
+            const drafts = await loadDraftDocs(tx, runId);
+            validateDraftDocs(drafts, runId);
+            if (isTerminalStatus(drafts.history.status) || drafts.history.fence.cancelled) {
+              return responselessAbort();
+            }
+            const commitNow = services.now();
+            drafts.history.status = "waiting";
+            drafts.history.updatedAt = commitNow;
+            drafts.run.status = "waiting";
+            drafts.run.updatedAt = commitNow;
+            return {
+              status: "waiting",
+              on: allIds,
+              policy: "allSettled",
+              checkpoint: { version: 1, phase: "settle", step },
+            };
+          }, context);
+          return;
+        }
+        const outcomes = await rootRuntime.outcomes(terminalIds, context);
+        const outcomeByChild = new Map<string, TaskOutcome<V2OperationTaskResult>>();
+        for (let index = 0; index < terminalIds.length; index += 1) {
+          const outcome = outcomes[index];
+          if (outcome !== undefined) outcomeByChild.set(String(terminalIds[index]), outcome);
+        }
+        const operationKeys = pendingEntries.map((entry) => entry.key);
+        if (services.hooks?.beforeSettlement !== undefined) {
+          await services.hooks.beforeSettlement({ runId, operationKeys });
+        }
+        let settledAnything = false;
+        await rootRuntime.commit(async (tx: Tx) => {
+          const drafts = await loadDraftDocs(tx, runId);
+          validateDraftDocs(drafts, runId);
+          if (isTerminalStatus(drafts.history.status) || drafts.history.fence.cancelled) {
+            return responselessAbort();
+          }
+          const commitNow = services.now();
+          const limits = limitsForRun(drafts.run);
+          if (commitNow >= drafts.history.deadlineAt) {
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+              commitNow,
+              limits,
+            );
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          interface SettlementUpdate {
+            readonly entry: V2HistoryEntryValue;
+            readonly status: "settled" | "failed";
+            readonly result: JsonValue | null;
+            readonly failure: Failure | null;
+            readonly fatal?: Failure;
+          }
+          const updates: SettlementUpdate[] = [];
+          for (const entry of drafts.history.entries) {
+            if (entry.status !== "pending" || entry.childTaskId === null) continue;
+            const outcome = outcomeByChild.get(entry.childTaskId);
+            if (outcome === undefined) continue;
+            const parsed = parseResultEnvelopeFromOutcome(outcome, entry, drafts.history);
+            if (parsed.kind === "fatal") {
+              markRunFailed(drafts.history, drafts.run, drafts.events, parsed.failure, commitNow, limits);
+              return terminalOutcomeFromHistory(drafts.history);
+            }
+            if (parsed.kind === "settled") {
+              updates.push({ entry, status: "settled", result: parsed.value, failure: null });
+            } else {
+              updates.push({ entry, status: "failed", result: null, failure: parsed.failure });
+            }
+          }
+          if (updates.length === 0) {
+            drafts.history.status = "running";
+            drafts.history.updatedAt = commitNow;
+            drafts.run.status = "running";
+            drafts.run.updatedAt = commitNow;
+            return {
+              status: "running",
+              checkpoint: { version: 1, phase: "evaluate", step },
+            };
+          }
+          const eventsNeeded = updates.length;
+          if (checkEventCapacity(drafts.events.events.length + eventsNeeded, limits, false) !== null) {
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "event_queue_limit", message: "the event queue cannot hold the settlement events" },
+              commitNow,
+              limits,
+            );
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const tentativeReservations = { ...drafts.history.reservations };
+          let active = tentativeReservations.activeWorkers;
+          for (const update of updates) {
+            active = Math.max(0, active - 1);
+            void update;
+          }
+          tentativeReservations.activeWorkers = active;
+          const tentativeEntries = drafts.history.entries.map((entry) => {
+            const update = updates.find((candidate) => candidate.entry.key === entry.key);
+            if (update === undefined) return entry;
+            return {
+              ...entry,
+              status: update.status,
+              result: update.result,
+              failure: update.failure,
+            };
+          });
+          const tentativeHistory: V2HistoryDocumentValue = {
+            ...(JSON.parse(JSON.stringify(drafts.history)) as V2HistoryDocumentValue),
+            cursor: drafts.history.cursor + eventsNeeded,
+            updatedAt: commitNow,
+            status: "running",
+            entries: tentativeEntries,
+            reservations: tentativeReservations,
+          };
+          let tentativeBytes: number;
+          try {
+            tentativeBytes = historyDocumentBytes(tentativeHistory);
+          } catch {
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "invalid_run_state", message: "projected history is not finite JSON" },
+              commitNow,
+              limits,
+            );
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const replayFailure = checkReplayCapacity(tentativeBytes, limits, false);
+          if (replayFailure !== null) {
+            markRunFailed(drafts.history, drafts.run, drafts.events, replayFailure, commitNow, limits);
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          for (const update of updates) {
+            update.entry.status = update.status;
+            update.entry.result = update.result;
+            update.entry.failure = update.failure;
+            drafts.history.reservations = releaseActiveWorker(drafts.history.reservations);
+            if (update.status === "settled") {
+              appendRunEvent(
+                drafts.history,
+                drafts.events,
+                {
+                  kind: "operation_settled",
+                  operationKey: update.entry.key,
+                  operationKind: update.entry.kind,
+                  attempt: update.entry.attempt,
+                },
+                commitNow,
+                limits,
+              );
+            } else {
+              appendRunEvent(
+                drafts.history,
+                drafts.events,
+                {
+                  kind: "operation_failed",
+                  operationKey: update.entry.key,
+                  operationKind: update.entry.kind,
+                  code: (update.failure as Failure).code,
+                  attempt: update.entry.attempt,
+                },
+                commitNow,
+                limits,
+              );
+            }
+          }
+          drafts.history.status = "running";
+          drafts.history.updatedAt = commitNow;
+          drafts.run.status = "running";
+          drafts.run.updatedAt = commitNow;
+          projectHistoryOntoRun(drafts.history, drafts.run);
+          drafts.run.cursor = drafts.history.cursor;
+          settledAnything = true;
+          return {
+            status: "running",
+            checkpoint: { version: 1, phase: "evaluate", step },
+          };
+        }, context);
+        services.notifyWorkChanged?.();
+        if (settledAnything && services.hooks?.afterSettlement !== undefined) {
+          await services.hooks.afterSettlement({ runId, operationKeys });
+        }
+      },
+    },
+    abort: async (_task, runtime, context) => {
+      await runtime.commit(
+        () => ({
+          status: "terminal",
+          outcome: { status: "aborted", result: { cancelled: true } as unknown as JsonValue },
+        }),
+        context,
+      );
+    },
+  });
+}
+
+export function createWorkflowOperationTaskDefinition(services: V2RootTaskServices) {
+  return defineTask<V2OperationTaskInput, V2OperationCheckpoint, V2OperationTaskResult>({
+    name: V2_OPERATION_TASK_NAME,
+    version: V2_OPERATION_TASK_VERSION,
+    initial: () => ({ version: 1, phase: "run" }),
+    phases: {
+      run: async (task, runtime, context) => {
+        const input = task.input;
+        const operationRuntime = runtime as OperationRuntime;
+        const docs = await snapshotRootDocs(operationRuntime, input.runId, context);
+        const commitAborted = async (): Promise<void> => {
+          await operationRuntime.commit(
+            () => ({
+              status: "terminal" as const,
+              outcome: {
+                status: "aborted" as const,
+                result: { cancelled: true } as unknown as JsonValue,
+              },
+            }),
+            context,
+          );
+        };
+        if (isTerminalStatus(docs.history.status) || docs.history.fence.cancelled) {
+          await commitAborted();
+          return;
+        }
+        const entry = docs.history.entries.find((candidate) => candidate.key === input.operationKey);
+        const entryValid =
+          entry !== undefined &&
+          entry.status === "pending" &&
+          entry.childTaskId === String(task.id) &&
+          entry.key === input.operationKey &&
+          entry.branchPath === input.branchPath &&
+          entry.ordinal === input.ordinal &&
+          entry.kind === input.kind &&
+          entry.attempt === input.attempt &&
+          entry.launchIds[entry.launchIds.length - 1] === input.launchId;
+        if (!entryValid || entry === undefined) {
+          await operationRuntime.commit(
+            () => ({
+              status: "terminal" as const,
+              outcome: {
+                status: "failed" as const,
+                error: {
+                  message: "invalid_run_state",
+                  detail: {
+                    fatal: { code: "invalid_run_state", message: "operation task does not match its pending intent" },
+                  } as unknown as JsonValue,
+                },
+              },
+            }),
+            context,
+          );
+          return;
+        }
+        const commitFatal = async (fail: Failure): Promise<void> => {
+          await operationRuntime.commit(
+            async (tx: Tx) => {
+              const historyDraft = (await tx.doc(
+                HistoryDocumentFamily,
+                input.runId,
+                emptyHistoryDocSeed(input.runId),
+              )) as unknown as V2HistoryDocumentValue;
+              validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, input.runId);
+              if (historyDraft.fence.cancelled || isTerminalStatus(historyDraft.status)) {
+                return {
+                  status: "terminal" as const,
+                  outcome: {
+                    status: "aborted" as const,
+                    result: { cancelled: true } as unknown as JsonValue,
+                  },
+                };
+              }
+              if (services.now() >= historyDraft.deadlineAt && fail.code !== "run_deadline_exceeded") {
+                return {
+                  status: "terminal" as const,
+                  outcome: {
+                    status: "failed" as const,
+                    error: {
+                      message: "run_deadline_exceeded",
+                      detail: {
+                        fatal: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+                      } as unknown as JsonValue,
+                    },
+                  },
+                };
+              }
+              return {
+                status: "terminal" as const,
+                outcome: {
+                  status: "failed" as const,
+                  error: {
+                    message: fail.code,
+                    detail: { fatal: fail } as unknown as JsonValue,
+                  },
+                },
+              };
+            },
+            context,
+          );
+        };
+        const commitEnvelope = async (envelope: ResultEnvelope): Promise<void> => {
+          await operationRuntime.commit(
+            async (tx: Tx) => {
+              const historyDraft = (await tx.doc(
+                HistoryDocumentFamily,
+                input.runId,
+                emptyHistoryDocSeed(input.runId),
+              )) as unknown as V2HistoryDocumentValue;
+              validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, input.runId);
+              if (historyDraft.fence.cancelled || isTerminalStatus(historyDraft.status)) {
+                return {
+                  status: "terminal" as const,
+                  outcome: {
+                    status: "aborted" as const,
+                    result: { cancelled: true } as unknown as JsonValue,
+                  },
+                };
+              }
+              if (
+                services.now() >= historyDraft.deadlineAt &&
+                !(envelope.status === "failed" && envelope.failure.code === "run_deadline_exceeded")
+              ) {
+                return {
+                  status: "terminal" as const,
+                  outcome: {
+                    status: "failed" as const,
+                    error: {
+                      message: "run_deadline_exceeded",
+                      detail: {
+                        fatal: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+                      } as unknown as JsonValue,
+                    },
+                  },
+                };
+              }
+              if (envelope.status === "settled") {
+                return {
+                  status: "terminal" as const,
+                  outcome: {
+                    status: "completed" as const,
+                    result: envelope as unknown as JsonValue,
+                  },
+                };
+              }
+              if (!isRecoverableOperationFailure(envelope.failure.code)) {
+                return {
+                  status: "terminal" as const,
+                  outcome: {
+                    status: "failed" as const,
+                    error: {
+                      message: envelope.failure.code,
+                      detail: { fatal: envelope.failure } as unknown as JsonValue,
+                    },
+                  },
+                };
+              }
+              return {
+                status: "terminal" as const,
+                outcome: {
+                  status: "failed" as const,
+                  error: {
+                    message: envelope.failure.code,
+                    detail: { result: envelope as unknown as JsonValue },
+                  },
+                },
+              };
+            },
+            context,
+          );
+        };
+        const commitSuspended = async (suspension: {
+          readonly reason: string;
+          readonly code: string;
+        }): Promise<void> => {
+          await operationRuntime.commit(
+            async (tx: Tx) => {
+              const drafts = await loadDraftDocs(tx, input.runId);
+              validateDraftDocs(drafts, input.runId);
+              if (isTerminalStatus(drafts.history.status) || drafts.history.fence.cancelled) {
+                return {
+                  status: "terminal" as const,
+                  outcome: {
+                    status: "aborted" as const,
+                    result: { cancelled: true } as unknown as JsonValue,
+                  },
+                };
+              }
+              const commitNow = services.now();
+              const commitLimits = limitsForRun(drafts.run);
+              if (commitNow >= drafts.history.deadlineAt) {
+                return {
+                  status: "terminal" as const,
+                  outcome: {
+                    status: "failed" as const,
+                    error: {
+                      message: "run_deadline_exceeded",
+                      detail: {
+                        fatal: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+                      } as unknown as JsonValue,
+                    },
+                  },
+                };
+              }
+              appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
+              const publicReason =
+                suspension.reason.replaceAll("\0", " ").slice(0, 500) || suspension.code;
+              markRunSuspended(
+                drafts.history,
+                drafts.run,
+                drafts.events,
+                { reason: publicReason, code: suspension.code },
+                commitNow,
+                commitLimits,
+              );
+              const signalKey = `${entry.key}#${String(drafts.history.cursor)}`;
+              return {
+                status: "sleeping" as const,
+                signals: [V2_OPERATION_RESUME_SIGNAL.key(signalKey)],
+                checkpoint: { version: 1 as const, phase: "run" as const },
+              };
+            },
+            context,
+          );
+          services.notifyWorkChanged?.();
+        };
+        const now = services.now();
+        if (now >= docs.history.deadlineAt) {
+          await commitFatal(failure("run_deadline_exceeded", "the run deadline elapsed"));
+          return;
+        }
+        const limits = limitsForRun(docs.run);
+        let timerCancel: (() => void) | undefined;
+        let abortHandler: (() => void) | undefined;
+        const deadlineWait = new Promise<"deadline">((resolve) => {
+          timerCancel = runtime.setTimer(
+            () => resolve("deadline"),
+            Math.max(0, docs.history.deadlineAt - services.now()),
+          );
+        });
+        const abortWait = new Promise<"aborted">((resolve) => {
+          if (runtime.signal.aborted) {
+            resolve("aborted");
+            return;
+          }
+          abortHandler = () => resolve("aborted");
+          runtime.signal.addEventListener("abort", abortHandler, { once: true });
+        });
+        const workOutcome = Promise.resolve()
+          .then(() =>
+            services.runOperation({
+              input,
+              run: JSON.parse(JSON.stringify(docs.run)) as RunDocumentValue,
+              history: JSON.parse(JSON.stringify(docs.history)) as V2HistoryDocumentValue,
+              entry: JSON.parse(JSON.stringify(entry)) as V2HistoryEntryValue,
+              limits,
+            }),
+          )
+          .then(
+            (value) => ({ kind: "value" as const, value }),
+            (error: unknown) => ({ kind: "error" as const, error }),
+          );
+        let raced:
+          | { readonly kind: "value"; readonly value: V2OperationExecutionResult }
+          | { readonly kind: "error"; readonly error: unknown }
+          | "deadline"
+          | "aborted";
+        try {
+          raced = await Promise.race([workOutcome, deadlineWait, abortWait]);
+        } finally {
+          timerCancel?.();
+          if (abortHandler !== undefined) {
+            runtime.signal.removeEventListener("abort", abortHandler);
+          }
+        }
+        if (raced === "aborted") return;
+        if (raced === "deadline") {
+          await commitFatal(failure("run_deadline_exceeded", "the run deadline elapsed"));
+          return;
+        }
+        let execution: V2OperationExecutionResult;
+        if (raced.kind === "error") {
+          const error = raced.error;
+          const code = isArgosV2Error(error) && isV2ErrorCode(error.code) ? error.code : "operation_failed";
+          const rawMessage = isArgosV2Error(error) ? error.message : "";
+          const message =
+            rawMessage.length > 0 && rawMessage.length <= 500 && !rawMessage.includes("\0")
+              ? rawMessage
+              : "operation failed";
+          execution = isRecoverableOperationFailure(code)
+            ? {
+                kind: "result",
+                envelope: failedResultEnvelope(docs.history.runId, entry, { code, message }),
+              }
+            : { kind: "fatal", failure: failure(code, "operation failed") };
+        } else {
+          execution = raced.value;
+        }
+        if (services.now() >= docs.history.deadlineAt) {
+          await commitFatal(failure("run_deadline_exceeded", "the run deadline elapsed"));
+          return;
+        }
+        if (execution.kind === "suspend") {
+          await commitSuspended(execution.suspension);
+          return;
+        }
+        if (execution.kind === "fatal") {
+          await commitFatal(execution.failure);
+          return;
+        }
+        let envelope: ResultEnvelope;
+        try {
+          envelope = validateResultEnvelope(execution.envelope);
+        } catch {
+          await commitFatal(failure("invalid_result", "operation result envelope is invalid"));
+          return;
+        }
+        await commitEnvelope(envelope);
+      },
+    },
+    abort: async (_task, runtime, context) => {
+      await runtime.commit(
+        () => ({
+          status: "terminal" as const,
+          outcome: { status: "aborted" as const, result: { cancelled: true } as unknown as JsonValue },
+        }),
+        context,
+      );
+    },
+  });
+}
+
+function failedResultEnvelope(
+  runId: string,
+  entry: V2HistoryEntryValue,
+  fail: Failure,
+): ResultEnvelope {
+  return validateResultEnvelope({
+    protocol: V2_PROTOCOL_MAJOR,
+    version: V2_CONTRACT_VERSION,
+    type: "result",
+    invocationId: entry.invocationId,
+    runId,
+    branchPath: entry.branchPath,
+    ordinal: entry.ordinal,
+    kind: entry.kind,
+    argDigest: entry.argDigest,
+    schemaDigest: entry.schemaDigest,
+    status: "failed",
+    failure: fail,
+  });
+}
+
+// ------------------------------------------------------------------ isolated replay evaluator
+
+const REPLAY_FRAME_CHANNEL_PATTERN = /^[0-9a-f]{32}$/u;
+
+/** Production evaluator: one fresh OS-confined helper per frontier, from the frozen artifact bytes. */
+export function createIsolatedWorkflowEvaluator(options: {
+  readonly engineVersions?: ArtifactVersions;
+} = {}): V2WorkflowEvaluator {
+  let channelCounter = 0;
+  return async (request: V2EvaluateRequest): Promise<V2EvaluateResult> => {
+    const assets = resolvePinnedAssets();
+    const channelId = sha256HexText(
+      `${request.invocationId}:${String(channelCounter)}:${String(Date.now())}:${Math.random()}`,
+    ).slice(0, 32);
+    channelCounter += 1;
+    if (!REPLAY_FRAME_CHANNEL_PATTERN.test(channelId)) {
+      throw new ArgosV2Error("internal_error", "could not allocate a helper channel id");
+    }
+    const frame: HelperReplayRequest = {
+      protocol: V2_PROTOCOL_MAJOR,
+      version: V2_CONTRACT_VERSION,
+      type: "helper_request",
+      channelId,
+      mode: "replay",
+      invocationId: request.invocationId,
+      runId: request.runId,
+      compiled: request.compiled,
+      sdkRuntime: assets.sdkRuntime,
+      input: request.input,
+      history: request.history.map((entry) => ({
+        key: entry.key,
+        branchPath: entry.branchPath,
+        ordinal: entry.ordinal,
+        kind: entry.kind,
+        status: entry.status,
+        argCanonical: entry.argCanonical,
+        schemaCanonical: entry.schemaCanonical,
+        argDigest: entry.argDigest,
+        schemaDigest: entry.schemaDigest,
+        branchCount: entry.branchCount,
+        concurrency: entry.concurrency,
+        result: entry.result,
+        failure: entry.failure,
+      })),
+      wallMs: request.wallMs,
+    };
+    const requestFrame = encodeHelperRequestFrame(frame);
+    let execution;
+    try {
+      execution = await runIsolatedHelper({ mode: "replay", requestFrame });
+    } catch (error) {
+      if (isArgosV2Error(error)) return { ok: false, failure: failure(error.code, error.message) };
+      return { ok: false, failure: failure("workflow_error", "isolated evaluator failed") };
+    }
+    let reply;
+    try {
+      reply = decodeHelperResponseFrame(execution.stdout, {
+        channelId,
+        mode: "replay",
+        invocationId: request.invocationId,
+        runId: request.runId,
+      });
+    } catch (error) {
+      if (isArgosV2Error(error)) return { ok: false, failure: failure(error.code, error.message) };
+      return { ok: false, failure: failure("invalid_frame", "isolated evaluator reply is invalid") };
+    }
+    if (!reply.ok) {
+      const code = isV2ErrorCode(reply.error.code) ? reply.error.code : "workflow_error";
+      return { ok: false, failure: failure(code, publicEvaluatorFailureMessage(code)) };
+    }
+    if (reply.mode !== "replay") {
+      return { ok: false, failure: failure("invalid_frame", "isolated evaluator returned the wrong mode") };
+    }
+    if (
+      reply.result.invocationId !== request.invocationId ||
+      reply.result.runId !== request.runId
+    ) {
+      return { ok: false, failure: failure("invalid_frame", "isolated evaluator reply identity mismatch") };
+    }
+    const expectedRuntime = options.engineVersions?.runtime ?? process.version;
+    if (reply.result.runtimeVersion !== expectedRuntime) {
+      return {
+        ok: false,
+        failure: {
+          code: "version_incompatible",
+          message: "the isolated evaluator runtime does not match the engine runtime",
+        },
+      };
+    }
+    return {
+      ok: true,
+      invocationId: reply.result.invocationId,
+      runId: reply.result.runId,
+      runtimeVersion: reply.result.runtimeVersion,
+      outcome: reply.result.outcome,
+    };
+  };
+}

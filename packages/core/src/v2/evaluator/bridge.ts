@@ -12,17 +12,31 @@
 import { z } from "zod";
 
 import {
+  BRANCH_PATH_LIMIT,
   DigestSchema,
   ErrorCodeSchema,
   FAILURE_MESSAGE_LIMIT,
+  OPERATION_KEY_LIMIT,
   V2_CONTRACT_VERSION,
   V2_LIMITS,
   V2_PROTOCOL_MAJOR,
+  validateSchemaDescriptor,
+  FailureSchema,
+  type Failure,
 } from "../contracts.js";
 import { ArgosV2Error, type V2ErrorCode } from "../errors.js";
-import { decodeJsonFrame, encodeJsonFrame } from "../json.js";
+import {
+  canonicalJson,
+  canonicalJsonDigest,
+  decodeJsonFrame,
+  encodeJsonFrame,
+  encodeUtf8,
+  JSON_MAX_DEPTH,
+  validateJsonValue,
+  type JsonValue,
+} from "../json.js";
 
-export type HelperMode = "compile" | "schema";
+export type HelperMode = "compile" | "schema" | "replay";
 
 const CHANNEL_ID_PATTERN = /^[0-9a-f]{32}$/u;
 const VERSION_LABEL_PATTERN = /^[^\0]{1,64}$/u;
@@ -33,10 +47,51 @@ const ChannelIdSchema = z.string().regex(CHANNEL_ID_PATTERN, {
 const VersionLabelSchema = z.string().regex(VERSION_LABEL_PATTERN, {
   message: "version label must be 1..64 NUL-free characters",
 });
-const ModeSchema = z.enum(["compile", "schema"]);
+const ModeSchema = z.enum(["compile", "schema", "replay"]);
 const NoNulString = z.string().refine((value) => !value.includes("\0"), {
   message: "must not contain NUL",
 });
+const ReplayIdentifierSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((value) => !value.includes("\0"), { message: "must not contain NUL" });
+const ReplayBranchPathSchema = z.string().max(BRANCH_PATH_LIMIT).regex(/^(?:[0-9]+\.[0-9]+(?:\/[0-9]+\.[0-9]+)*)?$/u, {
+  message: "branchPath must be empty or ordinal.index segments separated by /",
+});
+const ReplayOrdinalSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const ReplayOperationKeySchema = z
+  .string()
+  .min(1)
+  .max(OPERATION_KEY_LIMIT)
+  .refine((value) => !value.includes("\0"), { message: "must not contain NUL" });
+const ReplayFailureSchema = z.strictObject({
+  code: ErrorCodeSchema,
+  message: z.string().min(1).max(FAILURE_MESSAGE_LIMIT).refine((value) => !value.includes("\0"), {
+    message: "must not contain NUL",
+  }),
+});
+const ReplayConsumedJsonValueSchema = z.unknown().refine((value) => value !== undefined, {
+  message: "a JSON value must be present",
+});
+export interface ReplayConsumedEntry {
+  readonly key: string;
+  readonly branchPath: string;
+  readonly ordinal: number;
+  readonly kind: "agent" | "gate" | "parallel" | "sleep";
+  readonly args: JsonValue;
+  readonly schema: JsonValue | null;
+}
+const ReplayConsumedEntrySchema = z.strictObject({
+  key: ReplayOperationKeySchema,
+  branchPath: ReplayBranchPathSchema,
+  ordinal: ReplayOrdinalSchema,
+  kind: z.enum(["agent", "gate", "parallel", "sleep"]),
+  args: ReplayConsumedJsonValueSchema,
+  schema: ReplayConsumedJsonValueSchema,
+}) as unknown as z.ZodType<ReplayConsumedEntry>;
+const ReplayConsumedSchema = z.array(ReplayConsumedEntrySchema).max(1_000);
+const ReplayPendingKeysSchema = z.array(ReplayOperationKeySchema).max(1_024);
 
 export const CompileHelperResultSchema = z.strictObject({
   compiled: z.string().max(V2_LIMITS.maxFrameBytes),
@@ -89,6 +144,120 @@ const BaseResponseFields = {
   mode: ModeSchema,
 };
 
+const ReplayAgentArgsSchema = z.strictObject({
+  role: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u),
+  prompt: z.string(),
+});
+const ReplayGateArgsSchema = z.strictObject({
+  question: z.string().min(1),
+  choices: z.array(z.string().min(1)).min(1),
+});
+const ReplaySleepArgsSchema = z.strictObject({
+  ms: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+});
+const ReplayParallelArgsSchema = z.strictObject({
+  items: z.array(z.unknown()).max(V2_LIMITS.maxFanout),
+  concurrency: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun),
+});
+
+export const ReplayAgentCommandDraftSchema = z.strictObject({
+  kind: z.literal("agent"),
+  branchPath: ReplayBranchPathSchema,
+  ordinal: ReplayOrdinalSchema,
+  args: ReplayAgentArgsSchema,
+  schema: z.unknown(),
+});
+export const ReplayGateCommandDraftSchema = z.strictObject({
+  kind: z.literal("gate"),
+  branchPath: ReplayBranchPathSchema,
+  ordinal: ReplayOrdinalSchema,
+  args: ReplayGateArgsSchema,
+  schema: z.null(),
+});
+export const ReplaySleepCommandDraftSchema = z.strictObject({
+  kind: z.literal("sleep"),
+  branchPath: ReplayBranchPathSchema,
+  ordinal: ReplayOrdinalSchema,
+  args: ReplaySleepArgsSchema,
+  schema: z.null(),
+});
+export const ReplayParallelCommandDraftSchema = z.strictObject({
+  kind: z.literal("parallel"),
+  branchPath: ReplayBranchPathSchema,
+  ordinal: ReplayOrdinalSchema,
+  args: ReplayParallelArgsSchema,
+  schema: z.null(),
+});
+export const ReplayCommandDraftSchema = z.discriminatedUnion("kind", [
+  ReplayAgentCommandDraftSchema,
+  ReplayGateCommandDraftSchema,
+  ReplaySleepCommandDraftSchema,
+  ReplayParallelCommandDraftSchema,
+]);
+export type ReplayCommandDraft = z.infer<typeof ReplayCommandDraftSchema>;
+
+export const ReplayHistoryEntrySchema = z.strictObject({
+  key: ReplayOperationKeySchema,
+  branchPath: ReplayBranchPathSchema,
+  ordinal: ReplayOrdinalSchema,
+  kind: z.enum(["agent", "gate", "parallel", "sleep"]),
+  status: z.enum(["pending", "settled", "failed"]),
+  argCanonical: z.string().max(V2_LIMITS.maxFrameBytes),
+  schemaCanonical: z.string().max(V2_LIMITS.maxFrameBytes).nullable(),
+  argDigest: DigestSchema,
+  schemaDigest: DigestSchema.nullable(),
+  branchCount: z.number().int().min(0).max(V2_LIMITS.maxFanout).nullable(),
+  concurrency: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun).nullable(),
+  result: z.unknown().nullable(),
+  failure: FailureSchema.nullable(),
+});
+export type ReplayHistoryEntryInput = z.infer<typeof ReplayHistoryEntrySchema>;
+
+export const ReplayOutcomeSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("fatal"),
+    code: ErrorCodeSchema,
+    reason: z
+      .string()
+      .max(200)
+      .refine((value) => !value.includes("\0"), { message: "must not contain NUL" })
+      .nullable(),
+    message: z.string().min(1).max(FAILURE_MESSAGE_LIMIT).refine((value) => !value.includes("\0"), {
+      message: "must not contain NUL",
+    }),
+  }),
+  z.strictObject({
+    kind: z.literal("complete"),
+    result: z.unknown(),
+    consumed: ReplayConsumedSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("operation_failure"),
+    failure: ReplayFailureSchema,
+    consumed: ReplayConsumedSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("blocked"),
+    commands: z.array(ReplayCommandDraftSchema).max(1),
+    pendingKeys: ReplayPendingKeysSchema,
+    consumed: ReplayConsumedSchema,
+  }),
+]);
+export type ReplayOutcome = z.infer<typeof ReplayOutcomeSchema>;
+
+export const ReplayHelperResultSchema = z.strictObject({
+  invocationId: ReplayIdentifierSchema,
+  runId: ReplayIdentifierSchema,
+  runtimeVersion: VersionLabelSchema,
+  outcome: ReplayOutcomeSchema,
+});
+export interface ReplayHelperResult {
+  readonly invocationId: string;
+  readonly runId: string;
+  readonly runtimeVersion: string;
+  readonly outcome: ReplayOutcome;
+}
+
 export const HelperCompileSuccessSchema = z.strictObject({
   ...BaseResponseFields,
   channelId: ChannelIdSchema,
@@ -105,6 +274,14 @@ export const HelperSchemaSuccessSchema = z.strictObject({
   result: SchemaHelperResultSchema,
 });
 
+export const HelperReplaySuccessSchema = z.strictObject({
+  ...BaseResponseFields,
+  channelId: ChannelIdSchema,
+  mode: z.literal("replay"),
+  ok: z.literal(true),
+  result: ReplayHelperResultSchema,
+});
+
 export const HelperFailureSchema = z.strictObject({
   ...BaseResponseFields,
   channelId: ChannelIdSchema.nullable(),
@@ -115,6 +292,7 @@ export const HelperFailureSchema = z.strictObject({
 export const HelperResponseSchema = z.union([
   HelperCompileSuccessSchema,
   HelperSchemaSuccessSchema,
+  HelperReplaySuccessSchema,
   HelperFailureSchema,
 ]);
 
@@ -138,7 +316,41 @@ export const HelperSchemaRequestSchema = z.strictObject({
   sdkRuntime: z.string(),
 });
 
-export const HelperRequestSchema = z.union([HelperCompileRequestSchema, HelperSchemaRequestSchema]);
+export const HelperReplayRequestSchema = z.strictObject({
+  protocol: z.literal(V2_PROTOCOL_MAJOR),
+  version: z.literal(V2_CONTRACT_VERSION),
+  type: z.literal("helper_request"),
+  channelId: ChannelIdSchema,
+  mode: z.literal("replay"),
+  invocationId: ReplayIdentifierSchema,
+  runId: ReplayIdentifierSchema,
+  compiled: z.string(),
+  sdkRuntime: z.string(),
+  input: z.unknown(),
+  history: z.array(ReplayHistoryEntrySchema).max(1_000),
+  wallMs: z.number().int().min(1).max(V2_LIMITS.evalWallMs),
+});
+
+export interface HelperReplayRequest {
+  readonly protocol: typeof V2_PROTOCOL_MAJOR;
+  readonly version: typeof V2_CONTRACT_VERSION;
+  readonly type: "helper_request";
+  readonly channelId: string;
+  readonly mode: "replay";
+  readonly invocationId: string;
+  readonly runId: string;
+  readonly compiled: string;
+  readonly sdkRuntime: string;
+  readonly input: JsonValue;
+  readonly history: readonly ReplayHistoryEntryInput[];
+  readonly wallMs: number;
+}
+
+export const HelperRequestSchema = z.union([
+  HelperCompileRequestSchema,
+  HelperSchemaRequestSchema,
+  HelperReplayRequestSchema,
+]);
 
 export interface HelperCompileRequest {
   readonly protocol: typeof V2_PROTOCOL_MAJOR;
@@ -160,7 +372,7 @@ export interface HelperSchemaRequest {
   readonly sdkRuntime: string;
 }
 
-export type HelperRequest = HelperCompileRequest | HelperSchemaRequest;
+export type HelperRequest = HelperCompileRequest | HelperSchemaRequest | HelperReplayRequest;
 
 export type HelperReply =
   | {
@@ -176,6 +388,12 @@ export type HelperReply =
       readonly result: SchemaHelperResult;
     }
   | {
+      readonly ok: true;
+      readonly mode: "replay";
+      readonly channelId: string;
+      readonly result: ReplayHelperResult;
+    }
+  | {
       readonly ok: false;
       readonly mode: HelperMode;
       readonly channelId: string | null;
@@ -187,9 +405,148 @@ function rejectMalformed(message: string): never {
 }
 
 /** Encode one strict helper request as the single length-prefixed private channel frame. */
+function validateReplayValue(value: unknown, maxBytes: number, label: string): JsonValue {
+  try {
+    return validateJsonValue(value, { maxBytes });
+  } catch (error) {
+    if (error instanceof ArgosV2Error) throw error;
+    throw new ArgosV2Error("invalid_frame", `${label} is not finite bounded JSON`);
+  }
+}
+
+function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
+  if (entry.result !== null) validateReplayValue(entry.result, V2_LIMITS.maxResultBytes, "history result");
+  if (entry.status === "settled" && entry.result === null) {
+    throw new ArgosV2Error("invalid_result", "settled replay history needs a result");
+  }
+  if (entry.status === "failed" && entry["failure"] === null) {
+    throw new ArgosV2Error("invalid_result", "failed replay history needs a failure");
+  }
+  validateReplayCanonicalDigest(
+    entry.argCanonical,
+    entry.argDigest,
+    V2_LIMITS.maxJsonValueBytes,
+    "history argument",
+  );
+  if (entry.schemaCanonical === null || entry.schemaDigest === null) {
+    if (entry.schemaCanonical !== null || entry.schemaDigest !== null) {
+      throw new ArgosV2Error("digest_mismatch", "history schema canonical and digest must agree");
+    }
+    return;
+  }
+  validateReplayCanonicalDigest(
+    entry.schemaCanonical,
+    entry.schemaDigest,
+    V2_LIMITS.schemaBytes,
+    "history schema",
+  );
+}
+
+/** Recompute canonical text and digest; never trust a supplied canonical string on its own. */
+function validateReplayCanonicalDigest(
+  canonical: string,
+  digest: string,
+  maxBytes: number,
+  label: string,
+): void {
+  let parsed: JsonValue;
+  try {
+    parsed = validateJsonValue(JSON.parse(canonical) as unknown, {
+      maxDepth: JSON_MAX_DEPTH,
+      maxBytes,
+    });
+  } catch {
+    throw new ArgosV2Error("digest_mismatch", `${label} canonical text is invalid`);
+  }
+  let recomputedCanonical: string;
+  let recomputedDigest: string;
+  try {
+    recomputedCanonical = canonicalJson(parsed, { maxDepth: JSON_MAX_DEPTH });
+    recomputedDigest = canonicalJsonDigest(parsed, { maxDepth: JSON_MAX_DEPTH });
+  } catch {
+    throw new ArgosV2Error("digest_mismatch", `${label} canonical text is invalid`);
+  }
+  if (recomputedCanonical !== canonical || recomputedDigest !== digest) {
+    throw new ArgosV2Error("digest_mismatch", `${label} canonical text or digest does not match`);
+  }
+}
+
+function validateReplayCommandDraft(command: ReplayCommandDraft): void {
+  if (command.kind === "agent") {
+    validateReplayValue(command.args, V2_LIMITS.maxJsonValueBytes, "command arguments");
+    validateSchemaDescriptor(command.schema);
+    return;
+  }
+  if (command.kind === "parallel") {
+    for (const item of command.args.items) {
+      validateReplayValue(item, V2_LIMITS.maxJsonValueBytes, "parallel item");
+    }
+  }
+}
+
+/** Validate one replay request's nested finite JSON/schema payloads before framing. */
+export function validateReplayRequest(request: HelperReplayRequest): void {
+  validateReplayValue(request.input, V2_LIMITS.maxJsonValueBytes, "replay input");
+  for (const entry of request.history) validateReplayHistoryEntry(entry);
+  if (encodeUtf8(request.compiled).byteLength > V2_LIMITS.maxFrameBytes) {
+    throw new ArgosV2Error("artifact_too_large", "compiled artifact exceeds the frame cap");
+  }
+  if (encodeUtf8(request.sdkRuntime).byteLength > 128 * 1024) {
+    throw new ArgosV2Error("invalid_request", "sdkRuntime exceeds its cap");
+  }
+}
+
+function validateReplayConsumedTrace(consumed: unknown): void {
+  if (!Array.isArray(consumed) || consumed.length > 1_000) {
+    throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace is invalid");
+  }
+  for (const entry of consumed) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace entry is invalid");
+    }
+    const record = entry as Record<string, unknown>;
+    if (
+      !Object.prototype.hasOwnProperty.call(record, "args") ||
+      !Object.prototype.hasOwnProperty.call(record, "schema")
+    ) {
+      throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace entry is incomplete");
+    }
+    try {
+      validateReplayValue(record["args"], V2_LIMITS.maxJsonValueBytes, "replayed arguments");
+      const schema = record["schema"];
+      if (schema !== null) {
+        validateReplayValue(schema, V2_LIMITS.schemaBytes, "replayed schema");
+        validateSchemaDescriptor(schema);
+      }
+    } catch {
+      throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace evidence is invalid");
+    }
+  }
+}
+
+/** Validate one replay outcome's nested values/schema descriptors. */
+export function validateReplayOutcome(outcome: ReplayOutcome): void {
+  if (outcome.kind === "complete") {
+    validateReplayValue(outcome.result, V2_LIMITS.maxResultBytes, "replay result");
+    validateReplayConsumedTrace(outcome.consumed);
+    return;
+  }
+  if (outcome.kind === "operation_failure") {
+    validateReplayConsumedTrace(outcome.consumed);
+    return;
+  }
+  if (outcome.kind === "blocked") {
+    for (const command of outcome.commands) validateReplayCommandDraft(command);
+    validateReplayConsumedTrace(outcome.consumed);
+  }
+}
+
 export function encodeHelperRequestFrame(request: HelperRequest): Uint8Array {
   const parsed = HelperRequestSchema.safeParse(request);
   if (!parsed.success) rejectMalformed("helper request does not match the strict channel schema");
+  if (parsed.data.mode === "replay") {
+    validateReplayRequest(parsed.data as HelperReplayRequest);
+  }
   return encodeJsonFrame(parsed.data, { maxFrameBytes: V2_LIMITS.maxFrameBytes });
 }
 
@@ -198,9 +555,45 @@ export function encodeHelperRequestFrame(request: HelperRequest): Uint8Array {
  * unsolicited-channel replies are rejected with stable ArgosV2Error codes. Valid helper refusals
  * are returned as `{ok: false, error}` for the caller to surface.
  */
+type CompileSuccessReply = Extract<HelperReply, { readonly ok: true; readonly mode: "compile" }>;
+type SchemaSuccessReply = Extract<HelperReply, { readonly ok: true; readonly mode: "schema" }>;
+type ReplaySuccessReply = Extract<HelperReply, { readonly ok: true; readonly mode: "replay" }>;
+type HelperFailureReply = Extract<HelperReply, { readonly ok: false }>;
+
 export function decodeHelperResponseFrame(
   frame: Uint8Array,
-  expected: { readonly channelId: string; readonly mode: HelperMode },
+  expected: { readonly channelId: string; readonly mode: "compile" },
+): CompileSuccessReply | HelperFailureReply;
+export function decodeHelperResponseFrame(
+  frame: Uint8Array,
+  expected: { readonly channelId: string; readonly mode: "schema" },
+): SchemaSuccessReply | HelperFailureReply;
+export function decodeHelperResponseFrame(
+  frame: Uint8Array,
+  expected: {
+    readonly channelId: string;
+    readonly mode: "replay";
+    readonly invocationId?: string;
+    readonly runId?: string;
+  },
+): ReplaySuccessReply | HelperFailureReply;
+export function decodeHelperResponseFrame(
+  frame: Uint8Array,
+  expected: {
+    readonly channelId: string;
+    readonly mode: HelperMode;
+    readonly invocationId?: string;
+    readonly runId?: string;
+  },
+): HelperReply;
+export function decodeHelperResponseFrame(
+  frame: Uint8Array,
+  expected: {
+    readonly channelId: string;
+    readonly mode: HelperMode;
+    readonly invocationId?: string;
+    readonly runId?: string;
+  },
 ): HelperReply {
   if (!(frame instanceof Uint8Array)) rejectMalformed("helper response frame must be bytes");
   if (frame.byteLength > V2_LIMITS.maxFrameBytes + 4) {
@@ -247,6 +640,26 @@ export function decodeHelperResponseFrame(
           sourceDigest: reply.result.sourceDigest,
           compiledDigest: reply.result.compiledDigest,
           runtimeVersion: reply.result.runtimeVersion,
+        },
+      };
+    }
+    if (reply.mode === "replay") {
+      if (expected.invocationId !== undefined && reply.result.invocationId !== expected.invocationId) {
+        rejectMalformed("unsolicited helper response: invocation id does not match");
+      }
+      if (expected.runId !== undefined && reply.result.runId !== expected.runId) {
+        rejectMalformed("unsolicited helper response: run id does not match");
+      }
+      validateReplayOutcome(reply.result.outcome);
+      return {
+        ok: true,
+        mode: "replay",
+        channelId: reply.channelId,
+        result: {
+          invocationId: reply.result.invocationId,
+          runId: reply.result.runId,
+          runtimeVersion: reply.result.runtimeVersion,
+          outcome: reply.result.outcome,
         },
       };
     }

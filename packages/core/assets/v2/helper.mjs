@@ -2303,6 +2303,136 @@ function schemaMode(request) {
   };
 }
 
+async function replayMode(request) {
+  if (typeof request.invocationId !== "string" || request.invocationId.length === 0 || request.invocationId.length > 128 || request.invocationId.includes("\0")) {
+    throw new HelperError("invalid_request", "invocationId must be a bounded NUL-free string");
+  }
+  if (typeof request.runId !== "string" || request.runId.length === 0 || request.runId.length > 128 || request.runId.includes("\0")) {
+    throw new HelperError("invalid_request", "runId must be a bounded NUL-free string");
+  }
+  if (typeof request.compiled !== "string") throw new HelperError("invalid_request", "compiled must be a string");
+  if (byteLength(request.compiled) > MAX_COMPILED_BYTES) {
+    throw new HelperError("artifact_too_large", `compiled artifact exceeds ${String(MAX_COMPILED_BYTES)} bytes`);
+  }
+  if (typeof request.sdkRuntime !== "string" || request.sdkRuntime.length === 0) {
+    throw new HelperError("invalid_request", "sdkRuntime must be a non-empty string");
+  }
+  if (byteLength(request.sdkRuntime) > MAX_SDK_BYTES) {
+    throw new HelperError("invalid_request", `sdkRuntime exceeds ${String(MAX_SDK_BYTES)} bytes`);
+  }
+  if (!Array.isArray(request.history)) throw new HelperError("invalid_request", "history must be an array");
+  if (request.history.length > 1_000) throw new HelperError("invalid_request", "history exceeds its entry cap");
+  if (typeof request.wallMs !== "number" || !Number.isInteger(request.wallMs) || request.wallMs < 1 || request.wallMs > 5_000) {
+    throw new HelperError("invalid_request", "wallMs must be an integer within the evaluation bound");
+  }
+  const timeoutMs = request.wallMs;
+  const context = vm.createContext(Object.create(null), {
+    name: "argos-v2-replay",
+    codeGeneration: { strings: false, wasm: false },
+  });
+  vm.runInContext(HARDENING_SOURCE, context, { timeout: 200, filename: "argos-v2-hardening.js" });
+
+  const wrapper = [
+    "(function () {",
+    '  "use strict";',
+    "  const __captureStringify = JSON.stringify;",
+    "  try {",
+    `    const __base = (${request.sdkRuntime});`,
+    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)} });`,
+    "    const __sdk = __runtime.sdk;",
+    "    const __module = { exports: {} };",
+    "    const __require = function (id) {",
+    '      if (id === "@thaodangspace/argos-sdk") return __sdk;',
+    "      throw new Error('module_not_allowed');",
+    "    };",
+    "    (function (module, exports, require) {",
+    request.compiled,
+    "",
+    "    })(__module, __module.exports, __require);",
+    "    const __def = __module.exports && __module.exports.default;",
+    "    if (!__def || typeof __def !== 'object' || Array.isArray(__def) || typeof __def.run !== 'function') {",
+    "      throw new Error('missing_workflow_export');",
+    "    }",
+    "    const __keys = Object.keys(__def).sort();",
+    "    if (__keys.length !== 2 || __keys[0] !== 'input' || __keys[1] !== 'run' || !Object.isFrozen(__def)) {",
+    "      throw new Error('invalid_workflow_export');",
+    "    }",
+    `    const __input = ${JSON.stringify(request.input)};`,
+    "    const __ctx = __runtime.createContext();",
+    "    __runtime.start(__def, __ctx, __input);",
+    "  } catch (error) {",
+    "    const code = error && typeof error.message === 'string' && error.message === 'module_not_allowed' ? 'non_sdk_import' : 'workflow_error';",
+    "    globalThis.__argosReplayOutcome = __captureStringify({ ok: false, error: { code: code, message: 'workflow evaluation could not start' } });",
+    "  }",
+    "})();",
+  ].join("\n");
+
+  let script;
+  try {
+    script = new vm.Script(wrapper, { filename: "argos-v2-workflow.js" });
+  } catch {
+    throw new HelperError("malformed_module", "compiled module did not parse");
+  }
+  try {
+    script.runInContext(context, { timeout: Math.max(100, Math.min(timeoutMs, 2_000)), breakOnSigint: false });
+  } catch (error) {
+    if (isVmTimeout(error)) {
+      throw new HelperError("evaluation_timeout", `evaluation exceeded ${String(timeoutMs)} ms`);
+    }
+    if (error instanceof SyntaxError) {
+      throw new HelperError("malformed_module", "compiled module did not parse");
+    }
+    throw new HelperError("workflow_error", "workflow evaluation could not start");
+  }
+  const outcomeExpression = "typeof globalThis.__argosReplayOutcome === 'string' ? globalThis.__argosReplayOutcome : null";
+  const deadline = Date.now() + timeoutMs;
+  let raw = null;
+  while (Date.now() <= deadline) {
+    try {
+      raw = vm.runInContext(outcomeExpression, context, { timeout: 100 });
+    } catch (error) {
+      if (isVmTimeout(error)) {
+        throw new HelperError("evaluation_timeout", `evaluation exceeded ${String(timeoutMs)} ms`);
+      }
+      throw new HelperError("workflow_error", "workflow evaluation failed");
+    }
+    if (typeof raw === "string") break;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  if (typeof raw !== "string") {
+    throw new HelperError("evaluation_timeout", `evaluation exceeded ${String(timeoutMs)} ms`);
+  }
+  if (byteLength(raw) > MAX_FRAME_BYTES) {
+    throw new HelperError("result_too_large", "replay outcome exceeds the response frame bound");
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HelperError("workflow_error", "replay outcome was not valid JSON");
+  }
+  if (!isRecord(parsed) || typeof parsed.ok !== "boolean") {
+    throw new HelperError("workflow_error", "replay outcome had an invalid shape");
+  }
+  if (parsed.ok === false) {
+    const error = isRecord(parsed.error) ? parsed.error : {};
+    const code = typeof error.code === "string" ? error.code : "workflow_error";
+    if (code !== "workflow_error" && code !== "non_sdk_import" && code !== "malformed_module" && code !== "non_sdk_import") {
+      throw new HelperError("workflow_error", "workflow evaluation could not start");
+    }
+    throw new HelperError(code, "workflow evaluation could not start");
+  }
+  if (!isRecord(parsed.outcome) || typeof parsed.outcome.kind !== "string") {
+    throw new HelperError("workflow_error", "replay outcome had an invalid shape");
+  }
+  return {
+    invocationId: request.invocationId,
+    runId: request.runId,
+    runtimeVersion: process.version,
+    outcome: parsed.outcome,
+  };
+}
+
 function validateRequestShape(request, args) {
   if (!isRecord(request)) throw new HelperError("invalid_frame", "helper request frame must be a JSON object");
   if (request.protocol !== PROTOCOL_MAJOR || request.version !== CONTRACT_VERSION) {
@@ -2313,13 +2443,15 @@ function validateRequestShape(request, args) {
     throw new HelperError("invalid_frame", "helper request channelId is invalid");
   }
   if (request.mode !== args.mode) throw new HelperError("invalid_frame", "helper request mode does not match the launch mode");
-  if (args.mode !== "compile" && args.mode !== "schema") {
+  if (args.mode !== "compile" && args.mode !== "schema" && args.mode !== "replay") {
     throw new HelperError("invalid_request", `unsupported helper mode: ${String(args.mode)}`);
   }
   const expectedKeys =
     args.mode === "compile"
       ? ["channelId", "mode", "protocol", "sdkTypes", "source", "type", "version"]
-      : ["channelId", "compiled", "mode", "protocol", "sdkRuntime", "type", "version"];
+      : args.mode === "schema"
+        ? ["channelId", "compiled", "mode", "protocol", "sdkRuntime", "type", "version"]
+        : ["channelId", "compiled", "history", "input", "invocationId", "mode", "protocol", "runId", "sdkRuntime", "type", "version", "wallMs"];
   const actualKeys = Object.keys(request).sort();
   if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, index) => key !== expectedKeys[index])) {
     throw new HelperError("invalid_frame", "helper request envelope has unexpected fields");
@@ -2327,7 +2459,7 @@ function validateRequestShape(request, args) {
   return request;
 }
 
-function main() {
+async function main() {
   const args = parseArgs(process.argv.slice(2));
   let channelId = null;
   try {
@@ -2348,7 +2480,12 @@ function main() {
       writeResponse(successResponse(channelId, args.mode, result));
       return;
     }
-    const result = schemaMode(request);
+    if (args.mode === "schema") {
+      const result = schemaMode(request);
+      writeResponse(successResponse(channelId, args.mode, result));
+      return;
+    }
+    const result = await replayMode(request);
     writeResponse(successResponse(channelId, args.mode, result));
   } catch (error) {
     if (error instanceof HelperError) {
@@ -2359,4 +2496,4 @@ function main() {
   }
 }
 
-main();
+void main();

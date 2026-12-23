@@ -76,6 +76,10 @@ export interface V2DaemonHost {
   admit(request: V2DaemonAdmissionRequest): Promise<{ readonly runId: string; readonly status: string }>;
   getRun(runId: string): Promise<V2DaemonRun | undefined>;
   listRunIds(): Promise<string[]>;
+  /** Optional recovery hook run after storage opens and before readiness. */
+  recover?(): Promise<void> | void;
+  /** Optional listener invoked when durable work state changes (idle-exit notification). */
+  setWorkChangedListener?(listener: (() => void) | undefined): void;
   close(): Promise<void>;
 }
 
@@ -263,6 +267,7 @@ export async function startDaemonOwner(
         }
         // Keep the home lock held until storage has been closed; release it last.
         if (host !== undefined) {
+          host.setWorkChangedListener?.(undefined);
           try {
             await host.close();
           } catch {
@@ -312,6 +317,7 @@ export async function startDaemonOwner(
       ...(options.authenticate === undefined ? {} : { authenticate: options.authenticate }),
     });
     const openedHost = host;
+    await openedHost.recover?.();
     await options.recover?.({ home: homeIdentity, host: openedHost });
 
     lifecycle = new DaemonLifecycle({
@@ -326,6 +332,7 @@ export async function startDaemonOwner(
       },
     });
     const runningLifecycle = lifecycle;
+    openedHost.setWorkChangedListener?.(() => runningLifecycle.notifyWorkChanged());
     const runningServer = await listenDaemonServer({
       home: homeIdentity,
       paths,
