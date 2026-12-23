@@ -2,9 +2,11 @@
 /**
  * Argos v2 development CLI entry (not wired to the public v1 `argos` bin until Phase 18).
  *
- * Invoke with `node packages/cli/dist/v2/index.js validate <file|-> [--json]`. The entry is an
- * offline validation client: it never opens SQLite, starts a daemon or launches workers, and it
- * contains no process-spawning code.
+ * Invoke with `node packages/cli/dist/v2/index.js validate <file|-> [--json]` or
+ * `node packages/cli/dist/v2/index.js daemon start|status|stop [--json]`.
+ *
+ * `validate` is offline: it never opens SQLite, starts a daemon or launches workers. The daemon
+ * command is loaded dynamically so validation keeps the durable/daemon modules out of its graph.
  */
 
 import { realpathSync } from "node:fs";
@@ -23,12 +25,14 @@ const USAGE = [
   "argos v2 development CLI",
   "usage:",
   "  argos validate <file|-> [--json]",
+  "  argos daemon start|status|stop [--home <dir>] [--json]",
   "",
 ].join("\n");
 
 export async function runV2Cli(
   argv: readonly string[],
   io: V2CliIo = defaultV2CliIo,
+  runtime: { readonly env?: NodeJS.ProcessEnv } = {},
 ): Promise<number> {
   const command = argv[0];
   if (command === undefined || command === "--help" || command === "-h" || command === "help") {
@@ -37,6 +41,10 @@ export async function runV2Cli(
   }
   if (command === "validate") {
     return await runValidateCommand(argv.slice(1), io);
+  }
+  if (command === "daemon") {
+    const { runDaemonCommand } = await import("./daemon.js");
+    return await runDaemonCommand(argv.slice(1), io, runtime);
   }
   const json = argv.includes("--json");
   const error = { code: "invalid_request", message: `unknown v2 command: ${command}` };

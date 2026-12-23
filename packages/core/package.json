@@ -90,6 +90,14 @@
     "./v2/evaluator": {
       "types": "./dist/v2/evaluator/supervisor.d.ts",
       "import": "./dist/v2/evaluator/supervisor.js"
+    },
+    "./v2/rpc": {
+      "types": "./dist/v2/rpc/client.d.ts",
+      "import": "./dist/v2/rpc/client.js"
+    },
+    "./v2/daemon": {
+      "types": "./dist/v2/daemon/owner.d.ts",
+      "import": "./dist/v2/daemon/owner.js"
     }
   },
   "files": [

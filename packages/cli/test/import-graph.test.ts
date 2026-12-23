@@ -91,9 +91,11 @@ describe("CLI import graph", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("never spawns a process from src/ (spawning belongs to git, scripts, and tests)", () => {
+  it("never spawns a process from src/ except the exact v2 daemon launcher", () => {
     const offenders: string[] = [];
+    const spawner = join(cliSource, "v2", "spawn.ts");
     for (const file of sourceFiles(cliSource)) {
+      if (file === spawner) continue;
       if (/["']node:child_process["']/.test(readFileSync(file, "utf8"))) offenders.push(file);
     }
     expect(offenders).toEqual([]);
@@ -141,10 +143,13 @@ describe("CLI import graph", () => {
       "@thaodangspace/argos-core/v2/contracts",
       "@thaodangspace/argos-core/v2/errors",
       "@thaodangspace/argos-core/v2/evaluator",
+      "@thaodangspace/argos-core/v2/rpc",
+      "@thaodangspace/argos-core/v2/daemon",
     ]);
     const v2Source = join(cliSource, "v2");
     const files = sourceFiles(v2Source);
     const offenders: string[] = [];
+    const spawner = join(v2Source, "spawn.ts");
     for (const file of files) {
       const text = readFileSync(file, "utf8");
       const imports = [...text.matchAll(/from\s+["'](@thaodangspace\/argos-core\/[^"']+)["']/g)];
@@ -153,7 +158,9 @@ describe("CLI import graph", () => {
         if (!allowed.has(specifier)) offenders.push(`${file}: ${specifier}`);
       }
       if (/v2\/platform\/helper|v2\/platform\/isolation/.test(text)) offenders.push(`${file}: platform helper`);
-      if (/["']node:child_process["']/.test(text)) offenders.push(`${file}: child_process`);
+      if (file !== spawner && /["']node:child_process["']/.test(text)) {
+        offenders.push(`${file}: child_process`);
+      }
     }
     expect(offenders).toEqual([]);
   });
@@ -165,7 +172,7 @@ describe("CLI import graph", () => {
     const keys = Object.keys(manifest.exports ?? {})
       .filter((key) => key.startsWith("./v2"))
       .sort();
-    expect(keys).toEqual(["./v2/contracts", "./v2/errors", "./v2/evaluator"]);
+    expect(keys).toEqual(["./v2/contracts", "./v2/daemon", "./v2/errors", "./v2/evaluator", "./v2/rpc"]);
     expect(keys.some((key) => key.includes("platform") || key.includes("helper"))).toBe(false);
   });
 

@@ -43,6 +43,8 @@ import {
   spawnManagedChild,
   spawnSyncCommand,
   type ManagedChildResult,
+  type NativeAddonApi,
+  type NativeLockApi,
   type NativeMonitorApi,
   type ProcessTreeSnapshot,
 } from "./helper.js";
@@ -210,24 +212,24 @@ function buildNativeMonitorAddon(outputDirectory: string): string {
   return output;
 }
 
-function loadNativeMonitorAddon(path: string): NativeMonitorApi {
+function loadNativeMonitorAddon(path: string): NativeAddonApi {
   try {
     if (!existsSync(path) || !lstatSync(path).isFile() || lstatSync(path).isSymbolicLink()) {
       throw new ArgosV2Error("resource_monitor_unavailable", "native resource monitor file is unavailable");
     }
     const require = createRequire(import.meta.url);
-    const loaded = require(path) as Partial<NativeMonitorApi>;
+    const loaded = require(path) as Partial<NativeAddonApi>;
     if (typeof loaded.sampleProcessTree !== "function") {
       throw new ArgosV2Error("resource_monitor_unavailable", "native resource monitor is missing sampleProcessTree");
     }
-    return loaded as NativeMonitorApi;
+    return loaded as NativeAddonApi;
   } catch (error) {
     if (error instanceof ArgosV2Error) throw error;
     throw new ArgosV2Error("resource_monitor_unavailable", "native resource monitor could not be loaded");
   }
 }
 
-let cachedMonitorAddon: NativeMonitorApi | undefined;
+let cachedMonitorAddon: NativeAddonApi | undefined;
 let cachedMonitorDir: string | undefined;
 let monitorExitRegistered = false;
 
@@ -243,7 +245,7 @@ export function cleanupNativeMonitorCache(): void {
   cachedMonitorAddon = undefined;
 }
 
-function nativeMonitorAddon(): NativeMonitorApi {
+function nativeMonitorAddon(): NativeAddonApi {
   if (cachedMonitorAddon !== undefined) return cachedMonitorAddon;
   const directory = mkdtempSync(join(tmpdir(), "argos-v2-native-"));
   chmodSync(directory, 0o700);
@@ -977,6 +979,20 @@ export async function runIsolatedHelper(input: IsolatedHelperLaunch): Promise<Is
   return platform === "darwin"
     ? await runMacIsolated(input, addon)
     : await runLinuxIsolated(input, addon);
+}
+
+/**
+ * Expose the already-packaged native addon builder/loader (one build path) to the v2 home lock.
+ * The addon is cached in-process and unlinked after loading; a missing lock export fails closed.
+ */
+export function loadV2NativeAddon(): NativeAddonApi {
+  const addon = nativeMonitorAddon();
+  for (const key of ["lockFcntl", "unlockFcntl", "lockFlock", "unlockFlock"] as const) {
+    if (typeof (addon as Partial<NativeLockApi>)[key] !== "function") {
+      throw new ArgosV2Error("lock_unavailable", "native addon is missing the home lock primitives");
+    }
+  }
+  return addon;
 }
 
 /** Maximum IPC frame size accepted on the private helper channel. */

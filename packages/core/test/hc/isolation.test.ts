@@ -3,8 +3,9 @@
  *
  * Four claims are easier to test than to review:
  *
- * 1. `src/hc/client.ts` is the **only** file in the repository that opens a socket (`node:net`),
- *    and it never spawns a process (`node:child_process`) — hc is a terminal host, not a CLI.
+ * 1. `src/hc/client.ts` is the **only** hc file that opens a socket (`node:net`), and it never
+ *    spawns a process (`node:child_process`) — hc is a terminal host, not a CLI. The v2 daemon
+ *    transport owns its own private Unix socket in three named files pinned below.
  * 2. The two adapters stay independent: `src/hc` never *runs* anything from `src/paseo`, and
  *    `src/paseo` never mentions `hc`. The structured-result parser both adapters share lives in the
  *    neutral `src/executor/output.ts`, and `src/paseo/output.ts` re-exports it, so hc has no reason
@@ -83,10 +84,16 @@ function hcFiles(): string[] {
 }
 
 describe("hc isolation (FR27)", () => {
-  it("imports node:net only from src/hc/client.ts", () => {
+  it("imports node:net only from src/hc/client.ts and the named v2 daemon transport files", () => {
+    const allowed = new Set([
+      join(SRC, "hc", "client.ts"),
+      join(SRC, "v2", "platform", "socket.ts"),
+      join(SRC, "v2", "daemon", "server.ts"),
+      join(SRC, "v2", "rpc", "client.ts"),
+    ]);
     const offenders: string[] = [];
     for (const file of sourceFiles(SRC)) {
-      if (file === join(SRC, "hc", "client.ts")) continue;
+      if (allowed.has(file)) continue;
       if (importSpecifiers(readFileSync(file, "utf8")).some((name) => /^node:net$/.test(name))) {
         offenders.push(file.slice(SRC.length));
       }

@@ -29,6 +29,17 @@ export interface NativeMonitorApi {
   sampleProcessTree(rootPid: number): ProcessTreeSnapshot | ProcessTreeFailure;
 }
 
+/** Native record/flock lock primitives exported by the packaged `native.c` addon. */
+export interface NativeLockApi {
+  lockFcntl(fd: number): number;
+  unlockFcntl(fd: number): number;
+  lockFlock(fd: number): number;
+  unlockFlock(fd: number): number;
+}
+
+/** Complete addon surface: sampled workload-tree accounting plus home lock primitives. */
+export interface NativeAddonApi extends NativeMonitorApi, NativeLockApi {}
+
 export interface ManagedChildMonitorOptions {
   readonly addon: NativeMonitorApi;
   readonly memoryLimitBytes: number;
