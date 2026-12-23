@@ -606,6 +606,12 @@ the Phase 2 E2E target and typecheck pass on both hosts. `git status --short` af
 only `docs/v2-feasibility.md` plus the three new E2E files. No staging, commit, amend, push, branch
 switch, stash or delegation was performed.
 
+**Verification update (2026-12-23):** Phase 2 is verified at commit `4914031` (2026-12-23) on both
+supported hosts. An independent Linux rerun of the full project checks passed: `npm test` **1,820
+tests passed** (161 files), `npm run typecheck` passed (including `svelte-check`), and the Phase 2
+transaction probe passed **20/20** E2E tests. This supersedes the earlier Orb baseline note about
+three unrelated `test/durable/scripts.test.ts` timeouts above.
+
 ### Public API observations and gaps carried forward
 
 - Stable identity for Phase 3 must remain `(runId, branchPath, ordinal)` with a canonical argument
@@ -628,3 +634,152 @@ switch, stash or delegation was performed.
   without a shell, with a minimal environment (no `ARGOS_*` variables), ignored stdin, private
   stdout/stderr capture and an IPC channel carrying only barrier names/release messages; every
   child is killed/closed and every temp home removed in `afterEach`.
+
+## Argos v2 Phase 3 feasibility record — deterministic TypeScript replay
+
+Date: 2026-12-23
+Status: **evidence complete on macOS and Linux; Phase 3 remains open in the plan pending approval.**
+Baseline: `4914031` (Phase 2) on the clean execution checkout; approved spec SHA-256
+`9de6ab8a6db713d044bb5051aed597d649ff5c909debdb1653b14e7234fef14e` matched before implementation.
+
+Scope: created only `packages/core/test/e2e/v2/replay-probe.test.ts`,
+`packages/core/test/e2e/v2/probes/replay.ts`, and
+`packages/core/test/e2e/v2/probes/branch-cases.ts`; modified only this record. No production source,
+manifest, lockfile, dependency, CLI, SDK, v1 state, external executor, or later-phase change was made.
+Every run uses an isolated temp home (`0700`), a fresh SQLite store and an independent JSON launch
+ledger; every owner/helper process and temporary home is cleaned up in `afterEach`. No secrets or
+credentials are used.
+
+### What was proved
+
+- **Identity and canonicalization.** Every SDK operation is identified by
+  `(runId, branchPath, localOrdinal)`, key `"<runId>:<branchPath>:<ordinal>"` with root branch path
+  `""` and nested branch paths extended as `<owningParallelOrdinal>.<inputIndex>` (for example
+  `1.0` and `1.0/0.1`). Canonical JSON covers kind-specific arguments, ordered parallel inputs and
+  effective concurrency, copied immutable captures/items, and the serialized schema descriptor.
+  Stored history records include `argDigest`, `schemaDigest`, `branchCount`, `concurrency`, status,
+  result or stable failure, attempts and launch ids. Wall time, VM call order and promise completion
+  order are never identity.
+- **Frozen-byte evaluator per durable wait.** The admitted effect document stores the compiled
+  artifact, the replay runtime source and the parsed input. At every evaluation the host discards the
+  previous evaluator and spawns a new OS-confined Phase 1 helper (`runIsolatedProbe("eval", ...)`)
+  from those frozen bytes. The evaluator replays committed history: settled successes return cloned
+  values, failed operations raise the same typed `WorkflowOperationError` (catchable only by workflow
+  logic, replayed with the same code/message), pending slots rejoin without a new command, and new
+  operations report a blocked frontier. A fatal policy or mismatch outcome is written directly to the
+  helper outcome channel without throwing into workflow code, so `try/catch` cannot intercept it.
+- **Durable waits and one authoritative history.** One session-scoped effect family
+  `argos.v2.replay.effects` holds history, reservations, events and the terminal outcome. The
+  pi-durable root task parks with `status: "waiting"`, `policy: "allSettled"` and owns each operation's
+  child task; the root resumes through `runtime.outcomes()`. Dispatch commits intent + child task +
+  reservation + history entry + event together after the host independently re-canonicalizes and
+  validates shape, kind, schema, digest, identity and branch ancestry. Settlement commits the child
+  result or stable failure + reservation release + event before the next replay can observe it. A
+  confirmed failed attempt may create a fresh child task with a new stable launch id
+  (`<key>#<attempt>`, default `maxAttempts: 2`, script-configurable) without changing operation
+  identity.
+- **Rejoin pending and reverse completion.** The root waits on one pending child selected by frozen
+  `settlementOrder`; after each settlement it re-creates the evaluator from frozen bytes, which
+  reports a blocked frontier with zero commands and the still-pending operation keys ("rejoin
+  pending") before parking on the next child. On interruption the owner process is SIGKILLed at the
+  named `after-dispatch` IPC barrier before any branch terminal commit; the reopened host then
+  settles branches in reverse order across named before/after-commit barriers. The launch ledger is
+  an independent file outside SQLite keyed by stable launch id, so a lost reply/crash cannot count a
+  duplicate launch.
+- **Mismatch and policy detection.** Runtime checks kind, output schema, arguments, branch count,
+  missing/unconsumed branch history at each branch boundary, and unconsumed history at return;
+  each produces an explicit `nondeterministic_workflow` reason (`kind`, `output_schema`, `argument`,
+  `branch_count`, `branch_history`, `return`). A mismatch in one parallel branch after another branch
+  already discovered a new command suppresses that command too (zero launches). Source policy
+  validation rejects shared mutation (`shared_mutation`), unsupported closures
+  (`unsupported_closure`), direct async APIs (`direct_async_api`) and native races (`native_race`);
+  runtime policy rejects floating promises and denied roles (`policy_violation` causes
+  `floating_promise` / `role_denied`), and both policy and mismatch outcomes are uncatchable.
+- **Fixtures exercised.** The §2 review example with the `goal` capture and gate; nested 2×2
+  fan-out; empty fan-out (`[]`, zero reviewer workers); caught typed failure followed by retry;
+  host attempt retry (attempt 1 failed confirmed, attempt 2 succeeds); reverse completion across real
+  process death for both success and typed-failure branches; all six mismatch mutations plus an
+  uncatchable mismatch and the cross-branch frontier case.
+
+### Public probe API names and defaults
+
+- `branch-cases.ts`: `REPLAY_SDK_RUNTIME_SOURCE`, workflow sources (`REVIEW_WORKFLOW_SOURCE`,
+  `NESTED_FANOUT_SOURCE`, `CAUGHT_FAILURE_SOURCE`, `RETRY_SOURCE`, `FLOATING_PROMISE_SOURCE`,
+  `POLICY_UNCAUGHT_SOURCE`, `UNCAUGHT_MISMATCH_SOURCE`, `SHARED_MUTATION_SOURCE`,
+  `UNSUPPORTED_CLOSURE_SOURCE`, `DIRECT_ASYNC_API_SOURCE`, `NATIVE_RACE_SOURCE`,
+  `MUTATED_SOURCES`, `FRONTIER_ORIGINAL_SOURCE`, `FRONTIER_MISMATCH_SOURCE`,
+  `PARALLEL_FAILURE_SOURCE`), script builders (`reviewScript(runId, variant, reverse?)`,
+  `nestedScript`, `caughtFailureScript`, `retryScript`, `floatingScript`, `policyScript`,
+  `parallelFailureScript`, `frontierOriginalScript`, `opKey`), and
+  `validateReplaySource(source)` returning `{ok}` or `{ok: false, code, message}`.
+- `replay.ts`: `openReplayHost({home, evaluator, hooks?})` with `admit`, `resume`,
+  `waitForTerminal`, `snapshotDoc`, `snapshotHistory`, `inspect`, `close`; `readReplayLedger(home)`
+  at `<home>/launches.json`; `runReplayOwnerMain(argv, {evaluator})`; effect family
+  `argos.v2.replay.effects`; tasks `argos.v2.replay.root`/`argos.v2.replay.child`. Script defaults:
+  `settlementOrder: []`, `policy.allowedRoles: null` (unrestricted), `maxAttempts: 2`; attempt 1
+  uses `<key>#1`, a confirmed retry uses `<key>#2`. No production API or dependency was added.
+
+### Commands, OS and Node results
+
+macOS 27.0.1 (build 26A434), arm64, Node v26.12.1:
+
+```sh
+shasum -a 256 docs/argos-v2.md
+# 9de6ab8a6db713d044bb5051aed597d649ff5c909debdb1653b14e7234fef14e
+npm test                     # build ok; 161 test files / 1,820 tests passed (14.47 s)
+npm run typecheck            # tsc -b + every test graph; svelte-check 0 errors / 0 warnings
+npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/replay-probe.test.ts
+# first targeted run after probe/test draft: 4 passed / 3 failed (tokenizer arrow, mutation role
+# denied before kind check, owner config shape); second: 5 passed / 2 failed; final: 1 file / 8 tests passed (~16.2 s)
+```
+
+Ubuntu 24.04.5 LTS aarch64, kernel `7.2.12-orbstack-00394-gbecdd6130068`, Orb VM `argos-v2`,
+Node v26.12.1:
+
+```sh
+tar cf - packages/core/test/e2e/v2 | orb -m argos-v2 bash -ec 'cd ~/argos; tar xf -; npm run build && npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/replay-probe.test.ts'
+# build ok; 1 file / 8 tests passed (~6.5 s)
+```
+
+Deviations: the probe and its test were authored in the same working cycle rather than the test
+being run against a missing module first; the targeted runs above record the red-to-green sequence.
+The reverse-order death tests use one `SIGKILL` after dispatch with reverse branch completion after
+reopen (not a second kill mid-settlement). The effect document and policy validator are deliberately
+unbounded/probe-grade; Phase 9/17 must bound replay data and replace the lexical validator with real
+AST validation. `git status --short` lists only the three new E2E files and this modified record; no
+staging, commit, amend, push, branch switch, stash, delegation or `scripts/local-restart.sh` change
+was performed.
+
+### Security, IPC and process implications
+
+- No production code reads/writes these probe files. Temporary homes are created under the OS temp
+  directory with mode `0700`; owner config (frozen compiled bytes, script/outcomes) is written `0600`
+  inside that temp home and contains only synthetic test inputs.
+- The owner child is spawned without a shell, with a minimal environment (`HOME`, `TMPDIR`, `PATH`,
+  `LANG=C`, `LC_ALL=C`, `TZ=UTC`, no `ARGOS_*`), ignored stdio and an IPC channel carrying only named
+  barrier messages/release names. `SIGKILL` cleans it before reopen; every child is also killed in
+  `afterEach`.
+- Every workflow evaluation runs in the Phase 1 OS-confined helper from frozen compiled bytes, not
+  in the host or owner process. The helper receives no RPC token, database handle, host file path or
+  credential; no adaptive time/randomness/Node API is exposed. The evaluator is discarded at every
+  durable wait.
+- The independent launch ledger stores only run id, operation key, attempt number and launch id, not
+  prompts, results, source or secrets. No real executor, credential or v1 token/database/lock/schedule
+  was touched.
+
+### Open risks carried forward
+
+- Transparent replay succeeded for the §2 API with the isolated evaluator: no narrower SDK or explicit
+  resumable-function redesign is required by Phase 3. Production still needs bounded replay history,
+  bounded evaluator/bridge frames, strict command validation on the daemon side (the probe host
+  re-validates, but production cannot trust helper-supplied canonical strings), and AST-level source
+  validation instead of the probe tokenizer.
+- Rejoin-pending and reverse completion work because the probe parks the root on a selected child and
+  re-evaluates at each settlement; production must persist scheduling decisions that affect replay
+  (settlement/wait selection) with the authoritative effect history and ensure reservation release is
+  idempotent under repeated/replayed settlement.
+- Mismatch and policy failures are uncatchable because they are reported outside workflow exceptions;
+  production must keep that boundary in the evaluator/daemon protocol and never turn a policy failure
+  into an ordinary caught typed operation failure.
+- Phase 4 remains the go/no-go owner for limits, single ownership and supported-platform evidence on
+  both hosts.
