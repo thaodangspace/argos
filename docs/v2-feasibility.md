@@ -5,6 +5,8 @@ Status: **evidence complete on the two tested hosts; Phase 1 is open (not locked
 Baseline: branch `feat/argos-v2` at `99697c21193780df7f379ed5e53dc1ccfd960383`.
 Approved spec: `docs/argos-v2.md`, SHA-256 `9de6ab8a6db713d044bb5051aed597d649ff5c909debdb1653b14e7234fef14e` (matches the plan).
 
+Phase 1 verified: commit `714c34b`, 2026-12-23 (macOS 27.0.1 arm64 and Ubuntu 24.04.5 aarch64 Orb `argos-v2`, Node v26.12.1; 8/8 Phase 1 E2E tests passed on both hosts).
+
 Round 3 fix (2026-12-23): closed the pre-lock review blockers without weakening any check:
 
 1. **macOS profile is default-deny, not broad-read-plus-denylist.** The old broad
@@ -436,3 +438,193 @@ tar cf - packages/core/test/e2e/v2 | orb -m argos-v2 bash -ec 'cd ~/argos; tar x
    and `/Library/Caches` outside sentinel are cleaned, no v1 state is read, and the helper never
    injects a token into argv, frames, or diagnostics. The baseline comparison is test-only and must
    never be promoted to production.
+
+## Argos v2 Phase 2 feasibility record — atomic task and history commits
+
+Date: 2026-12-23
+Status: **evidence complete on macOS and Linux (targeted E2E); Phase 2 remains open in the plan pending approval.**
+Baseline: `714c34b` (Phase 1) on `main`; approved spec SHA-256
+`9de6ab8a6db713d044bb5051aed597d649ff5c909debdb1653b14e7234fef14e` verified before implementation.
+
+Scope: created only `packages/core/test/e2e/v2/transaction-probe.test.ts`,
+`packages/core/test/e2e/v2/probes/transaction-host.ts`, and
+`packages/core/test/e2e/v2/probes/barrier.ts`; modified only this record. No production source, manifest,
+lockfile, dependency, CLI, SDK, v1 state or later-phase change was made. All SQLite files, temporary homes,
+owner processes and fixtures are isolated under the OS temp directory and cleaned up after each test.
+
+### Public pi-durable 1.7.0 surface traced and used (no private imports)
+
+- `Harness.open(storage, { models, registry, now, onReport }, context)` over
+  `openNodeSqliteStorage(path)`; `Harness.root(context)`, `commit(tx => ...)`,
+  `snapshot(family, key, context)`, `getTask(id, context)`, `waitForTask(id, context)`,
+  `observeCommits({ advance, end })`, `resume()`, `close(context)`.
+- `Tx`: `doc(family, key, seed)`, `createTask(definition, input, options)` (conversation-owned root
+  with `conversationId`; task-owned child with `ownership: { kind: "task", taskId }`), `task(id)`,
+  `scanTasks(query, limit, cursor)`.
+- `defineTask<I, S, R>` (`name`, `version`, `initial`, `phases`, `abort`) with
+  `runtime.commit(callback, context)` returning a `NextTaskState` (`running` checkpoint, `waiting`
+  with `on`/`policy: "allSettled"`/checkpoint, or `terminal` outcome), `runtime.outcomes(ids, context)`,
+  and `defineDocFamily<T, I>` (`kind`, `version`, `family: true`, `scope: "session"`, `initial(seed)`,
+  `checkpointWhen: () => true`). No public fields or defaults were changed.
+- Observed task-state constraint: SQLite allows `pending | running | waiting | sleeping | completing |
+  terminal`; `failed` is an outcome status, not a task state. A committed `running` checkpoint whose
+  phase is the next phase may still be stored as `pending` when the scheduler has not started that
+  phase yet (observed on the settlement-after reopen). The probe does not import the reference v1
+  `#commitRun`; it mirrors its public grouping pattern (re-check idempotency inside the creation commit,
+  create the conversation-owned task, write documents and receipt together).
+
+### Native nested-call replay comparison (public surface, tested)
+
+The probe drives two model-issued `pi.tool` parent tasks through public `ToolTask`/`AssistantEntry`,
+each making two nested calls (`api.executeTool()`): one with explicit caller-local key `branch:0` and
+one with the default order key `1`. Both parent tasks use the same keys without conflict. Observed:
+
+- 2 conversation-owned parent tasks, 4 nested child tasks owned by their parent; child input carries
+  `parent`, `parentCallId`, `key` (`branch:0` / `1`), and `call` (`call.id = <parentCallId>/<key>`,
+  name and arguments). It carries no `runId`, `branchPath`, `ordinal`, or argument digest: identity is
+  caller-task-local and the default key is invocation call order (VM call order in the codemode
+  design documented by installed `pi-codemode`/`pi-durable/codemode` 1.7.0), not a run-wide stable
+  identity.
+- `NestedCallDoc` (public token) is kind `pi.tool.nested-call`, task-scoped under the caller task.
+  Creation groups child task + caller nested-call document in one commit and child settlement groups
+  child terminal + caller result/update in one commit (both observed in commit publications), so the
+  native nested call is atomic to its caller document. Its result lives only in that caller
+  task-scoped document, which retires when the caller task ends (snapshot is `undefined` after parent
+  terminal and after reopen). The parent task result keeps only its model receipt (`entryId`), not the
+  nested results; it has no run-level effect history, budget reservation, cancellation fence,
+  checkpoint cursor, or request receipt. The installed codemode description documents a separate
+  `pi.codemode.journal` with per-result and acknowledged-count commits on top of nested call tasks.
+- Gap: native nested-call replay alone cannot satisfy the required identity and transaction groups.
+  The public API **can** satisfy them when Argos owns an effect document written in the same
+  pi-durable commits (below), with pi-durable still owning root/child tasks, child waits and wakeups.
+  No parallel journal is run beside that document.
+
+### Selected authoritative history and tasks
+
+One session-scoped effect family `argos.v2.probe.effects` keyed by `runId` (complete value,
+`checkpointWhen: () => true`) is the single authoritative history and projection: events with a
+monotonic `cursor`, append-only `intents`, projected `operations`, atomic `reservations`
+(`operations`/`workers`/`attempts`/`activeWorkers`), one `result` (success value or stable failure),
+status and cancellation `fence`. A second family `argos.v2.probe.receipts` keyed by `requestId` is
+admission idempotency only. The root task is conversation-owned; the child task is owned by the root
+task (`ownership: { kind: "task", taskId: root }`). The root parks with
+`{ status: "waiting", on: [childTaskId], policy: "allSettled", checkpoint }` and resumes through
+`runtime.outcomes([childTaskId])`; pi-durable owns all child waits, wakeups, recovery scheduling and
+terminal task receipts. No other history or journal document is written (the commit observer test
+asserts the only document kinds in the workflow commits are the effects and receipts families).
+
+### Transaction groups proved
+
+1. **Admission — run effect document + conversation-owned root task + receipt.** One commit writes
+   the root task, `argos.v2.probe.effects` (status `admitted`, cursor 1, event `run_admitted`) and
+   the `argos.v2.probe.receipts` record. Repeating the same request/payload returns the same
+   `{runId, rootTaskId}` with `created: false` and adds no task/receipt/event; two concurrent
+   admissions serialize to one run (`[created: true, false]`); a changed payload is
+   `{ code: "request_conflict" }` and writes nothing. Injecting an exception inside the commit rolls
+   back all three; after file-backed reopen there are 0 tasks, 0 receipts, no effect document and 0
+   events, and a subsequent admission succeeds exactly once.
+2. **Dispatch — intent + reservation + child + projection + checkpoint + event cursor.** One commit
+   creates the owned child task, appends the intent and projected operation (`intended`), increments
+   reservations once (`operations/workers/attempts/activeWorkers` 1), appends event `dispatch_intent`
+   cursor 2, and stores the root waiting state with checkpoint `{ phase: "settle", cursor: 2,
+   childTaskId }` on the child. The commit re-checks the cancellation fence inside the transaction.
+   With the dispatch paused at a named barrier before its commit, a concurrent fence commit marks
+   the run cancelled; the dispatch then returns a terminal `aborted` outcome and writes no child,
+   intent, reservation or dispatch event (after reopen: 1 root task, 0 children, 0 intents,
+   reservations all 0, events only `run_admitted` and `run_cancelled`). Injecting an exception inside
+   the dispatch commit leaves only the admission state (1 root task, 0 children, 0 intents, zero
+   reservations, 1 event/cursor 1); the retry commits once and the reopened run has exactly 2 tasks,
+   1 intent, 1 reservation set and 3 events.
+3. **Settlement — child result or stable failure + projection + result + checkpoint + event cursor.**
+   After pi-durable wakes the waiting root and `runtime.outcomes()` returns the child terminal outcome,
+   one commit writes the success value or stable failure (`code`/`message`) to the effect document
+   result, settles/fails the operation projection, decrements `activeWorkers` once, appends the
+   `settlement` event (cursor 3), and stores the root checkpoint `{ phase: "done", cursor: 3 }`.
+   The child terminal task already exists before this commit, but the effect document still has no
+   result/operation settlement (`result: null`, operation `intended`, `activeWorkers: 1`, 2 events,
+   cursor 2) — no provisional result is visible. Injecting an exception inside the settlement commit
+   rolls back all of those writes; the retry commits once and after reopen the counts are exactly 2
+   tasks, 1 intent, 1 reserve, 3 events with cursors 1–3, `activeWorkers: 0`, and one result.
+   Both success and stable-failure variants were exercised for group commits, exception injection
+   and SIGKILL boundaries. The later `done` phase commits only the root terminal outcome from the
+   already-committed result; it does not add events or results.
+
+### SIGKILL at named barriers and file-backed reopen counts
+
+The owner is a separate Node process over the file-backed SQLite store. Named IPC barriers (no
+delays) pause it immediately before or after each commit; the parent sends `SIGKILL`, waits for the
+exit, reopens the same home, counts before resuming, then resumes and reopens once more. All 12
+runs (6 boundaries × success/failure) ended with the same final counts: **2 tasks** (1 root
+conversation-owned, 1 child owned by the root), **1 receipt**, **1 intent**, **1 reservation set**
+(`operations: 1, workers: 1, attempts: 1, activeWorkers: 0`), **3 events** with cursors `[1,2,3]`,
+one result/failure, no live tasks, no orphan child (`owner !== rootTaskId` = 0), no child without
+intent, no intent without child, and no duplicate task/intent/reservation/event.
+
+| Boundary | State after reopen before resume | After resume/reopen |
+|---|---|---|
+| before admission commit | 0 tasks, 0 receipts, no effect doc, 0 events | one admission then one settlement |
+| after admission commit | 1 root task `pending`, 1 receipt, 1 event (`run_admitted`, cursor 1), 0 intents, zero reservations, no result | one settlement (no duplicate task/receipt/event) |
+| before dispatch commit | 1 root task, 0 children, 1 receipt, 1 event (cursor 1), 0 intents, zero reservations, no result | one dispatch + one settlement |
+| after dispatch commit | 2 tasks, 1 receipt, 2 events (cursors 1–2), 1 intent, reservations `1/1/1/1`, operation `intended`, result null, root waiting on child | one settlement |
+| before settlement commit | 2 tasks, 2 events (cursors 1–2), 1 intent, `activeWorkers: 1`, child terminal result/failure exists, effect result null, operation `intended` | one settlement with result/failure |
+| after settlement commit | 2 tasks, 3 events (cursors 1–3), 1 intent, result present once, operation settled/failed, `activeWorkers: 0`, root checkpoint phase `done` cursor 3 not yet terminal | root `done` commits terminal; no new event/result |
+
+The native nested-call comparison produced 2 parent + 4 nested tasks across 25 observed commits;
+after clean reopen all 6 `pi.tool` tasks remain and the caller task documents are retired.
+
+### Commands, OS and Node results
+
+macOS 27.0.1 (build 26A434), arm64, Node v26.12.1:
+
+```sh
+shasum -a 256 docs/argos-v2.md
+# 9de6ab8a6db713d044bb5051aed597d649ff5c909debdb1653b14e7234fef14e
+npm test                    # build ok; 161 test files / 1,820 tests passed (14.52 s)
+npm run typecheck           # tsc -b + all test graphs; svelte-check 0 errors / 0 warnings
+npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/transaction-probe.test.ts
+# first run (failing test-first before probes existed): failed suite, module ./probes/barrier.js missing
+# final: 1 file / 20 tests passed (~2.1 s)
+git status --short          # only the three new E2E files and docs/v2-feasibility.md (untracked/modified, nothing staged)
+```
+
+Ubuntu 24.04.5 LTS aarch64, kernel `7.2.12-orbstack-00394-gbecdd6130068`, Orb VM `argos-v2`,
+Node v26.12.1:
+
+```sh
+# new probe files copied with tar into ~/argos
+npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/transaction-probe.test.ts
+# 1 file / 20 tests passed (~1.2 s)
+npm run typecheck           # passed; svelte-check 0 errors / 0 warnings
+npm test                    # 160 of 161 files passed; 3 pre-existing failures in
+                            # packages/core/test/durable/scripts.test.ts (waitForReal timeouts in the
+                            # Orb baseline; E2E probe files are excluded from `npm test` and are unrelated)
+```
+
+Deviations: the Linux Orb baseline's `npm test` has three unrelated `test/durable/scripts.test.ts`
+timeouts (its baseline environment; not caused by this scope, which only adds E2E-excluded files);
+the Phase 2 E2E target and typecheck pass on both hosts. `git status --short` after this record lists
+only `docs/v2-feasibility.md` plus the three new E2E files. No staging, commit, amend, push, branch
+switch, stash or delegation was performed.
+
+### Public API observations and gaps carried forward
+
+- Stable identity for Phase 3 must remain `(runId, branchPath, ordinal)` with a canonical argument
+  and schema digest; do not adopt the native nested-call caller-local key or VM call order.
+- The public API meets all three transaction groups only with the Argos effect document inside
+  pi-durable commits. Keep one authoritative history; do not run the codemode journal beside it.
+- The effect document here is unbounded and session-scoped for clarity; Phase 9/17 must bound
+  replay history and operator events separately, enforce digest/schema/argument comparison and
+  reject oversized values without truncation.
+- Cancellation fencing must be re-checked inside every dispatch commit (proved here for a paused
+  dispatch across a concurrent fence commit). Settlement must stay idempotent by operation key and
+  free worker capacity once only.
+- A thrown commit callback aborts every staged write; if uncaught, pi-durable faults the task. The
+  probe's injected-fault retry demonstrates rollback + retry; production should define whether a
+  transient commit failure parks/retries the root or surfaces a stable suspension reason, and must
+  reconcile any reservation left active if a root task faults before settlement.
+- `TaskState.status` never takes `"failed"`; that is only an outcome status. A `running` checkpoint
+  returned from a commit can be stored as `pending` before the next phase starts.
+- No secrets, real credentials, v1 state or external executor were used. The owner child is spawned
+  without a shell, with a minimal environment (no `ARGOS_*` variables), ignored stdin, private
+  stdout/stderr capture and an IPC channel carrying only barrier names/release messages; every
+  child is killed/closed and every temp home removed in `afterEach`.
