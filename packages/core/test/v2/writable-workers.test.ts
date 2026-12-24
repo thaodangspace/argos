@@ -85,6 +85,7 @@ import type {
 } from "../../src/v2/durable/root.js";
 import type { ReplayConsumedEntry } from "../../src/v2/evaluator/bridge.js";
 import { createFakeHcPort } from "./fakes/hc.js";
+import { encodeFramedStructuredResult } from "../../src/v2/adapters/result.js";
 import type { CheckoutResolution } from "../../src/v2/platform/checkout.js";
 
 const fixture = legacyWritableWorkersFixture;
@@ -1381,38 +1382,104 @@ describe("writable-workers Phase 2 host boundaries", () => {
       }
     }
 
-    // Production hc keeps shared-checkout closed even when the operator policy grants it.
-    expect(HC_WORKER_CAPABILITIES.accessModes).toEqual(["read-only"]);
+    // Production hc accepts the admitted shared-checkout owner and keeps isolation refused.
+    expect(HC_WORKER_CAPABILITIES.accessModes).toEqual(["read-only", "shared-checkout"]);
+    expect(HC_WORKER_CAPABILITIES.enforcesReadOnly).toBe(false);
+    expect(HC_WORKER_CAPABILITIES.enforcesWorktreeIsolation).toBe(false);
     const fixture = makePhase2Fixture("shared-checkout");
-    const fake = createFakeHcPort();
-    const base = createHcWorkerAdapter({ port: fake, templates: [] });
+    const fake = createFakeHcPort({
+      templates: ["claude"],
+      successText: encodeFramedStructuredResult(JSON.stringify({ area: "auth" })),
+    });
+    const hc = createHcWorkerAdapter({
+      port: fake,
+      templates: [{ name: "claude", description: "claude", command: "claude", error: null }],
+    });
     const launches: string[] = [];
     const host = await openPhase2Host(
       fixture,
       phase2SingleEvaluator({ role: "planner", prompt: "Write", write: "shared-checkout" }),
       {
-        ...base,
+        ...hc,
         launch: async (request) => {
           launches.push(request.launchId);
-          return await base.launch(request);
+          return await hc.launch(request);
         },
       },
     );
     try {
       const admitted = await host.admit({
-        requestId: "req-phase2-hc-closed",
+        requestId: "req-phase2-hc-owner-writer",
         source: PHASE2_SOURCE,
         cwd: fixture.project,
         input: { goal: "login" },
       });
       const state = await phase2WaitTerminal(host, admitted.runId);
-      expect(state.status).toBe("suspended");
-      expect(state.suspensionReason).toContain("write_mode_unsupported");
-      expect(launches).toEqual([]);
-      expect(fake.launches).toEqual([]);
-      expect((await host.getHistory(admitted.runId))?.entries).toEqual([]);
+      expect(state.status).toBe("completed");
+      expect(launches).toEqual([`${admitted.runId}::0#1`]);
+      expect(fake.launches).toHaveLength(1);
+      expect(fake.launches[0]?.labels["argos/v2/mode"]).toBe("shared-checkout");
+      const history = await host.getHistory(admitted.runId);
+      expect(history?.entries[0]?.workerWriteMode).toBe("shared-checkout");
+      expect(history?.workerAttempts[0]).toMatchObject({
+        workerWriteMode: "shared-checkout",
+        exclusiveCheckout: true,
+        cleanup: "done",
+        checkoutHeld: false,
+      });
+      expect(history?.workerAttempts[0]?.generation).toBeGreaterThan(0);
     } finally {
       await host.close();
+    }
+
+    for (const [label, policy, write, expectedCode] of [
+      ["shared-under-read-only", "read-only", "shared-checkout", "policy_denied"],
+      ["isolated-under-shared", "shared-checkout", "isolated-worktree", "policy_denied"],
+      ["reader-under-isolated", "isolated-worktree", undefined, "write_mode_unsupported"],
+    ] as const) {
+      const refusedFixture = makePhase2Fixture(policy);
+      const refusedFake = createFakeHcPort({ templates: ["claude"] });
+      const refusedAdapter = createHcWorkerAdapter({
+        port: refusedFake,
+        templates: [{ name: "claude", description: "claude", command: "claude", error: null }],
+      });
+      const refusedLaunches: string[] = [];
+      const refusedHost = await openPhase2Host(
+        refusedFixture,
+        phase2SingleEvaluator(
+          write === undefined
+            ? { role: "planner", prompt: "Read" }
+            : { role: "planner", prompt: "Write", write },
+        ),
+        {
+          ...refusedAdapter,
+          launch: async (request) => {
+            refusedLaunches.push(request.launchId);
+            return await refusedAdapter.launch(request);
+          },
+        },
+      );
+      try {
+        const admitted = await refusedHost.admit({
+          requestId: `req-phase2-hc-refused-${label}`,
+          source: PHASE2_SOURCE,
+          cwd: refusedFixture.project,
+          input: { goal: "login" },
+        });
+        const state = await phase2WaitTerminal(refusedHost, admitted.runId);
+        if (expectedCode === "write_mode_unsupported") {
+          expect(state.status, label).toBe("suspended");
+          expect(state.suspensionReason, label).toContain("write_mode_unsupported");
+        } else {
+          expect(state.status, label).toBe("failed");
+          expect(state.failure?.code, label).toBe(expectedCode);
+        }
+        expect(refusedLaunches, label).toEqual([]);
+        expect(refusedFake.launches, label).toEqual([]);
+        expect((await refusedHost.getHistory(admitted.runId))?.entries, label).toEqual([]);
+      } finally {
+        await refusedHost.close();
+      }
     }
   });
 

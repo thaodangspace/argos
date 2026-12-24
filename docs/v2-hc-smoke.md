@@ -19,22 +19,36 @@ is used.
 - Set `HC_BIN=<path>` to use an explicit binary. The test verifies `hc --version` is exactly
   `hc 0.1.23`.
 
-The test creates only fresh private resources under one `/tmp/argos-v2-hc-real-*` (`0700`) root:
-`user-home`, `v2home`, `project`, `tmp`, private `config`/`state`/`run`/`data`/`cache` roots, and a
-unique `HC_SESSION=argos-v2-p11-<hex>`. It constructs a minimal environment (only `PATH`, those
+The suite has two tests. The first runs the Phase 11 sequential/review smoke under one
+`/tmp/argos-v2-hc-real-*` (`0700`) root with unique `HC_SESSION=argos-v2-p11-<hex>`. The second is
+**W12** on its own fresh `/tmp/argos-v2-hc-real-*` root with unique `HC_SESSION=argos-v2-w12-<hex>`;
+it initializes a disposable Git checkout inside `project`, commits two original tracked files,
+policies `workers.write: "shared-checkout"` with `writer`/`reader` roles on the local fixture
+template, runs a deterministic writer (`W12-WRITER marker=w12-marker.txt ledger=w12-ledger.txt`,
+explicit `write: 'shared-checkout'`) then a reader (`W12-READER marker=w12-marker.txt`,
+`write: 'read-only'`), and asserts one writer launch in the separate ledger, one exclusive marker
+creation, reader observation only after writer cleanup is verified (durable attempt `cleanup:
+"done"`, `stopVerified: true`, `checkoutHeld: false`, empty checkout requests, isolated `hc`
+`live: 0, finished: 0`), and unchanged original tracked files/no `git diff`. Both tests share the
+same fresh-root per-test environment shape: `user-home`, `v2home`, `project`, `tmp`, private
+`config`/`state`/`run`/`data`/`cache` roots (and `worker` for the copied fixture). It constructs a minimal environment (only `PATH`, those
 temp `HOME`/`XDG_*`/`TMPDIR`, `HC_SESSION`, locale, `ARGOS_V2_HOME`) so inherited `HC_*`/routing is
 cleared and no default `hc` session/socket/user templates can be read. Automatic tests use an
 explicit private routing endpoint (a temp-root socket or an absent temp socket); malformed or
 empty `HC_SOCKET`/`XDG_*`/`HC_SESSION` values are refused before spawning or probing rather than
 falling back to a default endpoint. Before any terminal action this suite asserts the resolved
 endpoint is `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`, lies under the temp root, and did not
-pre-exist. The template `argos-v2-smoke` is generated fresh in the temp
+pre-exist. The template `argos-v2-smoke` (or `argos-v2-w12` for W12) is generated fresh in the temp
 `XDG_CONFIG_HOME/herdr-core/templates` and runs the copied deterministic fixture
 `packages/core/test/e2e/v2/fixtures/hc-worker.mjs` with the absolute Node executable. The fixture
-answers `Call one`/`Call two` as `{step, ok}` and also answers the §2 review prompts: a planner
-goal returns bounded `{areas}` (zero goal → `[]`, blocked/risk goal → `["login","billing"]`,
-failure goal → `["good","bad"]`, otherwise `["login","session"]`), and `Review <area> for: <goal>`
-returns `{blocked, summary}` with billing/risk areas blocked.
+answers `Call one`/`Call two` as `{step, ok}`, answers the §2 review prompts (planner goal returns
+bounded `{areas}`; zero goal → `[]`, blocked/risk → `["login","billing"]`, failure →
+`["good","bad"]`, otherwise `["login","session"]`; `Review <area> for: <goal>` returns
+`{blocked, summary}` with billing/risk blocked), and answers W12 prompts: `W12-WRITER` appends one
+`writer-launch` line to the separate ledger then creates the marker with exclusive `wx`
+(returning `{written: true}`, or `{written: false}` if it already exists), while `W12-READER`
+returns `{marker: <file contents>}` without modifying anything. It emits the existing framed result
+with byte count/SHA-256 when done.
 
 ## Commands (exact, repeatable)
 
@@ -96,7 +110,14 @@ HC_BIN=/home/dt/.local/bin/hc npm run test:v2:hc'
    The test asserts both operations are `settled`, two attempts are settled, unresolved workers is
    empty, and the output contains neither prompt text nor the source.
 
-4. **Repeat across daemon death.** The test `SIGKILL`s only the v2 daemon (not the isolated hc
+4. **W12 writable-worker journey.** The second test runs a real `hc` writer (explicit
+   `write: 'shared-checkout'`) under a dedicated temp home, waits for the durable result `{out:
+   {written: true}}` and verified cleanup/ownership release (status attempt fields and isolated
+   `hc` server status), then runs the reader (`write: 'read-only'`) and asserts `{out: {marker:
+   "written-once\n"}}`, one ledger line, one marker creation, unchanged originals and no tracked
+   diff. It never reuses host `hc` state/config/sessions/sockets and removes only its owned temp
+   root/daemon/core processes.
+5. **Repeat across daemon death.** The test `SIGKILL`s only the v2 daemon (not the isolated hc
    core). A fresh CLI client auto-starts a new owner, resubmits the identical `hc-real-1` payload
    and gets the original `runId` back, then submits a second run `hc-real-2` with
    `{"goal":"phase11-second"}`, exits, and a new client `wait` returns the completed two-call
@@ -104,7 +125,7 @@ HC_BIN=/home/dt/.local/bin/hc npm run test:v2:hc'
    Only the owned hc core and daemons are touched; the host's default `hc` service is never
    started, queried or stopped.
 
-5. **§2 review journey on the same isolated core (Phase 14).** `argos validate review.ts --json`
+6. **§2 review journey on the same isolated core (Phase 14).** `argos validate review.ts --json`
    succeeds; a file run with `{"goal":"Review the login flow"}` completes `result: "clear"` with
    two settled reviews (`login:ok`, `session:ok`), a `watch --jsonl` event stream ending in
    `watch_end` and no prompt/summary leakage in status or events. A file run with
@@ -180,8 +201,25 @@ The test's `finally` block (and each cleanup step) handles only resources it cre
   cursor>` while it is still retained; a slow reading peer is detached rather than blocking
   commits. See `docs/v2-cli.md` for frame shapes, exit codes (0–4), stderr error records and the
   reconnect procedure.
-- **Read-only is trusted-worker intent.** `hc` runs with the operator's local authority; the policy
-  accepts only `trusted` workers and `read-only` hc mode, which is not an enforced sandbox.
+- **Write intent is trusted-worker intent.** `hc` runs with the operator's local authority; the
+  candidate policy accepts `trusted` workers with `workers.write` `read-only`, `shared-checkout` or
+  `isolated-worktree`, and the candidate `hc` adapter advertises `read-only` + `shared-checkout`
+  with `enforcesReadOnly: false` and `enforcesWorktreeIsolation: false`; `isolated-worktree` is
+  still refused. Omitted/read-only calls stay readers; shared writers require an exact admitted
+  exclusive canonical-Git-worktree owner/lease/generation, durable queue ordering, verified-cleanup
+  ownership and explicit acknowledgement for failed-writer inspection holds (no auto-retry, no
+  automatic reset/clean/stash/commit). No Claude permission switches or Herdr Core changes were
+  added; the trusted template/cwd/permissions/protocol are unchanged. Tests, generators and
+  formatters that write count as writers; a successful edit proves no enforcement property.
+- **Operator-only pilot.** For any manual pilot use a dedicated narrowly rooted private home and
+  trusted templates with no other home on that checkout. Before any `/impl` use, run an opt-in
+  Claude Code smoke in a disposable checkout with the operator's normal permissions and record
+  approval prompts as harness configuration outcomes; then use one workflow with one explicit
+  implementation writer followed by two read-only reviewers. Missing real prerequisites (hc 0.1.23,
+  isolation/helper tooling, Linux/Orb evidence) are red gates, not skips. Rollback: revoke shared
+  access first, confirm queued writers cannot launch, drain/reconcile owners, inspect/acknowledge
+  verified holds, then check no unresolved writer/incompatible live record before considering a
+  downgrade; preserve history and edits.
 - **No shipped test switches.** The real suite injects nothing into shipped binaries: it uses the
   normal CLI/daemon path, an isolated operator-like policy in a fresh temp home, and a local
   fixture template. The deterministic test-port crash windows stay in the separate E2E suite

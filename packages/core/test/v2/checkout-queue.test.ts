@@ -41,7 +41,11 @@ import {
   type CheckoutIdentitySnapshot,
   type CheckoutResolver,
 } from "../../src/v2/platform/checkout.js";
-import { checkoutLeaseMatchesAttempt } from "../../src/v2/durable/parallel.js";
+import {
+  acquireAttemptCheckout,
+  attemptCheckoutOwnerMatches,
+  checkoutLeaseMatchesAttempt,
+} from "../../src/v2/durable/parallel.js";
 import type {
   WorkerAttemptAdapter,
   WorkerAttemptIdentity,
@@ -1324,6 +1328,212 @@ describe("Phase 4 checkout lease fence", () => {
             gitDirId: "6:6",
           },
         }),
+      ),
+    ).toBe(false);
+    expect(checkoutLeaseMatchesAttempt(lease({ branchPath: "0.1" }), attempt())).toBe(false);
+    expect(checkoutLeaseMatchesAttempt(lease({ ordinal: 1 }), attempt())).toBe(false);
+  });
+
+  it("requires the exact admitted owner lease, identity and generation at launch", async () => {
+    const key = "/tmp/project";
+    const launchId = "run::0#1";
+    const capacity = (overrides: {
+      readonly lease?: Partial<V2CheckoutLease> | null;
+      readonly owners?: Record<string, string>;
+      readonly exclusive?: Record<string, string>;
+      readonly workers?: Record<string, number>;
+    } = {}) => {
+      const built =
+        overrides.lease === null
+          ? {}
+          : {
+              [launchId]: {
+                ...lease(overrides.lease ?? {}),
+                ...(overrides.lease?.labels === undefined
+                  ? { labels: { ...attempt().labels } }
+                  : {}),
+              },
+            };
+      return {
+        activeWorkers: 1,
+        checkoutWorkers: overrides.workers ?? { [key]: 1 },
+        exclusiveCheckouts: overrides.exclusive ?? { [key]: launchId },
+        checkoutOwners: overrides.owners ?? { [launchId]: key },
+        checkoutLeases: built,
+        queue: [],
+        nextTicket: 1,
+        nextGeneration: 2,
+        writerBarrier: null,
+      };
+    };
+    const txFor = (doc: ReturnType<typeof capacity>) =>
+      ({ doc: async () => doc }) as unknown as Parameters<typeof acquireAttemptCheckout>[0];
+    const held = attempt();
+    const heldWith = (overrides: Partial<V2WorkerAttemptState>) => attempt(overrides);
+
+    expect(await acquireAttemptCheckout(txFor(capacity()), held, true, NOW, "run")).toBe(true);
+    expect(await attemptCheckoutOwnerMatches(txFor(capacity()), held, true, "run")).toBe(true);
+    expect(await acquireAttemptCheckout(txFor(capacity()), heldWith({ generation: 3 }), true, NOW, "run")).toBe(false);
+    const withoutGeneration = heldWith({});
+    delete (withoutGeneration as Partial<V2WorkerAttemptState>).generation;
+    expect(await acquireAttemptCheckout(txFor(capacity()), withoutGeneration, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity()), heldWith({ exclusiveCheckout: false }), true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: null })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: { generation: 1 } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: { mode: "read-only" } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: { exclusive: false } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: { name: "argos-ffffffffffffffff" } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: { labels: { "argos/v2/mode": "read-only" } } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: { runId: "other-run" } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: { branchPath: "0.1" } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ lease: { ordinal: 1 } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ owners: {} })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ exclusive: {} })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ exclusive: { [key]: "run::0#2" } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity({ workers: { [key]: 2 } })), held, true, NOW, "run")).toBe(false);
+    expect(await acquireAttemptCheckout(txFor(capacity()), heldWith({ checkoutHeld: false }), true, NOW, "run")).toBe(false);
+    const missingCheckout = heldWith({});
+    delete (missingCheckout as Partial<V2WorkerAttemptState>).checkout;
+    expect(await acquireAttemptCheckout(txFor(capacity()), missingCheckout, true, NOW, "run")).toBe(false);
+    expect(await attemptCheckoutOwnerMatches(txFor(capacity({ lease: { generation: 1 } })), held, true, "run")).toBe(false);
+
+    // Frozen route identity: non-null route assertions must agree across attempt, lease and the
+    // currently verified adapter route; pre-binding nulls assert nothing and remain safe.
+    const routeA = "d".repeat(64);
+    const routeB = "e".repeat(64);
+    const routedAttempt = heldWith({ routingDigest: routeA });
+    const routedLease: Partial<V2CheckoutLease> = { route: routeA };
+    expect(
+      await acquireAttemptCheckout(
+        txFor(capacity({ lease: routedLease })),
+        routedAttempt,
+        true,
+        NOW,
+        "run",
+        routeA,
+      ),
+    ).toBe(true);
+    expect(
+      await attemptCheckoutOwnerMatches(
+        txFor(capacity({ lease: routedLease })),
+        routedAttempt,
+        true,
+        "run",
+        routeA,
+      ),
+    ).toBe(true);
+    // Negative: mutate only the lease route; every other identity field still matches.
+    expect(
+      await acquireAttemptCheckout(
+        txFor(capacity({ lease: { route: routeB } })),
+        routedAttempt,
+        true,
+        NOW,
+        "run",
+        routeA,
+      ),
+    ).toBe(false);
+    expect(
+      await attemptCheckoutOwnerMatches(
+        txFor(capacity({ lease: { route: routeB } })),
+        routedAttempt,
+        true,
+        "run",
+        routeA,
+      ),
+    ).toBe(false);
+    expect(
+      await acquireAttemptCheckout(
+        txFor(capacity({ lease: { route: routeB } })),
+        routedAttempt,
+        true,
+        NOW,
+        "run",
+      ),
+    ).toBe(false);
+    // Mutating only the attempt route also fails closed.
+    expect(
+      await attemptCheckoutOwnerMatches(
+        txFor(capacity({ lease: routedLease })),
+        heldWith({ routingDigest: routeB }),
+        true,
+        "run",
+        routeA,
+      ),
+    ).toBe(false);
+    // A frozen lease route must match the verified current adapter route even while the attempt
+    // record is still pre-binding (null); the inverse pre-binding attempt with no lease route is
+    // allowed and the lease route is bound when the crossing acquires it.
+    expect(
+      await attemptCheckoutOwnerMatches(
+        txFor(capacity({ lease: routedLease })),
+        held,
+        true,
+        "run",
+        routeA,
+      ),
+    ).toBe(true);
+    expect(
+      await attemptCheckoutOwnerMatches(
+        txFor(capacity({ lease: routedLease })),
+        held,
+        true,
+        "run",
+        routeB,
+      ),
+    ).toBe(false);
+    expect(
+      await attemptCheckoutOwnerMatches(txFor(capacity()), held, true, "run", routeA),
+    ).toBe(true);
+    expect(
+      await attemptCheckoutOwnerMatches(
+        txFor(capacity({ lease: { route: routeB } })),
+        routedAttempt,
+        true,
+        "run",
+        routeA,
+      ),
+    ).toBe(false);
+    const bindDoc = capacity();
+    const bindTx = { doc: async () => bindDoc } as unknown as Parameters<typeof acquireAttemptCheckout>[0];
+    expect(
+      await acquireAttemptCheckout(bindTx, routedAttempt, true, NOW, "run", routeA),
+    ).toBe(true);
+    expect(bindDoc.checkoutLeases[launchId]?.route).toBe(routeA);
+
+    // Non-exclusive held readers match only with no exclusive holder for the checkout.
+    const reader = attempt({
+      workerWriteMode: "read-only",
+      exclusiveCheckout: false,
+      labels: { "argos/v2/mode": "read-only" },
+    });
+    const readerLease: Partial<V2CheckoutLease> = {
+      mode: "read-only",
+      exclusive: false,
+      labels: { "argos/v2/mode": "read-only" },
+    };
+    expect(
+      await acquireAttemptCheckout(
+        txFor(capacity({ lease: readerLease, exclusive: {}, workers: { [key]: 2 } })),
+        reader,
+        false,
+        NOW,
+        "run",
+      ),
+    ).toBe(true);
+    expect(
+      await acquireAttemptCheckout(
+        txFor(
+          capacity({
+            lease: readerLease,
+            exclusive: { [key]: "run::0#2" },
+            workers: { [key]: 2 },
+          }),
+        ),
+        reader,
+        false,
+        NOW,
+        "run",
       ),
     ).toBe(false);
   });

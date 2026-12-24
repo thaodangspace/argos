@@ -57,9 +57,10 @@ export const HC_WORKER_READ_LINES = 0;
 
 /**
  * hc runs as the operator's local process and this adapter creates no separate checkout or
- * read-only sandbox. It therefore accepts only the trusted `read-only` write intent (which is not
- * enforced at the worker) and refuses `isolated-worktree` before launch until a verified separate
- * checkout exists.
+ * read-only sandbox. It therefore accepts the trusted `read-only` and `shared-checkout` write
+ * intents (neither is enforced at the worker) while dispatch requires the admitted matching
+ * exclusive checkout owner for `shared-checkout`. `isolated-worktree` is refused before launch
+ * until a verified separate checkout exists; both enforcement flags remain honestly false.
  */
 export const HC_WORKER_CAPABILITIES: WorkerAdapterCapabilities = Object.freeze({
   executor: "hc",
@@ -69,7 +70,7 @@ export const HC_WORKER_CAPABILITIES: WorkerAdapterCapabilities = Object.freeze({
   result: "structured-json",
   cleanup: "kill-then-remove",
   metering: "none",
-  accessModes: Object.freeze(["read-only"] as const),
+  accessModes: Object.freeze(["read-only", "shared-checkout"] as const),
   enforcesReadOnly: false,
   enforcesWorktreeIsolation: false,
 });

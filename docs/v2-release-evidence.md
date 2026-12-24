@@ -177,3 +177,101 @@ suite passed on macOS and Linux Orb for every Node tested (1 file / 1 test each;
   native compiler/headers or accounting fails closed.
 - **Audit snapshot:** `npm audit --audit-level=high` reported 0 vulnerabilities on the run date
   (2026-12-24); registry advisory state can change later.
+
+## Phase 7 writable-workers candidate evidence (2026-12-25)
+
+**Scope:** implement Phase 7 only of `docs/01_impl_writable_workers.md` on the Phase 1–6 commits
+(`8cbb685`, `2c7690b`, `750e1ea`, `903abf0`, `eadd829`, `8854ad0`) plus uncommitted working-tree
+changes. No commit, stage, stash, amend, push, branch, tag, release, publication, rollout, pilot,
+`/impl` use or real operator session occurred; the untracked plan file
+`docs/01_impl_writable_workers.md` was not touched. `scripts/local-restart.sh` and `.github`
+release workflows were not modified. No SDK changes or Herdr Core changes were made.
+
+**Candidate behavior enabled (trusted template/cwd/permissions/protocol unchanged):**
+`packages/core/src/v2/adapters/hc.ts` advertises `accessModes: ["read-only", "shared-checkout"]`
+with `enforcesReadOnly: false` and `enforcesWorktreeIsolation: false`; `isolated-worktree` is still
+refused before launch as `write_mode_unsupported`, policy denial remains `policy_denied` with
+frozen/current source, and no Claude permission switches were added. Matching durable dispatch
+guards in `packages/core/src/v2/durable/worker.ts` / `parallel.ts` require the exact admitted
+exclusive checkout owner, lease identity and generation before the shared-checkout launch crossing
+(including checkout key, run, operation, branch, ordinal, attempt, launch id, generation, mode,
+exclusive flag, name, labels, owner map, exclusive holder and single-worker occupancy); mismatched
+or missing ownership fails closed. Both enforcement flags stay false in capabilities, status and
+watch. W01–W11 evidence above remains; temporary Phase 2/3 “hc keeps shared writers closed”
+expectations were replaced by positive admitted-writer and negative policy/capability/owner tests,
+plus direct lease/owner/generation launch-guard negative tests in
+`packages/core/test/v2/checkout-queue.test.ts`.
+
+**W12 real `hc` 0.1.23 evidence:** `packages/core/test/e2e/v2/hc.real.ts` now has a second test on
+a separate fresh `/tmp/argos-v2-hc-real-*` root with unique `HC_SESSION`, isolated
+`HOME`/`XDG_*`/socket verified under that root and not pre-existing, a disposable Git checkout with
+two committed original files, and the deterministic local template/fixture
+`fixtures/hc-worker.mjs`. It runs a writer with explicit `write: 'shared-checkout'`, then waits for
+the durable `{out:{written:true}}` result and verified cleanup (attempt `workerWriteMode:
+"shared-checkout"`, `cleanup: "done"`, `stopVerified: true`, `checkoutHeld: false`, generation > 0,
+empty checkout requests, zero unresolved workers, status checkout flags false, isolated `hc`
+`live: 0, finished: 0`), then runs a reader with `write: 'read-only'` and receives
+`{out:{marker:"written-once\n"}}`. Assertions: separate ledger has exactly one writer launch line,
+marker created once with exclusive `wx`, reader sees it only after verified cleanup, both original
+tracked files are byte-identical, and `git diff --exit-code` is clean. Only owned temp root,
+daemons, isolated core/socket and fixture processes were cleaned; the host/default `hc` service,
+user templates, repository checkout and VM checkout were untouched. The fixture adds only the W12
+writer/reader prompt forms and emits the existing framed result protocol.
+
+| Platform / OS | Node / npm | `npm run build` | `npm test` | `npm run typecheck` | `npm run version:check` | `npm audit --audit-level=high` | `npm run test:e2e` | `HC_BIN=... npm run test:v2:hc` | `npm run test:package` | `npm run test:v2:release` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| macOS 27.0.1 arm64 (`Darwin 27.0.0`), `hc 0.1.23` at `/Users/dt/.local/bin/hc` | v26.12.1 / 11.20.0 | PASS | PASS — 30 files / 293 tests, 1.79 s | PASS | OK (`0.1.6` lockstep) | `found 0 vulnerabilities` | PASS — 23 files / 233 tests, 565.33 s | PASS — 1 file / 2 tests, 63.46 s | PASS (`package-smoke` all three tarballs) | PASS — 3 files / 6 tests, 45.26 s |
+| Linux Orb `argos-v2` aarch64 (`7.2.12-orbstack-00394-gbecdd6130068`, Ubuntu noble), `hc 0.1.23` at `/home/dt/.local/bin/hc`, git 2.43.0 | v26.12.1 / 11.20.0 | PASS | PASS — 30 files / 293 tests, 1.53 s | PASS | OK (`0.1.6` lockstep) | `found 0 vulnerabilities` | PASS — 23 files / 233 tests, 199.55 s | PASS — 1 file / 2 tests, 42.70 s | PASS (`package-smoke` all three tarballs) | PASS — 3 files / 6 tests, 14.25 s |
+
+`git diff --check` PASS on macOS; README equality verified by identical SHA-256
+`586c70dfa52b67afb01ea2a912557c8c674e8185bc9fa6d467642a31639fd97b` across `README.md`, `packages/cli/README.md`,
+`packages/core/README.md` and `packages/sdk/README.md` (see note below).
+
+**Independent macOS verification:** `npm run test:v2:release` failed once (5/6, 36.89 s). The captured output retained only the summary, so the cause is unknown. Two unchanged reruns passed (6/6, 43.39 s and 44.31 s). Treat this as an unresolved intermittent failure before rollout. The other candidate gates passed independently, including both real hc tests.
+
+**Linux Orb reproduction details:** the documented Orb VM `argos-v2` was available. A fresh
+disposable `/tmp/argos-v2-phase7-final-20261225` directory was created only for this run; the
+candidate working tree was streamed there as a tar excluding `node_modules`, `.git`, `dist`,
+`coverage` and the untracked plan file, then `npm ci --no-audit --no-fund` installed 135 packages in
+that directory. All commands in the table ran inside that exact candidate copy with `HC_BIN=
+/home/dt/.local/bin/hc`; the VM's `~/argos` checkout and `/home/dt/.local/bin/hc` installation were
+never modified. The disposable directory and temporary logs were removed afterwards. This is Linux
+host-Node evidence only (v26.12.1); the Phase 19 six-combination Node floor matrix above is
+historical and was not re-run for this Phase 7 candidate.
+
+This Phase 7 section (a documentation file) was updated after the final Linux/macOS re-runs
+following the phase-review fix; no code or test changed after those runs. The table and SHA-256
+line above record the final re-verified candidate.
+
+**Review fix and deviations / notes for review:**
+- Phase-review fix: `heldCheckoutOwnerMatches` now compares `lease.route` with
+  `attempt.routingDigest` and with the verified current adapter route supplied by the worker launch
+  crossing; non-null route assertions must agree across attempt, lease and adapter, while a
+  pre-binding `null` asserts nothing and is bound on both attempt and lease during the crossing.
+  Mismatched non-null routes fail closed `invalid_run_state` before external writer dispatch.
+  Negative tests in `packages/core/test/v2/checkout-queue.test.ts` mutate only the lease route (and
+  separately only the attempt route) and assert refusal; pre-binding null combinations are also
+  covered. Semantics are documented in the code comment and `docs/architecture.md` /
+  `docs/v2-security.md`. Earlier evidence lines above record the pre-review run; the final table
+  reflects the re-run after this fix.
+- The README SHA-256 line above was corrected from the previously recorded MD5 digest
+  (`dff0276f7bfed2ac4c8efc33d6c33736`) to the actual SHA-256
+  `586c70dfa52b67afb01ea2a912557c8c674e8185bc9fa6d467642a31639fd97b`; all four README copies
+  verify equal with `shasum -a 256`.
+- Two pre-existing timing-sensitive E2E test helpers were corrected after the first full runs:
+  the initial Linux `test:e2e` failed one `writable-workers` wait because
+  `packages/core/test/e2e/v2/writable-workers.test.ts` `flushUntil` looped a fixed 12,000
+  `setImmediate` iterations (too short on the Linux host); it now polls with a 10 s deadline and
+  1 ms yield without changing assertions. Repeated full macOS `test:e2e` runs failed one `waits`
+  assertion because `packages/core/test/e2e/v2/waits.test.ts` asserted `status: "waiting"`
+  immediately after a gate-list poll while root settlement could still commit; it now waits up to
+  the existing 30 s deadline for the same `waiting` status before asserting. Both fixes affect
+  only test waiting helpers, preserve asserted outcomes and are reported as test corrections, not
+  product weakening.
+- Root and package READMEs were not byte-identical at baseline despite `AGENTS.md` stating they are
+  copies; all four were updated to the same content and verified equal per the Phase 7 task.
+- W12 covers a single writer then a reader between two separate runs after verified writer cleanup,
+  not an implementation-to-review phase lease; ownership still spans one attempt including cleanup
+  and another run may intervene between calls. No rollback/reset/clean/stash/commit is performed by
+  Argos; the operator-only pilot, Claude Code disposable-checkout smoke and `/impl` remain outside
+  this evidence and unauthorized.

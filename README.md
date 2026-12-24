@@ -23,7 +23,9 @@ drained or stopped separately. No release of these packages is authorized by thi
   headers are needed at runtime for the shipped native monitor/lock addon. Unsupported hosts fail
   closed (`unsupported_platform`/`isolation_unavailable`); there is no unconfined fallback.
 - **herdr-core (`hc`) 0.1.23** for real worker calls, with one deterministic or operator template
-  installed. `hc` workers run with the operator's local authority; worker isolation is not provided.
+  installed. `hc` workers run with the operator's local authority; `read-only` and
+  `shared-checkout` are trusted-worker intents, not enforced sandboxes, and `isolated-worktree` is
+  refused before launch.
 - Linux Orb VM `argos-v2` / CI need no global installs; see
   [`docs/v2-clean-start.md`](docs/v2-clean-start.md).
 
@@ -91,6 +93,8 @@ argos wait <runId> --until gate-or-terminal --timeout 5m --json
 argos status <runId> --json
 argos decide <runId> <gateId> accept --json
 argos watch <runId> --jsonl
+argos status <runId> --json   # resolved mode, waiting/held reason, blocker, generation, opaque checkout ref
+argos checkout acknowledge --run <runId> --attempt <attemptId> --generation <n> --checkout <opaque-id> --json
 ```
 
 `run` returns `{runId, status}` after durable admission, not completion. Only `wait` returns the
@@ -99,6 +103,114 @@ projections, never source, inputs, prompts, schemas or results. Exit codes are `
 runtime/terminal failure, `2` usage/validation, `3` daemon/authentication and `4` client wait
 timeout. The full command table, streaming/cursor reconnect rules and exit semantics are in
 [`docs/v2-cli.md`](docs/v2-cli.md).
+
+## Writable workers on a shared checkout (candidate)
+
+The operator policy field `workers.write` is the maximum access granted to **every authorized role
+and root in that home**. A workflow call must opt in separately with the optional SDK `write`
+field; omitted and explicit `read-only` both remain readers. The optional call syntax keeps the
+existing SDK signature, result schema and worker response protocol. Example complete policy
+fragment for a dedicated pilot home (replace roots/targets with your trusted local templates):
+
+```json
+{
+  "version": 1,
+  "allowedProjectRoots": ["/abs/real/disposable-project"],
+  "roles": {
+    "implementer": { "executor": "hc", "target": "hc/claude" },
+    "reviewer": { "executor": "hc", "target": "hc/codex" }
+  },
+  "workers": { "trust": "trusted", "write": "shared-checkout" },
+  "approvals": { "mode": "voluntary" },
+  "limits": {
+    "maxOperations": 100, "maxFanout": 12, "maxConcurrentWorkersPerRun": 3,
+    "maxAttemptsPerCall": 2, "runDeadlineMs": 86400000, "maxWorkersPerHome": 6,
+    "maxSourceBytes": 262144, "maxJsonValueBytes": 65536, "maxFrameBytes": 1048576,
+    "maxResultBytes": 65536, "maxReplayBytesPerRun": 16777216, "schemaDepth": 16,
+    "schemaNodes": 256, "schemaBytes": 16384, "eventBytes": 8192, "queuedEvents": 500,
+    "pendingGates": 16, "helperMemoryBytes": 268435456, "evalCpuMs": 2000,
+    "evalWallMs": 5000, "compileMs": 30000, "attemptMs": 1800000
+  }
+}
+```
+
+```ts
+// Typed workflow calls: writer opts in; reviewer stays a reader.
+const implementation = await ctx.agent({
+  role: 'implementer',
+  write: 'shared-checkout',
+  prompt: 'Implement phase 1 in the current checkout. Leave changes for review.',
+  output: z.object({ files: z.array(z.string()) }),
+});
+const review = await ctx.agent({
+  role: 'reviewer',
+  write: 'read-only', // or omit write; both normalize to the legacy read-only reader
+  prompt: 'Review the current diff. Report issues without modifying files.',
+  output: z.object({ blocked: z.boolean(), summary: z.string() }),
+});
+```
+
+| Operator `workers.write` | Call omitted / `read-only` | Call `shared-checkout` | Call `isolated-worktree` |
+|---|---|---|---|
+| `read-only` | reader | `policy_denied` before launch | `policy_denied` before launch |
+| `shared-checkout` | reader | exclusive admitted writer | `policy_denied` before launch |
+| `isolated-worktree` | preserve existing unsupported refusal | `policy_denied` before launch | `write_mode_unsupported` before launch |
+
+Policy denial (`policy_denied`, with frozen/current source) is separate from an adapter capability
+refusal (`write_mode_unsupported`). A revoked current grant or role/project denies new dispatch;
+existing workers are still adopted, polled and cleaned up. Legacy histories without a frozen call
+intent replay as read-only with unchanged artifact/receipt/history bytes. Do not downgrade a daemon
+or enable shared writers while unresolved legacy live owners remain: the home raises a writer
+activation barrier until they drain/reconcile; a newer daemon keeps compatible history.
+
+**Boundary of the guarantee.** `hc` now advertises `accessModes: ["read-only","shared-checkout"]`
+with `enforcesReadOnly: false` and `enforcesWorktreeIsolation: false`; it still refuses
+`isolated-worktree`. Both flags are reported in `status`/`watch`. Argos authorizes declared intent
+and serializes cooperating workers on one canonical Git worktree key; it does not confine a reader
+or prevent an underlying process/template from writing. Treat tests, generators and formatters that
+write into the checkout as writers. The grant applies home-wide, so use a dedicated narrow v2 home
+with trusted templates and no second home on the same checkout. Ownership covers one worker attempt
+including verified cleanup, not an implementation-to-review phase lease; another run may write
+between attempts, so use one workflow per checkout for the first pilot. External terminals, other
+homes, shared Git refs and detached child processes are outside this guarantee; no automatic reset,
+clean, stash or commit is performed.
+
+**Status, recovery and acknowledgement.** `status --json` and `watch --jsonl` show each request's
+resolved mode, waiting/held reason, blocking run/attempt when assigned, generation, opaque checkout
+reference and both enforcement flags; they never expose absolute paths, prompts, diffs or results.
+A writer that may have launched and stopped without a valid result (timeout, invalid output or
+transport failure after launch) holds the checkout for inspection and suppresses automatic retry.
+After inspecting the actual checkout, an operator releases only that matching hold with:
+
+```sh
+argos status <runId> --json   # copy attempt launchId, generation and opaque checkout ref
+argos checkout acknowledge --run <runId> --attempt <attemptId> --generation <n> --checkout <opaque-id> --json
+```
+
+The daemon re-resolves the canonical identity and requires verified termination, exact current
+owner/generation/lease match and authentication; wrong, stale, duplicate, unverified-stop or
+mismatched requests fail `request_conflict` (validation exit 2) without mutation. Acknowledgement
+leaves the attempt failed and does not retry it; a retry requires a new explicit decision. A stale
+acknowledgement cannot release a newer owner.
+
+**Upgrade drain and rollback.** Upgrade: stop new admissions, let legacy live owners drain or
+reconcile; if any cannot be mapped the home bars writer activation until drained. Rollback: first
+set `workers.write` back to `read-only` and confirm queued writers cannot launch and new writer
+requests fail `policy_denied`; drain/reconcile existing owners, inspect any held checkout and
+acknowledge it only when termination is verified; verify no unresolved writer records or
+incompatible live records remain before considering a downgrade, otherwise keep the compatible
+daemon. Preserve private history and all checkout edits; never reset/clean/stash/commit
+automatically.
+
+**Operator-only pilot policy.** No automated rollout or `/impl` use is authorized here. Use a
+dedicated narrowly rooted private home with trusted templates and no other home on that checkout,
+and normal permissions (no injected Claude permission switches or Herdr Core changes). First run an
+opt-in Claude Code smoke in a disposable checkout and record approval prompts as a harness
+configuration outcome; run it before any `/impl` use. Then run one workflow with one explicit
+implementation writer followed by two read-only reviewers. A successful edit cannot prove
+read-only enforcement. See [`docs/v2-clean-start.md`](docs/v2-clean-start.md),
+[`docs/v2-hc-smoke.md`](docs/v2-hc-smoke.md), [`docs/v2-policy.md`](docs/v2-policy.md) and
+[`docs/v2-security.md`](docs/v2-security.md).
 
 ## How a run works
 
@@ -123,9 +235,11 @@ timeout. The full command table, streaming/cursor reconnect rules and exit seman
 
 - **hc only:** roles deserialize only with `"executor": "hc"` and canonical `hc/<template>`
   targets. Runtime target validation repeats the same rule before any external call.
-- **Trusted workers only:** `workers.trust` is `"trusted"`; `write` is `"read-only"` or
-  `"isolated-worktree"`. A Git worktree separates checkouts; it is not a sandbox. `hc` workers
-  run with the operator's local authority, so only run trusted workflows.
+- **Trusted workers only:** `workers.trust` is `"trusted"`; `write` is `"read-only"`,
+  `"shared-checkout"` or `"isolated-worktree"`. `hc` accepts read-only and (candidate) exclusive
+  shared-checkout under an admitted matching owner; both enforcement flags remain false and
+  isolated-worktree is refused. A Git worktree separates checkouts; it is not a sandbox. `hc`
+  workers run with the operator's local authority, so only run trusted workflows.
 - **Voluntary gates only:** mandatory human approval is refused because a shared local account
   and token cannot prove human identity.
 - **Finite limits:** every limit is a positive integer at or below the approved ceiling; request
@@ -154,7 +268,7 @@ npm run test:e2e       # real CLI/helper processes, sockets and crash/restart su
 npm run test:package   # packs all tarballs, installs one fixture, runs installed CLI/SDK
 npm run test:v2:release # installed-tarball release tests: homes, 20 cold clients, v1 coexistence
 npm run version:check  # lockstep manifest/pin/Node-floor guard
-HC_BIN=/path/to/hc npm run test:v2:hc  # opt-in real hc 0.1.23 smoke in a private temp root
+HC_BIN=/path/to/hc npm run test:v2:hc  # opt-in real hc 0.1.23 smoke + W12 writer/reader in a private temp root
 ```
 
 `npm test` stays process-free. `npm run test:e2e` builds first and owns process/socket/kill tests;

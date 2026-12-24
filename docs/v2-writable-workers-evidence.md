@@ -1,14 +1,18 @@
 # Argos v2 Phase 6 writable-workers evidence (W01–W11 gate)
 
-2026-12-25 · Baseline commit `eadd829` plus uncommitted Phase 6 working-tree changes (no commit,
-stage, stash, push, branch, tag, release or publication was performed). Plan:
-`docs/01_impl_writable_workers.md` Phase 6 only (untracked plan file untouched). Source contract:
-`~/Documents/argos-v2-writable-workers.md`.
+2026-12-25 · Baseline commits `eadd829` (Phase 5 history) and `8854ad0` (Phase 6) plus uncommitted
+Phase 6/7 working-tree changes (no commit, stage, stash, push, branch, tag, release or publication
+was performed). Plan: `docs/01_impl_writable_workers.md` Phases 6–7 (untracked plan file untouched).
+Source contract: `~/Documents/argos-v2-writable-workers.md`. Phase 7 evidence and exact commands
+are recorded in `docs/v2-release-evidence.md`.
 
-**Gate status:** W01–W11 automated evidence **PASS** on this host. **W12 real `hc` smoke is NOT
-run and remains required on the Phase 7 candidate**. Production `hc` remains unchanged and read-only;
-`packages/core/src/v2/adapters/hc.ts` keeps `accessModes: ["read-only"]`, `enforcesReadOnly: false`
-and `enforcesWorktreeIsolation: false`. **No release or rollout is authorized by this record.**
+**Gate status:** W01–W11 automated evidence **PASS** on this host. Phase 7 (2026-12-25) enabled
+`shared-checkout` for `hc` under an exact admitted exclusive owner/lease/generation check and added
+real `hc` 0.1.23 **W12** writer/reader evidence on macOS and Linux Orb; production `hc` still keeps
+`enforcesReadOnly: false` and `enforcesWorktreeIsolation: false`, still refuses
+`isolated-worktree`, and no Claude permission switches/Herdr changes were made. See
+`docs/v2-release-evidence.md` for the Phase 7 candidate commands, platform matrix and W12 results.
+**No release, `/impl` rollout, pilot execution or publication is authorized by this record.**
 
 ## Environment and exact commands
 
@@ -94,10 +98,17 @@ Test names below are exact `it(...)`/describe names in the current tree. `test/v
   capability were not changed or run; `HC_BIN=... npm run test:v2:hc` is still the required gate
   before accepting the enabled candidate.
 
-## Phase 7 blockers
+## Phase 7 completion notes
 
-- Enable `shared-checkout` in `adapters/hc.ts` and matching dispatch guards only after this Phase 6
-  gate is accepted by the parent. W12 must then pass on that candidate before acceptance.
-- Run `HC_BIN=/abs/path/hc npm run test:v2:hc` with explicitly provisioned hc 0.1.23, then repeat
-  build/unit/typecheck/E2E plus version/audit/package/release checks and update rollout docs only
-  in Phase 7.
+- `HC_WORKER_CAPABILITIES.accessModes` is now `["read-only", "shared-checkout"]` with both
+  enforcement flags still false; durable launch guards require the exact admitted exclusive
+  checkout lease/owner/generation and frozen route bindings for shared writers and fail closed on
+  mismatch (including mutated lease/attempt route negatives and pre-binding null semantics).
+  Temporary
+  Phase 2/3 closed expectations were replaced with positive and negative owner tests (including
+  direct lease/owner/generation launch-guard refusals). W12 runs a real deterministic `hc` 0.1.23
+  writer once in a fresh disposable Git checkout, verifies cleanup, then a reader observes the
+  marker while originals remain intact; see `docs/v2-release-evidence.md` for exact results.
+- Remaining gates are release authorization, a separately approved operator-only pilot preceded by
+  the opt-in Claude Code disposable-checkout smoke with normal permissions, and `/impl` (deferred,
+  not part of this plan).

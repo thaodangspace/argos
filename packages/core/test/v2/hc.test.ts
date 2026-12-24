@@ -142,7 +142,7 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
       enforcesReadOnly: false,
       enforcesWorktreeIsolation: false,
     });
-    expect(HC_WORKER_CAPABILITIES.accessModes).toEqual(["read-only"]);
+    expect(HC_WORKER_CAPABILITIES.accessModes).toEqual(["read-only", "shared-checkout"]);
 
     const request = identity();
     const other = identity({ attempt: 2, launchId: "01ARZ3NDEKTSV4RRFFQ69G5FAV::0#2" });
@@ -180,6 +180,17 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
       retryable: false,
     });
     expect(fake.launches).toHaveLength(0);
+    const sharedFake = createFakeHcPort();
+    const sharedAdapter = createHcWorkerAdapter({
+      port: sharedFake,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const shared = frozenIdentity({ workerWriteMode: "shared-checkout", exclusiveCheckout: true });
+    expect(() => assertWorkerAdapterCapabilities(sharedAdapter, shared)).not.toThrow();
+    const sharedLaunched = await prepareAndLaunch(sharedAdapter, shared);
+    expect(sharedLaunched.status).toBe("launched");
+    expect(sharedFake.launches).toHaveLength(1);
+    expect(sharedFake.launches[0]?.labels[WORKER_LABELS.mode]).toBe("shared-checkout");
     expect(HC_WORKER_CAPABILITIES.enforcesReadOnly).toBe(false);
     expect(HC_WORKER_CAPABILITIES.enforcesWorktreeIsolation).toBe(false);
   });

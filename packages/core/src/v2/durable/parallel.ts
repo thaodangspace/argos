@@ -681,9 +681,112 @@ export function checkoutLeaseMatchesAttempt(
   return (
     lease.checkoutKey === key &&
     lease.operationKey === attempt.operationKey &&
+    lease.branchPath === attempt.branchPath &&
+    lease.ordinal === attempt.ordinal &&
     lease.launchId === attempt.launchId &&
     lease.attempt === attempt.attempt &&
     (attempt.generation === undefined || lease.generation === attempt.generation)
+  );
+}
+
+function checkoutLabelsMatch(
+  left: Readonly<Record<string, string>>,
+  right: Readonly<Record<string, string>>,
+): boolean {
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let index = 0; index < leftKeys.length; index += 1) {
+    const key = leftKeys[index] as string;
+    if (rightKeys[index] !== key || left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
+/**
+ * Compare the frozen route bindings across the attempt record, the capacity lease and (when
+ * supplied) the currently verified adapter route before a launch crossing. A non-null route is
+ * a frozen assertion: both stored non-null values must be equal, and any stored non-null value
+ * must equal the expected current route. `null` is the legitimate pre-binding state (the record
+ * was admitted before its route digest was persisted); it asserts nothing, so it is allowed
+ * while non-null assertions still match. The crossing binds the attempt and lease routes before
+ * launch; mismatched non-null values fail closed.
+ */
+function checkoutRouteMatches(
+  leaseRoute: string | null,
+  attemptRoute: string | null,
+  expectedRoute: string | null | undefined,
+): boolean {
+  if (leaseRoute !== null && attemptRoute !== null && leaseRoute !== attemptRoute) return false;
+  if (expectedRoute !== undefined && expectedRoute !== null) {
+    if (leaseRoute !== null && leaseRoute !== expectedRoute) return false;
+    if (attemptRoute !== null && attemptRoute !== expectedRoute) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a held attempt still owns the exact admitted lease/owner/generation recorded in the
+ * capacity document. Writers require an exclusive holder with no other active worker; every
+ * field of the lease identity (checkout, run, operation, branch, attempt, generation, mode,
+ * exclusive flag, route, name and labels) must match the frozen attempt. Pre-binding null route
+ * values are allowed only while every non-null frozen/current route assertion agrees.
+ */
+function heldCheckoutOwnerMatches(
+  doc: CapacityDocumentValue,
+  attempt: V2WorkerAttemptState,
+  exclusive: boolean,
+  expectedRunId?: string,
+  expectedRoutingDigest?: string | null,
+): boolean {
+  if (
+    attempt.checkoutHeld !== true ||
+    attempt.generation === undefined ||
+    !Number.isSafeInteger(attempt.generation) ||
+    attempt.generation < 1 ||
+    attempt.exclusiveCheckout !== exclusive ||
+    attempt.checkout === undefined ||
+    !isAgentWriteMode(attempt.workerWriteMode)
+  ) {
+    return false;
+  }
+  const key = checkoutKeyOfAttempt(attempt);
+  const lease = doc.checkoutLeases[attempt.launchId];
+  if (lease === undefined || !checkoutLeaseMatchesAttempt(lease, attempt)) return false;
+  if (
+    lease.generation !== attempt.generation ||
+    lease.mode !== attempt.workerWriteMode ||
+    lease.exclusive !== exclusive ||
+    (expectedRunId !== undefined && lease.runId !== expectedRunId) ||
+    !checkoutRouteMatches(lease.route, attempt.routingDigest, expectedRoutingDigest) ||
+    lease.name !== attempt.name ||
+    !checkoutLabelsMatch(lease.labels, attempt.labels) ||
+    doc.checkoutOwners[attempt.launchId] !== key
+  ) {
+    return false;
+  }
+  const workers = doc.checkoutWorkers[key] ?? 0;
+  if (exclusive) {
+    return doc.exclusiveCheckouts[key] === attempt.launchId && workers === 1;
+  }
+  return doc.exclusiveCheckouts[key] === undefined && workers >= 1;
+}
+
+/** Whether the held attempt still owns its exact admitted lease, generation and owner entry. */
+export async function attemptCheckoutOwnerMatches(
+  tx: Tx,
+  attempt: V2WorkerAttemptState,
+  exclusive: boolean,
+  expectedRunId?: string,
+  expectedRoutingDigest?: string | null,
+): Promise<boolean> {
+  const doc = capacityDraft((await tx.doc(CapacityDoc)) as unknown);
+  return heldCheckoutOwnerMatches(
+    doc,
+    attempt,
+    exclusive,
+    expectedRunId,
+    expectedRoutingDigest,
   );
 }
 
@@ -923,6 +1026,7 @@ export async function updateCheckoutLeaseTerminal(
   const doc = capacityDraft((await tx.doc(CapacityDoc)) as unknown);
   const lease = doc.checkoutLeases[attempt.launchId];
   if (lease === undefined || !checkoutLeaseMatchesAttempt(lease, attempt)) return;
+  if (attempt.generation === undefined || lease.generation !== attempt.generation) return;
   lease.terminal =
     handle === null
       ? null
@@ -941,13 +1045,31 @@ export async function acquireAttemptCheckout(
   attempt: V2WorkerAttemptState,
   exclusive: boolean,
   now: number,
+  expectedRunId?: string,
+  expectedRoutingDigest?: string | null,
 ): Promise<boolean> {
   const doc = capacityDraft((await tx.doc(CapacityDoc)) as unknown);
   if (attempt.checkoutHeld) {
+    if (
+      !heldCheckoutOwnerMatches(
+        doc,
+        attempt,
+        exclusive,
+        expectedRunId,
+        expectedRoutingDigest,
+      )
+    ) {
+      return false;
+    }
     const lease = doc.checkoutLeases[attempt.launchId];
-    if (lease !== undefined && !checkoutLeaseMatchesAttempt(lease, attempt)) return false;
-    return attempt.exclusiveCheckout === exclusive;
+    if (lease !== undefined && lease.route === null && attempt.routingDigest !== null) {
+      lease.route = attempt.routingDigest;
+    }
+    return true;
   }
+  // Shared-checkout writers must already hold their admitted durable lease; never acquire
+  // writer ownership opportunistically at the launch crossing.
+  if (attempt.workerWriteMode !== "read-only") return false;
   const key = checkoutKeyOfAttempt(attempt);
   const workers = doc.checkoutWorkers[key] ?? 0;
   const holder = doc.exclusiveCheckouts[key];

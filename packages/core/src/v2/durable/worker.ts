@@ -65,6 +65,7 @@ import {
 import { checkReplayCapacity } from "./budgets.js";
 import {
   acquireAttemptCheckout,
+  attemptCheckoutOwnerMatches,
   homeWriterBarrierActive,
   releaseAttemptCheckout,
   releaseConfirmedAttemptResources,
@@ -479,6 +480,50 @@ export async function commitWorkerAttemptCrossed(
         };
         return;
       }
+      if (
+        request.exclusiveCheckout !== true ||
+        attempt.exclusiveCheckout !== true ||
+        attempt.generation === undefined ||
+        attempt.generation < 1
+      ) {
+        outcome = {
+          kind: "fatal",
+          failure: failure(
+            "invalid_run_state",
+            "shared-checkout launch requires an exclusive admitted owner generation",
+          ),
+        };
+        return;
+      }
+    }
+    if (attempt.checkoutHeld) {
+      if (
+        !(await attemptCheckoutOwnerMatches(
+          tx,
+          attempt,
+          exclusiveCheckout,
+          runId,
+          routingDigest,
+        ))
+      ) {
+        outcome = {
+          kind: "fatal",
+          failure: failure(
+            "invalid_run_state",
+            "worker attempt checkout owner or generation does not match its admitted lease",
+          ),
+        };
+        return;
+      }
+    } else if (request.workerWriteMode !== "read-only") {
+      outcome = {
+        kind: "fatal",
+        failure: failure(
+          "invalid_run_state",
+          "shared-checkout launch requires its admitted checkout owner",
+        ),
+      };
+      return;
     }
     const priorPhase = attempt.phase;
     const priorCrossed = attempt.crossed;
@@ -499,7 +544,14 @@ export async function commitWorkerAttemptCrossed(
       outcome = { kind: "fatal", failure: failure(capacityError.code, capacityError.message) };
       return;
     }
-    const acquired = await acquireAttemptCheckout(tx, attempt, exclusiveCheckout, now);
+    const acquired = await acquireAttemptCheckout(
+      tx,
+      attempt,
+      exclusiveCheckout,
+      now,
+      runId,
+      routingDigest,
+    );
     if (!acquired) {
       attempt.phase = priorPhase;
       attempt.crossed = priorCrossed;

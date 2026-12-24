@@ -96,9 +96,14 @@ Policy semantics (`docs/v2-policy.md`):
 - `roles` are hc-only `{ "executor": "hc", "target": "hc/<template>" }`; role lookup is own-key;
   missing/unknown roles are `policy_denied`. Paseo/Rex/unknown executors and malformed templates are
   `policy_invalid`.
-- `workers.trust` must be `"trusted"` (`worker_isolation_unsupported` otherwise); `workers.write` is
-  `"read-only"` or `"isolated-worktree"` (`write_mode_unsupported` for shared/unbounded writes).
-  Read-only is trusted-worker intent; `hc` has no enforced read-only sandbox.
+- `workers.trust` must be `"trusted"` (`worker_isolation_unsupported` otherwise); `workers.write`
+  is `"read-only"`, `"shared-checkout"` (candidate) or `"isolated-worktree"`
+  (`write_mode_unsupported` for any other value). The grant is the home-wide maximum for every
+  authorized role/root; calls opt in separately with optional SDK `write` (omitted/read-only =
+  reader). Read-only/shared-checkout are trusted-worker intent; `hc` has no enforced read-only
+  sandbox (`enforcesReadOnly: false`, `enforcesWorktreeIsolation: false`) and refuses isolated
+  worktrees. Tests, generators and formatters that write count as writers. Full matrix and typed
+  calls: [`v2-policy.md`](v2-policy.md).
 - `approvals.mode` must be `"voluntary"`; mandatory human approval is refused
   (`mandatory_approval_unsupported`) because a shared account/token cannot prove identity.
 - Every limit is a positive integer at/below its ceiling; you can lower them, not raise them.
@@ -106,6 +111,93 @@ Policy semantics (`docs/v2-policy.md`):
   (`resource_limit_unavailable`); `hc` reports no usage/cost.
 - Policy edits are re-read at every admission/dispatch; revoking a role/project denies new work
   immediately. Restore a valid policy to resume checks against the original frozen artifact.
+
+## 3a. Writable workers on a shared checkout (candidate; operator-only pilot)
+
+The candidate enables `shared-checkout` for `hc` with a durable canonical-Git-worktree queue,
+exact exclusive owner lease/generation and recovery holds. It does not add a sandbox: readers,
+tests, generators and formatters can still write with the operator's authority, and successful
+edits prove no enforcement property. The grant applies to every role/root in the home. For the
+first pilot use **only** a dedicated narrowly rooted private v2 home, trusted templates, no other
+home against that checkout and one workflow per checkout (ownership spans one attempt including
+cleanup, not an implementation-to-review phase lease). Normal permissions/settings are used: do
+not inject Claude permission switches or change Herdr Core.
+
+Complete policy fragment (replace roots/targets with trusted local examples):
+
+```json
+{
+  "version": 1,
+  "allowedProjectRoots": ["/abs/real/disposable-project"],
+  "roles": {
+    "implementer": { "executor": "hc", "target": "hc/claude" },
+    "reviewer": { "executor": "hc", "target": "hc/codex" }
+  },
+  "workers": { "trust": "trusted", "write": "shared-checkout" },
+  "approvals": { "mode": "voluntary" },
+  "limits": {
+    "maxOperations": 100, "maxFanout": 12, "maxConcurrentWorkersPerRun": 3,
+    "maxAttemptsPerCall": 2, "runDeadlineMs": 86400000, "maxWorkersPerHome": 6,
+    "maxSourceBytes": 262144, "maxJsonValueBytes": 65536, "maxFrameBytes": 1048576,
+    "maxResultBytes": 65536, "maxReplayBytesPerRun": 16777216, "schemaDepth": 16,
+    "schemaNodes": 256, "schemaBytes": 16384, "eventBytes": 8192, "queuedEvents": 500,
+    "pendingGates": 16, "helperMemoryBytes": 268435456, "evalCpuMs": 2000,
+    "evalWallMs": 5000, "compileMs": 30000, "attemptMs": 1800000
+  }
+}
+```
+
+```ts
+const implementation = await ctx.agent({
+  role: 'implementer', write: 'shared-checkout',
+  prompt: 'Implement phase 1 in the current checkout. Leave changes for review.',
+  output: z.object({ files: z.array(z.string()) }),
+});
+const review = await ctx.agent({
+  role: 'reviewer', write: 'read-only', // omit write for the same reader
+  prompt: 'Review the current diff. Report issues without modifying files.',
+  output: z.object({ blocked: z.boolean(), summary: z.string() }),
+});
+```
+
+Decision matrix and error distinction: `read-only` policy denies writer/shared/isolated calls
+`policy_denied` with zero hc launches; omitted or read-only calls remain readers under
+`shared-checkout`; shared calls require both frozen and current grants `shared-checkout` (denial is
+never a downgrade); isolated calls under shared/read-only grants are `policy_denied`; an isolated
+policy with an `hc` read-only call hits the existing unsupported isolation refusal
+`write_mode_unsupported` (capability refusal, distinct from policy denial). A revoked current
+grant/role/project denies new dispatch but still permits adopting/polling/cleaning existing
+workers. Legacy histories without call intent replay as readers with identical bytes/zero relaunch;
+unmappable legacy live owners bar writer activation until drained/reconciled.
+
+**Pilot order (operator only).** No automated rollout, publication or `/impl` use is authorized.
+(1) Before any `/impl` use, run an opt-in Claude Code smoke in a disposable checkout with the
+operator's normal permissions and record any approval prompts as harness configuration outcomes.
+(2) Then run one workflow with one explicit implementation writer followed by two read-only
+reviewers. A successful edit does not prove read-only enforcement.
+
+**Status and acknowledgement.** `argos status <runId> --json` / `watch --jsonl` show resolved mode,
+waiting/held reason, blocker run/attempt (none yet while queued), generation, opaque checkout ref
+and both enforcement flags false, without paths/prompts/diffs/results. A possible writer launch
+that stopped without a valid outcome holds the checkout and is never auto-retried. Inspect the
+actual checkout, then acknowledge only the matching held owner:
+
+```sh
+argos status <runId> --json
+argos checkout acknowledge --run <runId> --attempt <attemptId> --generation <n> \
+  --checkout <opaque-checkout-ref> --json
+```
+
+Acknowledgement requires verified termination and exact current owner/generation/checkout ref; it
+leaves the attempt failed and retry requires a new explicit decision. Wrong/stale/duplicate/
+mismatched/live/unverified-stop requests fail `request_conflict` (exit 2) without mutation. Never
+reset, clean, stash, commit or discard edits automatically.
+
+**Rollback.** First set `workers.write` back to `read-only` and confirm queued writers cannot
+launch and new writer requests are denied; drain/reconcile existing owners; inspect and
+acknowledge any verified held checkout; verify no unresolved writer records or incompatible live
+records remain before considering a daemon downgrade, otherwise keep the compatible daemon. Keep
+private history and all checkout changes.
 
 ## 4. Validate and submit a workflow
 
@@ -198,7 +290,8 @@ usage/validation, `3` daemon/auth, `4` wait timeout. `status` exits 0 for a read
 - The sampled 256 MiB aggregate workload-tree RSS monitor (20 ms interval, operator decision B) is
   not a hard cap; transient peaks can overshoot and detection latency is not bounded. A hard-cap
   requirement is refused `hard_tree_rss_cap_unsupported`.
-- `hc` workers have operator authority; read-only and `isolated-worktree` are trusted-worker policy
-  intentions, not enforced sandboxes. Only run trusted workflows on acceptable hosts.
+- `hc` workers have operator authority; `read-only`, candidate `shared-checkout` and
+  `isolated-worktree` are trusted-worker policy intentions, not enforced sandboxes. Only run
+  trusted workflows on acceptable hosts.
 - Real `hc` smoke evidence uses `npm run test:v2:hc` with `HC_BIN` provisioned privately (see
   [`v2-hc-smoke.md`](v2-hc-smoke.md)); automatic tests never touch a real hc core or user home.

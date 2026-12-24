@@ -43,6 +43,7 @@ import { canonicalJson, canonicalJsonDigest } from "../../../src/v2/json.js";
 import { createTestWorkerPort } from "../../v2/fakes/worker.js";
 import { createFakeHcPort } from "../../v2/fakes/hc.js";
 import { createHcWorkerAdapter } from "../../../src/v2/adapters/hc.js";
+import { encodeFramedStructuredResult } from "../../../src/v2/adapters/result.js";
 import { legacyWritableWorkersFixture } from "../../v2/fixtures/writable-workers-legacy.js";
 
 const fixture = legacyWritableWorkersFixture;
@@ -108,11 +109,12 @@ function makeFixture(write: "read-only" | "shared-checkout" = "read-only"): Fixt
 }
 
 async function flushUntil(predicate: () => boolean | Promise<boolean>, label: string): Promise<void> {
-  for (let attempt = 0; attempt < 12_000; attempt += 1) {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
     if (await predicate()) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
   }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 async function waitTerminal(host: V2Host, runId: string) {
@@ -758,7 +760,7 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
   );
 
   it(
-    "W03 enables shared-checkout policy while omitted-call workflows remain readers and hc keeps shared writers closed",
+    "W03 enables shared-checkout policy while omitted-call workflows remain readers and hc launches only an admitted writer owner",
     async () => {
       const root = makeFixture("shared-checkout");
       const artifact = deriveArtifactForRuntime(fixture.completed.artifact, process.version);
@@ -813,12 +815,30 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         "",
       ].join("\n");
       const compiled = await validateWorkflowSource(source);
-      const closedRoot = makeFixture("shared-checkout");
+      const gitResolver = (projectRoot: string) => ({
+        ok: true as const,
+        identity: {
+          version: 1 as const,
+          kind: "git-worktree" as const,
+          key: projectRoot,
+          projectId: "1:1",
+          rootId: "1:1",
+          gitDir: `${projectRoot}/.git`,
+          gitDirId: "1:1",
+        },
+      });
+      const ownerRoot = makeFixture("shared-checkout");
       const launches: string[] = [];
-      const fake = createFakeHcPort();
-      const base = createHcWorkerAdapter({ port: fake, templates: [] });
-      const closedHost = await V2Host.open({
-        home: closedRoot.home,
+      const fake = createFakeHcPort({
+        templates: ["planner"],
+        successText: encodeFramedStructuredResult(JSON.stringify({ area: "auth" })),
+      });
+      const base = createHcWorkerAdapter({
+        port: fake,
+        templates: [{ name: "planner", description: "planner", command: "planner", error: null }],
+      });
+      const ownerHost = await V2Host.open({
+        home: ownerRoot.home,
         clock: { now: () => NOW },
         authenticate: () => undefined,
         adapters: {
@@ -832,22 +852,73 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         },
         artifactProvider: async () => cloneFixtureArtifact(compiled),
         workerPollMs: 1,
+        checkoutResolver: gitResolver,
       });
       try {
-        const admitted = await closedHost.admit({
-          requestId: "req-ww-w03-hc-closed",
+        const admitted = await ownerHost.admit({
+          requestId: "req-ww-w03-hc-owner",
           source,
-          cwd: closedRoot.project,
+          cwd: ownerRoot.project,
           input: { goal: "write request" },
         });
-        const state = await waitTerminal(closedHost, admitted.runId);
-        expect(state.status).toBe("suspended");
-        expect(state.suspensionReason).toContain("write_mode_unsupported");
-        expect(launches).toEqual([]);
-        const history = await closedHost.getHistory(admitted.runId);
-        expect(history?.entries).toEqual([]);
+        const state = await waitTerminal(ownerHost, admitted.runId);
+        expect(state.status).toBe("completed");
+        expect(launches).toEqual([`${admitted.runId}::0#1`]);
+        expect(fake.launches).toHaveLength(1);
+        expect(fake.launches[0]?.labels["argos/v2/mode"]).toBe("shared-checkout");
+        expect(fake.launches[0]?.cwd).toBe(ownerRoot.project);
+        const history = await ownerHost.getHistory(admitted.runId);
+        expect(history?.entries[0]?.workerWriteMode).toBe("shared-checkout");
+        expect(history?.workerAttempts[0]).toMatchObject({
+          workerWriteMode: "shared-checkout",
+          exclusiveCheckout: true,
+          cleanup: "done",
+          checkoutHeld: false,
+        });
+        expect(history?.workerAttempts[0]?.generation).toBeGreaterThan(0);
       } finally {
-        await closedHost.close();
+        await ownerHost.close();
+      }
+
+      const deniedRoot = makeFixture("read-only");
+      const deniedLaunches: string[] = [];
+      const deniedFake = createFakeHcPort({ templates: ["planner"] });
+      const deniedBase = createHcWorkerAdapter({
+        port: deniedFake,
+        templates: [{ name: "planner", description: "planner", command: "planner", error: null }],
+      });
+      const deniedHost = await V2Host.open({
+        home: deniedRoot.home,
+        clock: { now: () => NOW },
+        authenticate: () => undefined,
+        adapters: {
+          hc: {
+            ...deniedBase,
+            launch: async (request) => {
+              deniedLaunches.push(request.launchId);
+              return await deniedBase.launch(request);
+            },
+          },
+        },
+        artifactProvider: async () => cloneFixtureArtifact(compiled),
+        workerPollMs: 1,
+        checkoutResolver: gitResolver,
+      });
+      try {
+        const admitted = await deniedHost.admit({
+          requestId: "req-ww-w03-hc-denied",
+          source,
+          cwd: deniedRoot.project,
+          input: { goal: "write request" },
+        });
+        const state = await waitTerminal(deniedHost, admitted.runId);
+        expect(state.status).toBe("failed");
+        expect(state.failure?.code).toBe("policy_denied");
+        expect(deniedLaunches).toEqual([]);
+        expect(deniedFake.launches).toEqual([]);
+        expect((await deniedHost.getHistory(admitted.runId))?.entries).toEqual([]);
+      } finally {
+        await deniedHost.close();
       }
     },
     120_000,
