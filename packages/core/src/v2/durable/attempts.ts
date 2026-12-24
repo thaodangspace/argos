@@ -25,6 +25,10 @@ import type {
   V2WorkerAttemptState,
   V2WorkerCleanupState,
 } from "./documents.js";
+import {
+  copyCheckoutIdentity,
+  requestCheckoutIdentity,
+} from "./checkout.js";
 
 export function copyWorkerHandle(handle: WorkerHandle): WorkerHandle {
   return {
@@ -64,6 +68,13 @@ export function recordWorkerAttemptIntent(
   }
   const existing = findWorkerAttempt(history, request.launchId);
   if (existing !== undefined) return existing;
+  const checkout = requestCheckoutIdentity(request);
+  if (checkout === undefined) {
+    throw new ArgosV2Error(
+      "invalid_run_state",
+      "worker attempt intent is missing its versioned checkout identity",
+    );
+  }
   const labels: Record<string, string> = {};
   for (const key of Object.keys(request.labels).sort()) {
     const value = request.labels[key];
@@ -81,6 +92,7 @@ export function recordWorkerAttemptIntent(
     role: request.role,
     projectRoot: request.projectRoot,
     projectMatchedRoot: request.projectMatchedRoot,
+    checkout: copyCheckoutIdentity(checkout),
     workerWriteMode: request.workerWriteMode,
     exclusiveCheckout:
       request.exclusiveCheckout === true ||
@@ -273,6 +285,14 @@ export function workerAttemptRequestFromHistory(
     if (value !== undefined) labels[key] = value;
   }
   if (!isAgentWriteMode(attempt.workerWriteMode)) return null;
+  let checkout: ReturnType<typeof copyCheckoutIdentity> | undefined;
+  if (attempt.checkout !== undefined) {
+    try {
+      checkout = copyCheckoutIdentity(attempt.checkout);
+    } catch {
+      return null;
+    }
+  }
   const options =
     typeof run.submittedOptions === "object" && run.submittedOptions !== null && !Array.isArray(run.submittedOptions)
       ? (run.submittedOptions as Record<string, unknown>)
@@ -295,6 +315,7 @@ export function workerAttemptRequestFromHistory(
     schemaDigest: entry.schemaDigest ?? "",
     projectRoot: attempt.projectRoot,
     projectMatchedRoot: attempt.projectMatchedRoot,
+    ...(checkout === undefined ? {} : { checkout }),
     workerWriteMode: attempt.workerWriteMode as WorkerAttemptIdentity["workerWriteMode"],
     exclusiveCheckout:
       attempt.exclusiveCheckout === true ||

@@ -420,6 +420,50 @@ export interface SyncCommandResult {
 }
 
 /**
+ * Fixed environment for trusted host probes. Nothing is inherited from `process.env`, so a caller
+ * cannot smuggle Git routing/config overrides (`GIT_DIR`, `GIT_WORK_TREE`, global config, etc.)
+ * into the probe. `PATH` lists only system directories for the fixed absolute executable.
+ */
+export const SANITIZED_HOST_ENV: Readonly<Record<string, string>> = Object.freeze({
+  PATH: "/usr/bin:/bin",
+  HOME: "/nonexistent",
+  XDG_CONFIG_HOME: "/nonexistent",
+  LANG: "C",
+  LC_ALL: "C",
+  TZ: "UTC",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_ATTR_NOSYSTEM: "1",
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_TERMINAL_PROMPT: "0",
+});
+
+export interface SanitizedHostCommandOptions {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd?: string;
+  readonly timeoutMs: number;
+  readonly maxBuffer: number;
+}
+
+/**
+ * Run one bounded trusted host tool with a fixed sanitized environment and no shell. Only
+ * absolute fixed executables are passed by the platform caller; output and time are bounded.
+ */
+export function spawnSanitizedHostCommand(
+  options: SanitizedHostCommandOptions,
+): SyncCommandResult {
+  return spawnSyncCommand({
+    command: options.command,
+    args: options.args,
+    env: SANITIZED_HOST_ENV,
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    timeoutMs: options.timeoutMs,
+    maxBuffer: options.maxBuffer,
+  });
+}
+
+/**
  * Run one bounded asset-inspection or native-build helper synchronously without a shell. Used only
  * for trusted host assets (`otool`, `ldd`, the local C compiler for the native monitor addon).
  */

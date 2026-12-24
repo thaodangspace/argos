@@ -85,6 +85,7 @@ import type {
 } from "../../src/v2/durable/root.js";
 import type { ReplayConsumedEntry } from "../../src/v2/evaluator/bridge.js";
 import { createFakeHcPort } from "./fakes/hc.js";
+import type { CheckoutResolution } from "../../src/v2/platform/checkout.js";
 
 const fixture = legacyWritableWorkersFixture;
 const ROOT_SCHEMA = fixture.operations.root.schema as unknown as SchemaDescriptor;
@@ -1041,6 +1042,21 @@ function phase2ArtifactProvider(): () => Promise<ReturnType<typeof createArtifac
     });
 }
 
+function phase2GitCheckoutResolver(projectRoot: string): CheckoutResolution {
+  return {
+    ok: true,
+    identity: {
+      version: 1,
+      kind: "git-worktree",
+      key: projectRoot,
+      projectId: "1:1",
+      rootId: "1:1",
+      gitDir: `${projectRoot}/.git`,
+      gitDirId: "1:1",
+    },
+  };
+}
+
 async function openPhase2Host(
   fixture: Phase2Fixture,
   evaluator: V2WorkflowEvaluator,
@@ -1054,6 +1070,7 @@ async function openPhase2Host(
     artifactProvider: phase2ArtifactProvider(),
     workflowEvaluator: evaluator,
     workerPollMs: 1,
+    checkoutResolver: phase2GitCheckoutResolver,
   });
 }
 

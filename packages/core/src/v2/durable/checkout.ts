@@ -1,0 +1,155 @@
+/**
+ * Private checkout-record helpers shared by the durable history, attempt driver and host.
+ *
+ * Versioned identity snapshots are bound to runs and worker attempts, compared for dispatch
+ * revalidation, and mapped conservatively when upgrading legacy live owners that predate the
+ * snapshot fields. Legacy mapping never mutates old history bytes; an owner that cannot be
+ * mapped keeps its old key defensively and raises a home-wide writer barrier until it drains.
+ */
+
+import { realpathSync, statSync } from "node:fs";
+
+import { ArgosV2Error } from "../errors.js";
+import {
+  CHECKOUT_IDENTITY_VERSION,
+  checkoutIdentityError,
+  checkoutMatchesProjectRoot,
+  copyCheckoutIdentity,
+  isCheckoutIdentitySnapshot,
+  type CheckoutIdentitySnapshot,
+  type CheckoutResolution,
+  type CheckoutResolver,
+} from "../platform/checkout.js";
+import type { V2WorkerAttemptState } from "./documents.js";
+
+export {
+  CHECKOUT_IDENTITY_VERSION,
+  checkoutIdentityError,
+  checkoutMatchesProjectRoot,
+  copyCheckoutIdentity,
+  isCheckoutIdentitySnapshot,
+  type CheckoutIdentitySnapshot,
+  type CheckoutResolution,
+  type CheckoutResolver,
+};
+
+/** Validate a stored checkout snapshot, failing closed with a stable run-state error. */
+export function requireCheckoutIdentity(
+  value: unknown,
+  label: string,
+): CheckoutIdentitySnapshot {
+  const issue = checkoutIdentityError(value, label);
+  if (issue !== null) {
+    throw new ArgosV2Error("invalid_run_state", `stored ${issue}`);
+  }
+  return copyCheckoutIdentity(value as CheckoutIdentitySnapshot);
+}
+
+export function sameCheckoutIdentity(
+  left: CheckoutIdentitySnapshot,
+  right: CheckoutIdentitySnapshot,
+): boolean {
+  return (
+    left.version === right.version &&
+    left.kind === right.kind &&
+    left.key === right.key &&
+    left.projectId === right.projectId &&
+    left.rootId === right.rootId &&
+    left.gitDir === right.gitDir &&
+    left.gitDirId === right.gitDirId
+  );
+}
+
+type CheckoutCarrier = { readonly checkout?: unknown };
+
+/**
+ * Read and validate the private checkout snapshot carried by an in-process worker attempt
+ * request. Adapters never need this field; it stays a private daemon/durable record.
+ */
+export function requestCheckoutIdentity(request: unknown): CheckoutIdentitySnapshot | undefined {
+  if (typeof request !== "object" || request === null) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(request, "checkout")) return undefined;
+  const raw = (request as CheckoutCarrier).checkout;
+  if (raw === undefined) return undefined;
+  return requireCheckoutIdentity(raw, "worker attempt checkout identity");
+}
+
+export function attachCheckoutIdentity<T extends object>(
+  request: T,
+  identity: CheckoutIdentitySnapshot,
+): T & { readonly checkout: CheckoutIdentitySnapshot } {
+  return { ...request, checkout: copyCheckoutIdentity(identity) };
+}
+
+/** Whether an attempt without a versioned snapshot may still have a live historical worker. */
+export function legacyAttemptPossiblyLive(attempt: V2WorkerAttemptState): boolean {
+  if (attempt.checkout !== undefined) return false;
+  if (attempt.cleanup === "done") return false;
+  if (!attempt.crossed && attempt.handle === null) return false;
+  return true;
+}
+
+export type LegacyOwnerMapping =
+  | { readonly kind: "verified"; readonly key: string }
+  | { readonly kind: "unmappable"; readonly fallbackKey: string; readonly reason: string };
+
+function canonicalDirectory(path: string): boolean {
+  try {
+    if (realpathSync(path) !== path) return false;
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Map one legacy live owner's old project key to the canonical checkout key only when the old
+ * canonical project path still resolves to an identity containing it. Anything uncertain keeps
+ * the old key for occupancy and asks the caller to raise the home-wide writer barrier.
+ */
+export function mapLegacyCheckoutOwner(
+  attempt: Pick<V2WorkerAttemptState, "projectRoot" | "workerWriteMode">,
+  resolver: CheckoutResolver,
+): LegacyOwnerMapping {
+  const fallbackKey = attempt.projectRoot;
+  if (!canonicalDirectory(attempt.projectRoot)) {
+    return { kind: "unmappable", fallbackKey, reason: "legacy project path is no longer canonical" };
+  }
+  let resolution: CheckoutResolution;
+  try {
+    resolution = resolver(attempt.projectRoot);
+  } catch {
+    return { kind: "unmappable", fallbackKey, reason: "legacy checkout resolver failed" };
+  }
+  if (!resolution.ok) {
+    return { kind: "unmappable", fallbackKey, reason: resolution.code };
+  }
+  if (checkoutIdentityError(resolution.identity, "legacy checkout identity") !== null) {
+    return { kind: "unmappable", fallbackKey, reason: "legacy checkout identity is invalid" };
+  }
+  if (!checkoutMatchesProjectRoot(resolution.identity, attempt.projectRoot)) {
+    return { kind: "unmappable", fallbackKey, reason: "legacy checkout identity does not contain its project" };
+  }
+  if (resolution.identity.kind === "non-git" && attempt.workerWriteMode !== "read-only") {
+    return {
+      kind: "unmappable",
+      fallbackKey,
+      reason: "legacy non-Git writer cannot be mapped to a Git worktree",
+    };
+  }
+  return { kind: "verified", key: resolution.identity.key };
+}
+
+export function checkoutKeyOfAttempt(
+  attempt: Pick<V2WorkerAttemptState, "checkout" | "projectRoot">,
+): string {
+  if (attempt.checkout === undefined) return attempt.projectRoot;
+  const identity = requireCheckoutIdentity(attempt.checkout, "worker attempt checkout identity");
+  if (!checkoutMatchesProjectRoot(identity, attempt.projectRoot)) {
+    throw new ArgosV2Error(
+      "invalid_run_state",
+      "worker attempt checkout identity does not match its project root",
+    );
+  }
+  return identity.key;
+}

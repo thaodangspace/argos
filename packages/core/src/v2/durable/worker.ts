@@ -63,9 +63,15 @@ import {
 import { checkReplayCapacity } from "./budgets.js";
 import {
   acquireAttemptCheckout,
+  homeWriterBarrierActive,
   releaseAttemptCheckout,
   releaseConfirmedAttemptResources,
 } from "./parallel.js";
+import {
+  copyCheckoutIdentity,
+  requestCheckoutIdentity,
+  sameCheckoutIdentity,
+} from "./checkout.js";
 
 export const WORKER_POLL_MS_DEFAULT = 50;
 export const WORKER_MAX_LAUNCH_INVOCATIONS = 3;
@@ -210,6 +216,12 @@ function identityMatches(request: WorkerAttemptIdentity, attempt: V2WorkerAttemp
     attempt.name !== request.name
   ) {
     return false;
+  }
+  if (attempt.checkout !== undefined) {
+    const requestCheckout = requestCheckoutIdentity(request);
+    if (requestCheckout === undefined || !sameCheckoutIdentity(attempt.checkout, requestCheckout)) {
+      return false;
+    }
   }
   const leftKeys = Object.keys(attempt.labels).sort();
   const rightKeys = Object.keys(request.labels).sort();
@@ -421,10 +433,49 @@ export async function commitWorkerAttemptCrossed(
       };
       return;
     }
+    const requestCheckout = requestCheckoutIdentity(request);
+    if (requestCheckout === undefined) {
+      outcome = {
+        kind: "fatal",
+        failure: failure("invalid_run_state", "worker attempt checkout identity is missing before launch crossing"),
+      };
+      return;
+    }
+    if (attempt.checkout !== undefined && !sameCheckoutIdentity(attempt.checkout, requestCheckout)) {
+      outcome = {
+        kind: "fatal",
+        failure: failure("invalid_run_state", "frozen worker attempt checkout identity changed before launch crossing"),
+      };
+      return;
+    }
+    if (request.workerWriteMode !== "read-only") {
+      if (requestCheckout.kind !== "git-worktree") {
+        outcome = {
+          kind: "fatal",
+          failure: failure(
+            "write_mode_unsupported",
+            "shared-checkout requires a verified Git worktree",
+          ),
+        };
+        return;
+      }
+      if (await homeWriterBarrierActive(tx)) {
+        outcome = {
+          kind: "fatal",
+          failure: failure(
+            "write_mode_unsupported",
+            "checkout writer activation is barred while unresolved legacy checkout owners remain",
+          ),
+        };
+        return;
+      }
+    }
     const priorPhase = attempt.phase;
     const priorCrossed = attempt.crossed;
     const priorRoutingDigest = attempt.routingDigest;
     const priorUpdatedAt = attempt.updatedAt;
+    const priorCheckout = attempt.checkout;
+    attempt.checkout = copyCheckoutIdentity(requestCheckout);
     attempt.routingDigest = routingDigest;
     markWorkerAttemptIssued(history, request.launchId, now);
     const capacityError = checkCapacity(history, limits, false);
@@ -433,6 +484,8 @@ export async function commitWorkerAttemptCrossed(
       attempt.crossed = priorCrossed;
       attempt.routingDigest = priorRoutingDigest;
       attempt.updatedAt = priorUpdatedAt;
+      if (priorCheckout === undefined) delete attempt.checkout;
+      else attempt.checkout = priorCheckout;
       outcome = { kind: "fatal", failure: failure(capacityError.code, capacityError.message) };
       return;
     }
@@ -442,6 +495,8 @@ export async function commitWorkerAttemptCrossed(
       attempt.crossed = priorCrossed;
       attempt.routingDigest = priorRoutingDigest;
       attempt.updatedAt = priorUpdatedAt;
+      if (priorCheckout === undefined) delete attempt.checkout;
+      else attempt.checkout = priorCheckout;
       outcome = { kind: "blocked" };
       return;
     }

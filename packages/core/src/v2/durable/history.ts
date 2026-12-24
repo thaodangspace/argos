@@ -28,6 +28,12 @@ import {
 } from "../contracts.js";
 import { ArgosV2Error, isV2ErrorCode } from "../errors.js";
 import {
+  checkoutIdentityError,
+  checkoutMatchesProjectRoot,
+  copyCheckoutIdentity,
+  type CheckoutIdentitySnapshot,
+} from "../platform/checkout.js";
+import {
   canonicalJson,
   canonicalJsonByteLength,
   canonicalJsonDigest,
@@ -550,6 +556,17 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
   if (!projectRoot.startsWith("/")) invalid(`${label}.projectRoot is invalid`);
   const projectMatchedRoot = requireString(raw["projectMatchedRoot"], `${label}.projectMatchedRoot`, 1_024);
   if (!projectMatchedRoot.startsWith("/")) invalid(`${label}.projectMatchedRoot is invalid`);
+  const checkoutRaw = raw["checkout"];
+  let checkout: CheckoutIdentitySnapshot | undefined;
+  if (checkoutRaw !== undefined) {
+    const issue = checkoutIdentityError(checkoutRaw, `${label}.checkout`);
+    if (issue !== null) invalid(issue);
+    const identity = copyCheckoutIdentity(checkoutRaw as CheckoutIdentitySnapshot);
+    if (!checkoutMatchesProjectRoot(identity, projectRoot)) {
+      invalid(`${label}.checkout does not match its project root`);
+    }
+    checkout = identity;
+  }
   const workerWriteMode = raw["workerWriteMode"];
   if (!isAgentWriteMode(workerWriteMode)) {
     invalid(`${label}.workerWriteMode is invalid`);
@@ -606,6 +623,7 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     role,
     projectRoot,
     projectMatchedRoot,
+    ...(checkout === undefined ? {} : { checkout }),
     workerWriteMode,
     exclusiveCheckout: exclusiveCheckoutRaw,
     checkoutHeld: checkoutHeldRaw,

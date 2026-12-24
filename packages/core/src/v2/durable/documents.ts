@@ -14,6 +14,7 @@ import { defineDoc, defineDocFamily, defineTask, type SignalKey } from "@earendi
 
 import type { Failure, OperationKind, RunStatus } from "../contracts.js";
 import type { PolicySnapshotValue, WorkerWriteMode } from "../policy.js";
+import type { CheckoutIdentitySnapshot } from "../platform/checkout.js";
 import type { WorkerHandle } from "../adapters/port.js";
 
 export const V2_RUN_DOC_KIND = "argos.v2.run";
@@ -45,6 +46,8 @@ export type RunDocumentValue = {
   homeIdentity: string;
   projectRoot: string;
   projectMatchedRoot: string;
+  /** Versioned private checkout identity snapshot; absent only on legacy pre-Phase-3 runs. */
+  checkout?: CheckoutIdentitySnapshot;
   input: JsonValue;
   submittedOptions: JsonValue;
   policy: PolicySnapshotValue;
@@ -111,9 +114,10 @@ export function emptyRunDocSeed(): RunDocumentValue {
 
 export const RunDocumentFamily = defineDocFamily<RunDocumentValue, RunDocumentValue>({
   kind: V2_RUN_DOC_KIND,
-  version: 1,
+  version: 2,
   family: true,
   scope: "session",
+  migrate: (value) => value as RunDocumentValue,
   initial: (seed) => ({
     runId: seed.runId,
     rootTaskId: seed.rootTaskId,
@@ -127,6 +131,7 @@ export const RunDocumentFamily = defineDocFamily<RunDocumentValue, RunDocumentVa
     homeIdentity: seed.homeIdentity,
     projectRoot: seed.projectRoot,
     projectMatchedRoot: seed.projectMatchedRoot,
+    ...(seed.checkout === undefined ? {} : { checkout: { ...seed.checkout } }),
     input: seed.input,
     submittedOptions: seed.submittedOptions,
     policy: clonePolicySnapshot(seed.policy),
@@ -312,6 +317,8 @@ export type V2WorkerAttemptState = {
   role: string;
   projectRoot: string;
   projectMatchedRoot: string;
+  /** Versioned private checkout identity snapshot; absent only on legacy pre-Phase-3 attempts. */
+  checkout?: CheckoutIdentitySnapshot;
   workerWriteMode: string;
   /** Frozen access classification: unsafe/shared checkout workers run exclusively home-wide. */
   exclusiveCheckout: boolean;
@@ -463,6 +470,7 @@ function cloneWorkerAttempt(attempt: V2WorkerAttemptState): V2WorkerAttemptState
     role: attempt.role,
     projectRoot: attempt.projectRoot,
     projectMatchedRoot: attempt.projectMatchedRoot,
+    ...(attempt.checkout === undefined ? {} : { checkout: { ...attempt.checkout } }),
     workerWriteMode: attempt.workerWriteMode,
     exclusiveCheckout: attempt.exclusiveCheckout,
     checkoutHeld: attempt.checkoutHeld,
@@ -524,9 +532,10 @@ export const HistoryDocumentFamily = defineDocFamily<
   V2HistoryDocumentValue
 >({
   kind: V2_HISTORY_DOC_KIND,
-  version: 1,
+  version: 2,
   family: true,
   scope: "session",
+  migrate: (value) => value as V2HistoryDocumentValue,
   initial: (seed) => cloneHistory(seed),
   checkpointWhen: () => true,
 });
@@ -663,19 +672,65 @@ export const GateReceiptDocumentFamily = defineDocFamily<
 
 // ------------------------------------------------------------------ shared home worker capacity
 
+export type CapacityWriterBarrier = {
+  readonly version: 1;
+  /** Legacy live launch IDs whose checkout mapping could not be proved at startup. */
+  readonly launches: string[];
+  readonly reason: string;
+};
+
+export const CAPACITY_DOC_VERSION = 2 as const;
+
 export type CapacityDocumentValue = {
+  version: typeof CAPACITY_DOC_VERSION;
   activeWorkers: number;
-  /** Active worker leases per canonical project checkout. */
+  /** Active worker leases per canonical checkout key (Git worktree top or legacy non-Git root). */
   checkoutWorkers: Record<string, number>;
-  /** The one launch ID currently holding a checkout exclusively, per canonical project root. */
+  /** The one launch ID currently holding a checkout exclusively, per canonical checkout key. */
   exclusiveCheckouts: Record<string, string>;
+  /** Held launch ID to canonical checkout key, including conservatively mapped legacy owners. */
+  checkoutOwners: Record<string, string>;
+  /** Home-wide writer activation barrier while unmappable legacy owners remain. */
+  writerBarrier: CapacityWriterBarrier | null;
 };
 
 export const CapacityDoc = defineDoc<CapacityDocumentValue>({
   kind: V2_CAPACITY_DOC_KIND,
-  version: 1,
+  version: 2,
   scope: "session",
-  initial: () => ({ activeWorkers: 0, checkoutWorkers: {}, exclusiveCheckouts: {} }),
+  initial: () => ({
+    version: CAPACITY_DOC_VERSION,
+    activeWorkers: 0,
+    checkoutWorkers: {},
+    exclusiveCheckouts: {},
+    checkoutOwners: {},
+    writerBarrier: null,
+  }),
+  migrate: (value, fromVersion) => {
+    if (fromVersion >= 2) return value as CapacityDocumentValue;
+    const raw = value as unknown as Partial<CapacityDocumentValue>;
+    const checkoutOwners: Record<string, string> = {};
+    if (typeof raw.checkoutOwners === "object" && raw.checkoutOwners !== null && !Array.isArray(raw.checkoutOwners)) {
+      for (const key of Object.keys(raw.checkoutOwners).sort()) {
+        const entry = raw.checkoutOwners[key];
+        if (typeof entry === "string" && entry.length > 0) checkoutOwners[key] = entry;
+      }
+    }
+    return {
+      version: CAPACITY_DOC_VERSION,
+      activeWorkers: typeof raw.activeWorkers === "number" && Number.isInteger(raw.activeWorkers) && raw.activeWorkers >= 0 ? raw.activeWorkers : 0,
+      checkoutWorkers:
+        typeof raw.checkoutWorkers === "object" && raw.checkoutWorkers !== null && !Array.isArray(raw.checkoutWorkers)
+          ? { ...(raw.checkoutWorkers as Record<string, number>) }
+          : {},
+      exclusiveCheckouts:
+        typeof raw.exclusiveCheckouts === "object" && raw.exclusiveCheckouts !== null && !Array.isArray(raw.exclusiveCheckouts)
+          ? { ...(raw.exclusiveCheckouts as Record<string, string>) }
+          : {},
+      checkoutOwners,
+      writerBarrier: null,
+    };
+  },
   checkpointWhen: () => true,
 });
 

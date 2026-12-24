@@ -109,9 +109,26 @@ import {
 import { workerAttemptRequestFromHistory } from "./attempts.js";
 import { reconcileCancelledRun, RunLaunchFence } from "./cancel.js";
 import {
+  capacityWriterBarrierActive,
   releaseTerminalActiveWorkers,
   setHomeCapacityState,
 } from "./parallel.js";
+import {
+  checkoutIdentityError,
+  checkoutMatchesProjectRoot,
+  legacyAttemptPossiblyLive,
+  mapLegacyCheckoutOwner,
+  requestCheckoutIdentity,
+  requireCheckoutIdentity,
+  sameCheckoutIdentity,
+  copyCheckoutIdentity,
+  type CheckoutIdentitySnapshot,
+  type CheckoutResolver,
+} from "./checkout.js";
+import {
+  resolveCheckoutIdentity,
+  type CheckoutResolution,
+} from "../platform/checkout.js";
 import {
   checkSchemaValue,
   copyHistoryDocument,
@@ -174,6 +191,7 @@ import {
 } from "./artifacts.js";
 import {
   ArtifactDocumentFamily,
+  CapacityDoc,
   EventsDocumentFamily,
   GateDocumentFamily,
   GateReceiptDocumentFamily,
@@ -251,6 +269,11 @@ export interface V2HostOptions {
   readonly onWorkChanged?: () => void;
   /** Poll interval for Phase 10 worker status checks; default `WORKER_POLL_MS_DEFAULT`. */
   readonly workerPollMs?: number;
+  /**
+   * Internal test-only seam for deterministic in-process checkout resolution. The production
+   * daemon never sets this; it uses the trusted platform Git/worktree resolver.
+   */
+  readonly checkoutResolver?: CheckoutResolver;
 }
 
 export interface AdmissionTaskCount {
@@ -421,6 +444,8 @@ export class V2Host {
   readonly #fence = new RunLaunchFence();
   readonly #inflightLaunches = new Map<string, Map<string, Promise<WorkerLaunchResult>>>();
   readonly #workerPollMs: number;
+  readonly #checkoutResolver: CheckoutResolver;
+  #writerBarrierActive = false;
   #workChangedListener: (() => void) | undefined;
   readonly #workSubscribers = new Set<() => void>();
   #closed = false;
@@ -443,6 +468,7 @@ export class V2Host {
     engineVersions: ArtifactVersions;
     onWorkChanged?: () => void;
     workerPollMs?: number;
+    checkoutResolver: CheckoutResolver;
   }) {
     this.#harness = init.harness;
     this.#context = init.context;
@@ -461,6 +487,7 @@ export class V2Host {
     this.#engineVersions = init.engineVersions;
     this.#workChangedListener = init.onWorkChanged;
     this.#workerPollMs = init.workerPollMs ?? WORKER_POLL_MS_DEFAULT;
+    this.#checkoutResolver = init.checkoutResolver;
   }
 
   static async open(options: V2HostOptions): Promise<V2Host> {
@@ -606,12 +633,16 @@ export class V2Host {
       engineVersions,
       ...(options.onWorkChanged === undefined ? {} : { onWorkChanged: options.onWorkChanged }),
       ...(options.workerPollMs === undefined ? {} : { workerPollMs: options.workerPollMs }),
+      checkoutResolver:
+        options.checkoutResolver ??
+        ((projectRoot: string) => resolveCheckoutIdentity(projectRoot)),
     });
     hostRef = host;
     if (workflowMode) {
       try {
         await host.#ensureHomeCapacity();
         await host.#reconcileRecoveredAttempts();
+        await host.#refreshWriterBarrier();
       } catch (error) {
         try {
           await host.close();
@@ -639,12 +670,69 @@ export class V2Host {
     }
   }
 
+  #checkoutForProject(
+    projectRoot: string,
+  ): { readonly ok: true; readonly identity: CheckoutIdentitySnapshot } | Extract<CheckoutResolution, { readonly ok: false }> {
+    let resolution: CheckoutResolution;
+    try {
+      resolution = this.#checkoutResolver(projectRoot);
+    } catch {
+      resolution = {
+        ok: false,
+        code: "ambiguous_lookup",
+        message: "the checkout identity could not be determined unambiguously",
+      };
+    }
+    if (!resolution.ok) return resolution;
+    const issue = checkoutIdentityError(resolution.identity, "resolved checkout identity");
+    if (issue !== null) {
+      return {
+        ok: false,
+        code: "ambiguous_lookup",
+        message: "the resolved checkout identity is invalid",
+      };
+    }
+    if (!checkoutMatchesProjectRoot(resolution.identity, projectRoot)) {
+      return {
+        ok: false,
+        code: "ambiguous_lookup",
+        message: "the resolved checkout identity does not match the project",
+      };
+    }
+    return { ok: true, identity: copyCheckoutIdentity(resolution.identity) };
+  }
+
+  #requireAdmissionCheckout(projectRoot: string): CheckoutIdentitySnapshot {
+    const checked = this.#checkoutForProject(projectRoot);
+    if (!checked.ok) {
+      throw new ArgosV2Error(
+        "project_not_allowed",
+        `the project checkout identity could not be verified (${checked.code})`,
+      );
+    }
+    return checked.identity;
+  }
+
+  async #homeWriterBarrier(): Promise<boolean> {
+    const doc = await this.#harness.snapshot(CapacityDoc, this.#context);
+    if (doc === undefined) return false;
+    return capacityWriterBarrierActive(doc);
+  }
+
+  async #refreshWriterBarrier(): Promise<void> {
+    this.#writerBarrierActive = await this.#homeWriterBarrier();
+  }
+
   /**
    * Rebuild the shared home worker/checkout capacity from the authoritative per-run histories in
    * one serialized transaction. Every indexed history must be readable and valid (fail closed,
-   * never silently dropping a live reservation), and the rebuild cannot race a dispatch commit.
+   * never silently dropping a live reservation). Legacy live owners without a versioned checkout
+   * snapshot are mapped conservatively; unprovable mappings keep their old key and raise a
+   * home-wide writer barrier until the owning attempts drain/reconcile. Contradictory owners fail
+   * the startup closed.
    */
   async #ensureHomeCapacity(): Promise<void> {
+    let nextBarrierActive = false;
     try {
       await this.#harness.commit(async (tx: Tx) => {
         const index = (await tx.doc(RunsIndexDoc)) as unknown as { readonly ids: unknown[] };
@@ -652,6 +740,35 @@ export class V2Host {
         let active = 0;
         const checkoutWorkers: Record<string, number> = {};
         const exclusiveCheckouts: Record<string, string> = {};
+        const checkoutOwners: Record<string, string> = {};
+        const barrierLaunches = new Set<string>();
+        const addOwner = (key: string, launchId: string, exclusive: boolean): void => {
+          if (Object.prototype.hasOwnProperty.call(checkoutOwners, launchId)) {
+            throw new ArgosV2Error(
+              "invalid_run_state",
+              "home capacity rebuild found a duplicate checkout owner",
+            );
+          }
+          const workers = checkoutWorkers[key] ?? 0;
+          const holder = exclusiveCheckouts[key];
+          if (holder !== undefined) {
+            throw new ArgosV2Error(
+              "invalid_run_state",
+              "home capacity rebuild found conflicting exclusive checkout holders",
+            );
+          }
+          if (exclusive) {
+            if (workers > 0) {
+              throw new ArgosV2Error(
+                "invalid_run_state",
+                "home capacity rebuild found an exclusive checkout holder with active readers",
+              );
+            }
+            exclusiveCheckouts[key] = launchId;
+          }
+          checkoutWorkers[key] = workers + 1;
+          checkoutOwners[launchId] = key;
+        };
         for (const runId of ids) {
           const raw = await tx.doc(HistoryDocumentFamily, runId, emptyHistoryDocSeed(runId));
           let history;
@@ -666,27 +783,49 @@ export class V2Host {
           }
           active += history.reservations.activeWorkers;
           for (const attempt of history.workerAttempts) {
-            if (!attempt.checkoutHeld) continue;
-            const root = attempt.projectRoot;
-            checkoutWorkers[root] = (checkoutWorkers[root] ?? 0) + 1;
-            if (attempt.exclusiveCheckout) {
-              const holder = exclusiveCheckouts[root];
-              if (holder !== undefined && holder !== attempt.launchId) {
-                throw new ArgosV2Error(
-                  "invalid_run_state",
-                  "home capacity rebuild found two conflicting exclusive checkout holders",
-                );
-              }
-              exclusiveCheckouts[root] = attempt.launchId;
+            if (attempt.checkoutHeld && (attempt.cleanup === "done" || attempt.phase === "abandoned")) {
+              throw new ArgosV2Error(
+                "invalid_run_state",
+                "home capacity rebuild found a stopped attempt still claiming its checkout",
+              );
+            }
+            if (attempt.checkout !== undefined) {
+              if (!attempt.checkoutHeld) continue;
+              addOwner(attempt.checkout.key, attempt.launchId, attempt.exclusiveCheckout);
+              continue;
+            }
+            if (!legacyAttemptPossiblyLive(attempt)) continue;
+            if (!attempt.checkoutHeld) {
+              barrierLaunches.add(attempt.launchId);
+              continue;
+            }
+            const mapping = mapLegacyCheckoutOwner(attempt, this.#checkoutResolver);
+            if (mapping.kind === "verified") {
+              addOwner(mapping.key, attempt.launchId, attempt.exclusiveCheckout);
+            } else {
+              barrierLaunches.add(attempt.launchId);
+              addOwner(mapping.fallbackKey, attempt.launchId, attempt.exclusiveCheckout);
             }
           }
         }
+        const writerBarrier =
+          barrierLaunches.size === 0
+            ? null
+            : {
+                version: 1 as const,
+                launches: [...barrierLaunches].sort(),
+                reason: "unverified legacy checkout owners remain",
+              };
         await setHomeCapacityState(tx, {
           activeWorkers: active,
           checkoutWorkers,
           exclusiveCheckouts,
+          checkoutOwners,
+          writerBarrier,
         });
+        nextBarrierActive = writerBarrier !== null;
       }, this.#context);
+      this.#writerBarrierActive = nextBarrierActive;
     } catch (error) {
       if (error instanceof ArgosV2Error) throw error;
       throw new ArgosV2Error("invalid_run_state", "home capacity rebuild failed", { cause: error });
@@ -884,6 +1023,7 @@ export class V2Host {
     const homeIdentity = this.#home.identity;
     const initialPolicy: V2PolicyValue = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
     const initialProject = authorizeAdmissionProject(initialPolicy, request.cwd);
+    const initialCheckout = this.#requireAdmissionCheckout(initialProject.projectRoot);
     const prepared = prepareAdmissionRequest({
       request,
       project: initialProject,
@@ -927,6 +1067,13 @@ export class V2Host {
           throw new ArgosV2Error(
             "project_not_allowed",
             "the canonical project identity changed during admission",
+          );
+        }
+        const currentCheckout = this.#requireAdmissionCheckout(currentProject.projectRoot);
+        if (!sameCheckoutIdentity(currentCheckout, initialCheckout)) {
+          throw new ArgosV2Error(
+            "project_not_allowed",
+            "the checkout identity changed during admission",
           );
         }
 
@@ -1018,6 +1165,7 @@ export class V2Host {
         runDoc.homeIdentity = homeIdentity;
         runDoc.projectRoot = currentProject.projectRoot;
         runDoc.projectMatchedRoot = currentProject.matchedRoot;
+        runDoc.checkout = copyCheckoutIdentity(currentCheckout);
         runDoc.input = currentInput as unknown as RunDocumentValue["input"];
         runDoc.submittedOptions = prepared.submittedOptions as unknown as RunDocumentValue["submittedOptions"];
         runDoc.policy = policySnapshot;
@@ -1113,6 +1261,17 @@ export class V2Host {
     const frozenLimits = validatePolicyLimits(snapshot.limits);
     const policy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
     const project = authorizeFrozenProject(policy, run.projectRoot);
+    const storedCheckout = run.checkout === undefined ? undefined : requireCheckoutIdentity(run.checkout, "run checkout identity");
+    const currentCheckout = this.#checkoutForProject(project.projectRoot);
+    if (!currentCheckout.ok) {
+      throw new ArgosV2Error(
+        "project_not_allowed",
+        `the project checkout identity could not be verified (${currentCheckout.code})`,
+      );
+    }
+    if (storedCheckout !== undefined && !sameCheckoutIdentity(storedCheckout, currentCheckout.identity)) {
+      throw new ArgosV2Error("project_not_allowed", "the checkout identity changed");
+    }
     const currentGrant = requireRoleGrant(policy, role, { allowedExecutors: this.#policyExecutors });
     if (currentGrant.executor !== frozenGrant.executor || currentGrant.target !== frozenGrant.target) {
       throw new ArgosV2Error(
@@ -1188,6 +1347,7 @@ export class V2Host {
     this.#assertOpen();
     await this.#ensureHomeCapacity();
     await this.#reconcileRecoveredAttempts();
+    await this.#refreshWriterBarrier();
     this.#harness.resume();
     this.notifyWorkChanged();
   }
@@ -1222,6 +1382,26 @@ export class V2Host {
           code: "version_incompatible",
         },
       };
+    }
+    let runCheckout: CheckoutIdentitySnapshot | undefined;
+    if (run.checkout !== undefined) {
+      try {
+        runCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
+      } catch {
+        return {
+          ok: false,
+          fatal: { code: "invalid_run_state", message: "the stored run checkout identity is invalid" },
+        };
+      }
+      if (!checkoutMatchesProjectRoot(runCheckout, run.projectRoot)) {
+        return {
+          ok: false,
+          fatal: {
+            code: "invalid_run_state",
+            message: "the stored run checkout identity does not match the project root",
+          },
+        };
+      }
     }
     const snapshot = run.policy as PolicySnapshotValue;
     let frozenLimits: V2PolicyLimits;
@@ -1310,6 +1490,29 @@ export class V2Host {
         suspend: { reason: `${decision.code}: ${message}`, code: decision.code },
       };
     };
+    const writerRefusal = (mode: string): V2DispatchCheckResult | null => {
+      if (mode === "read-only") return null;
+      if (runCheckout !== undefined && runCheckout.kind !== "git-worktree") {
+        return {
+          ok: false,
+          suspend: {
+            reason: "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+            code: "write_mode_unsupported",
+          },
+        };
+      }
+      if (this.#writerBarrierActive) {
+        return {
+          ok: false,
+          suspend: {
+            reason:
+              "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+            code: "write_mode_unsupported",
+          },
+        };
+      }
+      return null;
+    };
     let sharedCap = effectiveLimits.maxConcurrentWorkersPerRun;
     let anyExclusive = false;
     for (const entry of history.entries) {
@@ -1342,6 +1545,8 @@ export class V2Host {
           },
         };
       }
+      const entryWriterRefusal = writerRefusal(entryAccess.workerWriteMode);
+      if (entryWriterRefusal !== null) return entryWriterRefusal;
       sharedCap = Math.min(sharedCap, entryAccess.maxConcurrentWorkers);
       if (entryAccess.exclusiveCheckout || entry.exclusiveCheckout) anyExclusive = true;
     }
@@ -1513,6 +1718,8 @@ export class V2Host {
         return accessRefusal(access, true);
       }
       const workerWriteMode = access.workerWriteMode;
+      const commandWriterRefusal = writerRefusal(workerWriteMode);
+      if (commandWriterRefusal !== null) return commandWriterRefusal;
       if (isWorkerAttemptAdapter(port)) {
         const commandKey = operationKey(command);
         const launchId = `${commandKey}#1`;
@@ -1783,7 +1990,53 @@ export class V2Host {
         "policy_denied",
       );
     }
-    const launchRequest: WorkerLaunchRequest = {
+    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
+    if (run.checkout !== undefined) {
+      try {
+        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
+      } catch {
+        return fatal(silentFailure("invalid_run_state", "the stored run checkout identity is invalid"));
+      }
+      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
+        return fatal(
+          silentFailure(
+            "invalid_run_state",
+            "the stored run checkout identity does not match the project root",
+          ),
+        );
+      }
+    }
+    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
+    if (!resolvedCheckout.ok) {
+      return suspend(
+        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
+        "project_not_allowed",
+      );
+    }
+    if (
+      frozenRunCheckout !== undefined &&
+      !sameCheckoutIdentity(frozenRunCheckout, resolvedCheckout.identity)
+    ) {
+      return suspend(
+        "project_not_allowed: the checkout identity changed before launch",
+        "project_not_allowed",
+      );
+    }
+    if (workerWriteMode !== "read-only") {
+      if (resolvedCheckout.identity.kind !== "git-worktree") {
+        return suspend(
+          "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+          "write_mode_unsupported",
+        );
+      }
+      if (await this.#homeWriterBarrier()) {
+        return suspend(
+          "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+          "write_mode_unsupported",
+        );
+      }
+    }
+    const launchRequest: WorkerLaunchRequest & { readonly checkout: CheckoutIdentitySnapshot } = {
       runId: history.runId,
       operationKey: entry.key,
       invocationId: entry.invocationId,
@@ -1801,6 +2054,7 @@ export class V2Host {
       schemaDigest: entry.schemaDigest,
       projectRoot: project.projectRoot,
       projectMatchedRoot: project.matchedRoot,
+      checkout: copyCheckoutIdentity(resolvedCheckout.identity),
       workerWriteMode,
       exclusiveCheckout: entry.exclusiveCheckout === true || access.exclusiveCheckout,
       limits: effectiveLimits,
@@ -2058,6 +2312,26 @@ export class V2Host {
       if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
       return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
     }
+    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
+    if (run.checkout !== undefined) {
+      try {
+        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
+      } catch {
+        return fatal("invalid_run_state", "the stored run checkout identity is invalid");
+      }
+      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
+        return fatal(
+          "invalid_run_state",
+          "the stored run checkout identity does not match the project root",
+        );
+      }
+    }
+    let capturedCheckout: CheckoutIdentitySnapshot | undefined;
+    try {
+      capturedCheckout = requestCheckoutIdentity(identity);
+    } catch {
+      return fatal("invalid_run_state", "the worker attempt checkout identity is invalid");
+    }
     let currentGrant: RoleGrantValue;
     try {
       currentGrant = requireRoleGrant(currentPolicy, identity.role, { allowedExecutors: this.#policyExecutors });
@@ -2108,6 +2382,37 @@ export class V2Host {
         "policy_denied",
       );
     }
+    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
+    if (!resolvedCheckout.ok) {
+      return suspend(
+        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
+        "project_not_allowed",
+      );
+    }
+    const expectedCheckout = frozenRunCheckout ?? capturedCheckout;
+    if (
+      expectedCheckout !== undefined &&
+      !sameCheckoutIdentity(expectedCheckout, resolvedCheckout.identity)
+    ) {
+      return suspend(
+        "project_not_allowed: the checkout identity changed before launch",
+        "project_not_allowed",
+      );
+    }
+    if (workerWriteMode !== "read-only") {
+      if (resolvedCheckout.identity.kind !== "git-worktree") {
+        return suspend(
+          "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+          "write_mode_unsupported",
+        );
+      }
+      if (await this.#homeWriterBarrier()) {
+        return suspend(
+          "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+          "write_mode_unsupported",
+        );
+      }
+    }
     if (adapter.isCompatible !== undefined) {
       let compatible = false;
       try {
@@ -2126,15 +2431,16 @@ export class V2Host {
         );
       }
     }
-    const updated: WorkerAttemptIdentity = {
+    const updated = {
       ...identity,
       projectRoot: project.projectRoot,
       projectMatchedRoot: project.matchedRoot,
+      checkout: copyCheckoutIdentity(resolvedCheckout.identity),
       workerWriteMode,
       exclusiveCheckout: identity.exclusiveCheckout === true || access.exclusiveCheckout,
       limits: effectiveLimits,
       requireCostCap: requireCostCapOf(run),
-    };
+    } as WorkerAttemptIdentity;
     try {
       assertWorkerAdapterCapabilities(adapter, updated, {
         allowedExecutors: this.#policyExecutors,
@@ -2188,6 +2494,7 @@ export class V2Host {
       withLaunchFence: (id, fn) => this.#fence.run(id, fn),
       isLaunchInFlight: (launchId) => this.#inflightLaunches.get(runId)?.has(launchId) === true,
     });
+    if (this.#writerBarrierActive) await this.#refreshWriterBarrier();
   }
 
   async #reconcileRecoveredAttempts(): Promise<void> {
@@ -2582,6 +2889,7 @@ export class V2Host {
       withLaunchFence: (id, fn) => this.#fence.run(id, fn),
       isLaunchInFlight: (launchId) => this.#inflightLaunches.get(runId)?.has(launchId) === true,
     });
+    if (this.#writerBarrierActive) await this.#refreshWriterBarrier();
     this.notifyWorkChanged();
     return { runId, status: "cancelled" };
   }
