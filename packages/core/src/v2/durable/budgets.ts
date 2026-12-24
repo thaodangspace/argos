@@ -115,11 +115,114 @@ export function reserveRetryAttempt(
   };
 }
 
+export type ReserveParallelResult =
+  | { readonly ok: true; readonly reservations: V2ReservationCounts }
+  | { readonly ok: false; readonly failure: V2BudgetFailure };
+
+/**
+ * Reserve one parallel container operation. A container owns no worker slot and no attempt: it is
+ * only the ordered fan-out decision itself and counts once against `maxOperations`.
+ */
+export function reserveParallelContainer(
+  reservations: Readonly<V2ReservationCounts>,
+  limits: V2PolicyLimits,
+): ReserveParallelResult {
+  if (reservations.operations + 1 > limitOf(limits, "maxOperations")) {
+    return {
+      ok: false,
+      failure: {
+        code: "operation_limit",
+        message: `run operation limit ${String(limitOf(limits, "maxOperations"))} reached`,
+      },
+    };
+  }
+  return {
+    ok: true,
+    reservations: { ...reservations, operations: reservations.operations + 1 },
+  };
+}
+
+export type ReserveAgentOperationResult =
+  | { readonly ok: true; readonly reservations: V2ReservationCounts }
+  | {
+      readonly ok: false;
+      /** `capacity` means the concurrency scheduler may defer the command; `fatal` is a limit. */
+      readonly kind: "capacity" | "fatal";
+      readonly failure: V2BudgetFailure;
+    };
+
+/**
+ * Reserve one new agent operation and its first attempt under an explicit concurrent-worker
+ * allowance (which may be lower than the policy ceiling when shared access must serialize).
+ * A `capacity` refusal defers the command in order; operation and attempt exhaustion are fatal.
+ */
+export function reserveAgentOperation(
+  reservations: Readonly<V2ReservationCounts>,
+  limits: V2PolicyLimits,
+  maxActiveWorkers: number,
+): ReserveAgentOperationResult {
+  const activeAllowance = Math.max(1, Math.floor(maxActiveWorkers));
+  if (reservations.operations + 1 > limitOf(limits, "maxOperations")) {
+    return {
+      ok: false,
+      kind: "fatal",
+      failure: {
+        code: "operation_limit",
+        message: `run operation limit ${String(limitOf(limits, "maxOperations"))} reached`,
+      },
+    };
+  }
+  const attemptCap = limitOf(limits, "maxAttemptsPerCall") * Math.max(1, limitOf(limits, "maxOperations"));
+  if (reservations.attempts + 1 > attemptCap) {
+    return {
+      ok: false,
+      kind: "fatal",
+      failure: {
+        code: "attempt_limit",
+        message: "run attempt budget is exhausted",
+      },
+    };
+  }
+  if (reservations.activeWorkers + 1 > activeAllowance) {
+    return {
+      ok: false,
+      kind: "capacity",
+      failure: {
+        code: "worker_limit",
+        message: `concurrent worker limit ${String(activeAllowance)} reached`,
+      },
+    };
+  }
+  return {
+    ok: true,
+    reservations: {
+      operations: reservations.operations + 1,
+      workers: reservations.workers + 1,
+      attempts: reservations.attempts + 1,
+      activeWorkers: reservations.activeWorkers + 1,
+    },
+  };
+}
+
 export function releaseActiveWorker(reservations: V2ReservationCounts): V2ReservationCounts {
   return {
     ...reservations,
     activeWorkers: Math.max(0, reservations.activeWorkers - 1),
   };
+}
+
+/** Reserve one home-wide active worker slot against the effective home ceiling. */
+export function checkHomeWorkerCapacity(
+  homeActiveWorkers: number,
+  limits: V2PolicyLimits,
+): V2BudgetFailure | null {
+  if (homeActiveWorkers + 1 > limitOf(limits, "maxWorkersPerHome")) {
+    return {
+      code: "home_worker_limit",
+      message: `home worker limit ${String(limitOf(limits, "maxWorkersPerHome"))} reached`,
+    };
+  }
+  return null;
 }
 
 /** Failure when the serialized history document would consume the terminal-failure reserve. */

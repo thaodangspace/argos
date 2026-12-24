@@ -13,6 +13,7 @@ import {
   OPERATION_KEY_LIMIT,
   BRANCH_PATH_LIMIT,
   FAILURE_MESSAGE_LIMIT,
+  V2_LIMITS,
   validateSchemaDescriptor,
   type Failure,
   type OperationKind,
@@ -143,6 +144,7 @@ export function validateHistoryEntry(
   if (typeof kind !== "string" || !(OPERATION_KINDS as readonly string[]).includes(kind)) {
     invalid(`entries[${String(index)}].kind is invalid`);
   }
+  const isParallel = kind === "parallel";
   let args: JsonValue;
   try {
     args = validateJsonValue(entry["args"], { maxDepth: JSON_MAX_DEPTH, maxBytes: 65_536 });
@@ -184,25 +186,74 @@ export function validateHistoryEntry(
   if (target !== null && (typeof target !== "string" || target.length === 0 || target.length > 200)) {
     invalid(`entries[${String(index)}].target is invalid`);
   }
+  const exclusiveCheckoutRaw = entry["exclusiveCheckout"] ?? false;
+  if (typeof exclusiveCheckoutRaw !== "boolean") {
+    invalid(`entries[${String(index)}].exclusiveCheckout must be a boolean`);
+  }
+  const reservationReleasedRaw = entry["reservationReleased"] ?? false;
+  if (typeof reservationReleasedRaw !== "boolean") {
+    invalid(`entries[${String(index)}].reservationReleased must be a boolean`);
+  }
   const branchCountRaw = entry["branchCount"] ?? null;
   const concurrencyRaw = entry["concurrency"] ?? null;
   if (branchCountRaw !== null) requireNumber(branchCountRaw, `entries[${String(index)}].branchCount`, 0);
-  if (concurrencyRaw !== null) requireNumber(concurrencyRaw, `entries[${String(index)}].concurrency`, 1);
+  if (concurrencyRaw !== null) requireNumber(concurrencyRaw, `entries[${String(index)}].concurrency`, 0);
+  if (isParallel) {
+    if (!isRecord(args)) invalid(`entries[${String(index)}].args is not a parallel argument object`);
+    const parallelArgs = args as Record<string, unknown>;
+    const argKeys = Object.keys(parallelArgs).sort();
+    if (argKeys.length !== 2 || argKeys[0] !== "concurrency" || argKeys[1] !== "items") {
+      invalid(`entries[${String(index)}].args is not a parallel argument object`);
+    }
+    const items = parallelArgs["items"];
+    if (!Array.isArray(items) || items.length > V2_LIMITS.maxFanout) {
+      invalid(`entries[${String(index)}].args.items is invalid`);
+    }
+    const concurrency = requireNumber(parallelArgs["concurrency"], `entries[${String(index)}].args.concurrency`, 0);
+    if (branchCountRaw !== items.length || concurrencyRaw !== concurrency) {
+      invalid(`entries[${String(index)}] parallel branch count or concurrency disagrees with its arguments`);
+    }
+    if (items.length === 0) {
+      if (concurrency !== 0) invalid(`entries[${String(index)}] empty parallel concurrency must be 0`);
+    } else if (concurrency < 1 || concurrency > Math.min(items.length, V2_LIMITS.maxConcurrentWorkersPerRun)) {
+      invalid(`entries[${String(index)}] parallel concurrency is outside its bound`);
+    }
+    if (schemaRaw !== null || schemaDigestRaw !== null) {
+      invalid(`entries[${String(index)}] parallel entry must not carry a schema`);
+    }
+    if (executor !== null || target !== null) {
+      invalid(`entries[${String(index)}] parallel entry must not carry an executor or target`);
+    }
+  } else if (branchCountRaw !== null || concurrencyRaw !== null) {
+    invalid(`entries[${String(index)}] non-parallel entry must not carry parallel fields`);
+  }
   const status = entry["status"];
   if (status !== "pending" && status !== "settled" && status !== "failed") {
     invalid(`entries[${String(index)}].status is invalid`);
   }
-  const attempt = requireNumber(entry["attempt"], `entries[${String(index)}].attempt`, 1);
-  const attempts = requireNumber(entry["attempts"], `entries[${String(index)}].attempts`, 1);
-  if (attempts < attempt) invalid(`entries[${String(index)}].attempts is behind attempt`);
+  if (isParallel && status !== "settled") {
+    invalid(`entries[${String(index)}] parallel container must be settled`);
+  }
+  const attempt = requireNumber(entry["attempt"], `entries[${String(index)}].attempt`, isParallel ? 0 : 1);
+  const attempts = requireNumber(entry["attempts"], `entries[${String(index)}].attempts`, isParallel ? 0 : 1);
+  if (!isParallel && attempts < attempt) invalid(`entries[${String(index)}].attempts is behind attempt`);
+  if (isParallel && (attempt !== 0 || attempts !== 0)) {
+    invalid(`entries[${String(index)}] parallel container must not carry attempts`);
+  }
   const childTaskIdRaw = entry["childTaskId"] ?? null;
   let childTaskId: string | null = null;
   if (childTaskIdRaw !== null) {
     childTaskId = requireString(childTaskIdRaw, `entries[${String(index)}].childTaskId`, 64);
     if (!/^[0-9]{1,20}$/u.test(childTaskId)) invalid(`entries[${String(index)}].childTaskId is invalid`);
   }
+  if (isParallel && childTaskId !== null) {
+    invalid(`entries[${String(index)}] parallel container must not own a child task`);
+  }
   const launchIdsRaw = entry["launchIds"];
-  if (!Array.isArray(launchIdsRaw) || launchIdsRaw.length === 0 || launchIdsRaw.length > 64) {
+  if (
+    !Array.isArray(launchIdsRaw) ||
+    (isParallel ? launchIdsRaw.length !== 0 : launchIdsRaw.length === 0 || launchIdsRaw.length > 64)
+  ) {
     invalid(`entries[${String(index)}].launchIds is invalid`);
   }
   const launchIds = launchIdsRaw.map((value, launchIndex) =>
@@ -222,7 +273,11 @@ export function validateHistoryEntry(
   }
   const failureRaw = entry["failure"] ?? null;
   const failure = failureRaw === null ? null : validateFailure(failureRaw, `entries[${String(index)}].failure`);
-  if (status === "pending") {
+  if (isParallel) {
+    if (result !== null || failure !== null) {
+      invalid(`entries[${String(index)}] parallel container must not carry a result or failure`);
+    }
+  } else if (status === "pending") {
     if (childTaskId === null || result !== null || failure !== null) {
       invalid(`entries[${String(index)}] pending entry shape is inconsistent`);
     }
@@ -244,6 +299,9 @@ export function validateHistoryEntry(
     };
   });
   if (kind === "agent" && schemaRaw === null) invalid(`entries[${String(index)}] agent entry needs a schema`);
+  if (isParallel && attemptFailuresRaw.length !== 0) {
+    invalid(`entries[${String(index)}] parallel container must not carry attempt failures`);
+  }
   return {
     key,
     invocationId,
@@ -256,6 +314,8 @@ export function validateHistoryEntry(
     schemaDigest: digests.schemaDigest,
     executor,
     target,
+    exclusiveCheckout: exclusiveCheckoutRaw,
+    reservationReleased: reservationReleasedRaw,
     branchCount: branchCountRaw as number | null,
     concurrency: concurrencyRaw as number | null,
     status,
@@ -356,6 +416,14 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
   if (workerWriteMode !== "read-only" && workerWriteMode !== "isolated-worktree") {
     invalid(`${label}.workerWriteMode is invalid`);
   }
+  const exclusiveCheckoutRaw = raw["exclusiveCheckout"] ?? false;
+  if (typeof exclusiveCheckoutRaw !== "boolean") {
+    invalid(`${label}.exclusiveCheckout must be a boolean`);
+  }
+  const checkoutHeldRaw = raw["checkoutHeld"] ?? false;
+  if (typeof checkoutHeldRaw !== "boolean") {
+    invalid(`${label}.checkoutHeld must be a boolean`);
+  }
   const name = requireString(raw["name"], `${label}.name`, 32);
   if (!WORKER_NAME.test(name)) invalid(`${label}.name is invalid`);
   const labels = validateWorkerLabelsField(raw["labels"], `${label}.labels`);
@@ -393,6 +461,8 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     projectRoot,
     projectMatchedRoot,
     workerWriteMode,
+    exclusiveCheckout: exclusiveCheckoutRaw,
+    checkoutHeld: checkoutHeldRaw,
     name,
     labels,
     phase: phase as V2WorkerAttemptPhase,
@@ -481,6 +551,31 @@ export function validateHistoryDocument(
       }
     }
   }
+  const entryByKey = new Map(entries.map((entry) => [entry.key, entry]));
+  for (const entry of entries) {
+    if (entry.branchPath === "") continue;
+    const segments = entry.branchPath.split("/");
+    let parentPath = "";
+    for (const segment of segments) {
+      const match = /^(\d+)\.(\d+)$/u.exec(segment);
+      if (match === null) invalid(`branch ${entry.branchPath} has an invalid segment`);
+      const parentOrdinal = Number(match[1]);
+      const branchIndex = Number(match[2]);
+      const parentKey = `${runId}:${parentPath}:${String(parentOrdinal)}`;
+      const container = entryByKey.get(parentKey);
+      if (
+        container === undefined ||
+        container.kind !== "parallel" ||
+        container.branchCount === null
+      ) {
+        invalid(`branch ${entry.branchPath} references a missing parallel container`);
+      }
+      if (branchIndex < 0 || branchIndex >= container.branchCount) {
+        invalid(`branch ${entry.branchPath} index is outside its parallel container`);
+      }
+      parentPath = parentPath === "" ? segment : `${parentPath}/${segment}`;
+    }
+  }
   const reservationsRaw = doc["reservations"];
   if (!isRecord(reservationsRaw)) invalid("reservations must be an object");
   const reservations: V2ReservationCounts = {
@@ -508,6 +603,11 @@ export function validateHistoryDocument(
   const fenceAtRaw = fenceRaw["at"] ?? null;
   const fenceAt = fenceAtRaw === null ? null : requireNumber(fenceAtRaw, "fence.at", 0);
   if (cancelled !== (fenceAt !== null)) invalid("fence cancelled/at are inconsistent");
+  const fenceFatalRaw = fenceRaw["fatal"];
+  const fenceFatal =
+    fenceFatalRaw === undefined || fenceFatalRaw === null
+      ? null
+      : validateFailure(fenceFatalRaw, "fence.fatal");
   const suspensionRaw = doc["suspension"] ?? null;
   let suspension: { reason: string; code: string | null } | null = null;
   if (suspensionRaw !== null) {
@@ -570,7 +670,10 @@ export function validateHistoryDocument(
     reservations,
     result,
     failure,
-    fence: { cancelled, at: fenceAt },
+    fence:
+      fenceFatal === null
+        ? { cancelled, at: fenceAt }
+        : { cancelled, at: fenceAt, fatal: fenceFatal },
     suspension,
     workerAttempts,
     unresolvedWorkers,

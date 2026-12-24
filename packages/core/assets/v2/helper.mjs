@@ -21,6 +21,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vm from "node:vm";
 import { spawnSync } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 
 const PROTOCOL_MAJOR = 1;
@@ -69,6 +70,19 @@ function sha256HexText(text) {
 
 function byteLength(text) {
   return Buffer.byteLength(text, "utf8");
+}
+
+function createBranchContextHandle() {
+  const storage = new AsyncLocalStorage();
+  const run = (branch, fn) => storage.run(branch, fn);
+  const get = () => storage.getStore();
+  try {
+    Object.setPrototypeOf(run, null);
+    Object.setPrototypeOf(get, null);
+  } catch {
+    // Hardening the function prototypes is best-effort; the handle exposes only branch storage.
+  }
+  return Object.freeze(Object.assign(Object.create(null), { run, get }));
 }
 
 function parseArgs(argv) {
@@ -1264,6 +1278,32 @@ function mutatingUse(tokens, index) {
     if (currentNext.kind === "punct" && currentNext.value === "[") {
       const close = matchingClose(tokens, cursor + 1, "[", "]");
       if (close < 0) break;
+      const selector = tokens.slice(cursor + 2, close);
+      if (
+        selector.length === 1 &&
+        selector[0].kind === "str" &&
+        MUTATING_METHODS.has(selector[0].value)
+      ) {
+        return { root: false, nested: true };
+      }
+      cursor = close;
+      continue;
+    }
+    if (
+      currentNext.kind === "punct" &&
+      currentNext.value === "?." &&
+      tokenIs(tokens[cursor + 2], "punct", "[")
+    ) {
+      const close = matchingClose(tokens, cursor + 2, "[", "]");
+      if (close < 0) break;
+      const selector = tokens.slice(cursor + 3, close);
+      if (
+        selector.length === 1 &&
+        selector[0].kind === "str" &&
+        MUTATING_METHODS.has(selector[0].value)
+      ) {
+        return { root: false, nested: true };
+      }
       cursor = close;
       continue;
     }
@@ -2378,6 +2418,22 @@ async function replayMode(request) {
   if (typeof request.wallMs !== "number" || !Number.isInteger(request.wallMs) || request.wallMs < 1 || request.wallMs > 5_000) {
     throw new HelperError("invalid_request", "wallMs must be an integer within the evaluation bound");
   }
+  if (
+    typeof request.maxFanout !== "number" ||
+    !Number.isInteger(request.maxFanout) ||
+    request.maxFanout < 1 ||
+    request.maxFanout > 12
+  ) {
+    throw new HelperError("invalid_request", "maxFanout must be an integer within the fan-out bound");
+  }
+  if (
+    typeof request.maxConcurrentWorkersPerRun !== "number" ||
+    !Number.isInteger(request.maxConcurrentWorkersPerRun) ||
+    request.maxConcurrentWorkersPerRun < 1 ||
+    request.maxConcurrentWorkersPerRun > 3
+  ) {
+    throw new HelperError("invalid_request", "maxConcurrentWorkersPerRun must be an integer within the worker bound");
+  }
   const timeoutMs = request.wallMs;
   const context = vm.createContext(Object.create(null), {
     name: "argos-v2-replay",
@@ -2385,13 +2441,17 @@ async function replayMode(request) {
   });
   vm.runInContext(HARDENING_SOURCE, context, { timeout: 200, filename: "argos-v2-hardening.js" });
 
+  const branchBinding = `__argosBranch_${request.channelId}`;
   const wrapper = [
     "(function () {",
     '  "use strict";',
     "  const __captureStringify = JSON.stringify;",
+    `  const ${branchBinding} = globalThis.${branchBinding};`,
+    `  delete globalThis.${branchBinding};`,
+    `  const __branchContext = Object.freeze({ run: function (branch, fn) { return ${branchBinding}.run(branch, fn); }, get: function () { return ${branchBinding}.get(); } });`,
     "  try {",
     `    const __base = (${request.sdkRuntime});`,
-    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)} });`,
+    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)}, limits: ${JSON.stringify({ maxFanout: request.maxFanout, maxConcurrentWorkersPerRun: request.maxConcurrentWorkersPerRun })}, branchContext: __branchContext });`,
     "    const __sdk = __runtime.sdk;",
     "    const __module = { exports: {} };",
     "    const __require = function (id) {",
@@ -2420,6 +2480,7 @@ async function replayMode(request) {
     "})();",
   ].join("\n");
 
+  context[branchBinding] = createBranchContextHandle();
   let script;
   try {
     script = new vm.Script(wrapper, { filename: "argos-v2-workflow.js" });
@@ -2513,7 +2574,7 @@ function validateRequestShape(request, args) {
     const expectedKeys =
       args.mode === "schema"
         ? ["channelId", "compiled", "mode", "protocol", "sdkRuntime", "type", "version"]
-        : ["channelId", "compiled", "history", "input", "invocationId", "mode", "protocol", "runId", "sdkRuntime", "type", "version", "wallMs"];
+        : ["channelId", "compiled", "history", "input", "invocationId", "maxConcurrentWorkersPerRun", "maxFanout", "mode", "protocol", "runId", "sdkRuntime", "type", "version", "wallMs"];
     if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, index) => key !== expectedKeys[index])) {
       throw new HelperError("invalid_frame", "helper request envelope has unexpected fields");
     }

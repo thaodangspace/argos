@@ -60,6 +60,11 @@ import {
   validateHistoryDocument,
 } from "./history.js";
 import { checkReplayCapacity } from "./budgets.js";
+import {
+  acquireAttemptCheckout,
+  releaseAttemptCheckout,
+  releaseConfirmedAttemptResources,
+} from "./parallel.js";
 
 export const WORKER_POLL_MS_DEFAULT = 50;
 export const WORKER_MAX_LAUNCH_INVOCATIONS = 3;
@@ -207,7 +212,13 @@ export async function commitWorkerAttemptIntent(
     | undefined;
   await environment.harness.commit(async (tx: Tx) => {
     const { run, history } = await loadRunHistory(tx, runId);
-    if (history.fence.cancelled || history.status === "cancelled" || history.status === "completed" || history.status === "failed") {
+    if (
+      history.fence.cancelled ||
+      history.fence.fatal !== undefined ||
+      history.status === "cancelled" ||
+      history.status === "completed" ||
+      history.status === "failed"
+    ) {
       outcome = { kind: "aborted" };
       return;
     }
@@ -270,19 +281,28 @@ export async function commitWorkerAttemptCrossed(
   runId: string,
   request: WorkerAttemptIdentity,
   effectiveLimits: V2PolicyLimits,
+  exclusiveCheckout: boolean,
 ): Promise<
   | { readonly kind: "authorized"; readonly state: V2WorkerAttemptState }
   | { readonly kind: "aborted" }
+  | { readonly kind: "blocked" }
   | { readonly kind: "fatal"; readonly failure: Failure }
 > {
   let outcome:
     | { readonly kind: "authorized"; readonly state: V2WorkerAttemptState }
     | { readonly kind: "aborted" }
+    | { readonly kind: "blocked" }
     | { readonly kind: "fatal"; readonly failure: Failure }
     | undefined;
   await environment.harness.commit(async (tx: Tx) => {
     const { run, history } = await loadRunHistory(tx, runId);
-    if (history.fence.cancelled || history.status === "cancelled" || history.status === "completed" || history.status === "failed") {
+    if (
+      history.fence.cancelled ||
+      history.fence.fatal !== undefined ||
+      history.status === "cancelled" ||
+      history.status === "completed" ||
+      history.status === "failed"
+    ) {
       outcome = { kind: "aborted" };
       return;
     }
@@ -350,11 +370,28 @@ export async function commitWorkerAttemptCrossed(
       outcome = { kind: "fatal", failure: failure("invalid_run_state", "the frozen policy snapshot is invalid") };
       return;
     }
+    const priorPhase = attempt.phase;
+    const priorCrossed = attempt.crossed;
+    const priorWriteMode = attempt.workerWriteMode;
+    const priorUpdatedAt = attempt.updatedAt;
     attempt.workerWriteMode = request.workerWriteMode;
     markWorkerAttemptIssued(history, request.launchId, now);
     const capacityError = checkCapacity(history, limits, false);
     if (capacityError !== null) {
+      attempt.phase = priorPhase;
+      attempt.crossed = priorCrossed;
+      attempt.workerWriteMode = priorWriteMode;
+      attempt.updatedAt = priorUpdatedAt;
       outcome = { kind: "fatal", failure: failure(capacityError.code, capacityError.message) };
+      return;
+    }
+    const acquired = await acquireAttemptCheckout(tx, attempt, exclusiveCheckout, now);
+    if (!acquired) {
+      attempt.phase = priorPhase;
+      attempt.crossed = priorCrossed;
+      attempt.workerWriteMode = priorWriteMode;
+      attempt.updatedAt = priorUpdatedAt;
+      outcome = { kind: "blocked" };
       return;
     }
     outcome = { kind: "authorized", state: cloneAttemptState(attempt) };
@@ -373,7 +410,13 @@ export async function commitWorkerAttemptUnissued(
     | undefined;
   await environment.harness.commit(async (tx: Tx) => {
     const { run, history } = await loadRunHistory(tx, runId);
-    if (history.fence.cancelled || history.status === "cancelled" || history.status === "completed" || history.status === "failed") {
+    if (
+      history.fence.cancelled ||
+      history.fence.fatal !== undefined ||
+      history.status === "cancelled" ||
+      history.status === "completed" ||
+      history.status === "failed"
+    ) {
       outcome = { kind: "aborted" };
       return;
     }
@@ -382,6 +425,7 @@ export async function commitWorkerAttemptUnissued(
       outcome = { kind: "aborted" };
       return;
     }
+    await releaseAttemptCheckout(tx, attempt, environment.now());
     markWorkerAttemptUnissued(history, launchId, environment.now());
     const limits = limitsOfRun(run);
     if (limits !== null) {
@@ -509,6 +553,7 @@ export async function reconcileWorkerCleanup(
           state.cleanup = "done";
           state.cleanupReason = null;
           state.updatedAt = environment.now();
+          await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
           const limits = limitsOfRun(run);
           if (limits !== null) {
             const capacityError = checkCapacity(history, limits, true);
@@ -568,6 +613,7 @@ export async function reconcileWorkerCleanup(
             state.cleanup = "done";
             state.cleanupReason = null;
             state.updatedAt = environment.now();
+            await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
             const limits = limitsOfRun(run);
             if (limits !== null && checkCapacity(history, limits, true) !== null) return;
           }, environment.context);
@@ -604,9 +650,11 @@ export async function reconcileWorkerCleanup(
           state.cleanup = "done";
           state.cleanupReason = null;
           state.phase = state.phase === "adopted" ? "abandoned" : state.phase;
+          await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
         } else if (cleanup.status === "absent") {
           state.cleanup = "done";
           state.cleanupReason = null;
+          await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
         } else {
           state.cleanup = "unresolved";
           state.cleanupReason = boundedReason(cleanup.reason, "worker cleanup is unresolved");
@@ -838,6 +886,7 @@ export async function driveWorkerAttempt(
     type FenceResult =
       | FenceOutcome
       | WorkerLaunchRecheck
+      | { readonly kind: "blocked" }
       | { readonly kind: "aborted" };
 
     const fenceOutcome: FenceResult = await input.withLaunchFence(runId, async (): Promise<FenceResult> => {
@@ -857,8 +906,19 @@ export async function driveWorkerAttempt(
           failure: failure("invalid_run_state", "worker adapter capability check failed"),
         };
       }
-      const crossed = await commitWorkerAttemptCrossed(environment, runId, request, effectiveLimits);
+      const exclusiveCheckout =
+        request.exclusiveCheckout === true ||
+        request.workerWriteMode !== "read-only" ||
+        adapter.capabilities.enforcesReadOnly !== true;
+      const crossed = await commitWorkerAttemptCrossed(
+        environment,
+        runId,
+        request,
+        effectiveLimits,
+        exclusiveCheckout,
+      );
       if (crossed.kind !== "authorized") {
+        if (crossed.kind === "blocked") return { kind: "blocked" };
         return crossed.kind === "aborted"
           ? { kind: "aborted" }
           : { kind: "fatal", failure: crossed.failure };
@@ -887,9 +947,18 @@ export async function driveWorkerAttempt(
       return { kind: "launched", launch };
     });
     if (fenceOutcome.kind === "aborted") return { kind: "aborted" };
+    if (fenceOutcome.kind === "blocked") {
+      const waitMs = Math.max(1, Math.min(pollMs, Math.max(1, request.deadlineAt - environment.now())));
+      try {
+        await environment.sleep(waitMs, signal);
+      } catch {
+        if (signal?.aborted) return { kind: "aborted" };
+      }
+      continue;
+    }
     if (fenceOutcome.kind === "suspend") return { kind: "suspend", suspension: fenceOutcome.suspension };
     if (fenceOutcome.kind === "fatal") return { kind: "fatal", failure: fenceOutcome.failure };
-    if (fenceOutcome.kind !== "launched") {
+    if (fenceOutcome.kind === "ok") {
       return { kind: "fatal", failure: failure("internal_error", "worker launch fence returned an invalid outcome") };
     }
     const launchDeadlineAt = Math.min(request.deadlineAt, attemptDeadlineAt);

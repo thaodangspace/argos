@@ -265,6 +265,8 @@ export const RunOperationSummarySchema = z.strictObject({
   launchIds: z.array(LaunchIdSummarySchema).max(16),
   failureCode: ErrorCodeSchema.nullable(),
   timing: RunTimingSchema,
+  branchCount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  concurrency: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
 });
 export type RunOperationSummary = z.infer<typeof RunOperationSummarySchema>;
 
@@ -282,6 +284,7 @@ export const RunAttemptSummarySchema = z.strictObject({
   cleanupReason: z.string().max(FAILURE_MESSAGE_LIMIT).nullable(),
   failureCode: ErrorCodeSchema.nullable(),
   timing: RunTimingSchema,
+  workerWriteMode: z.enum(["read-only", "isolated-worktree"]).optional(),
 });
 export type RunAttemptSummary = z.infer<typeof RunAttemptSummarySchema>;
 

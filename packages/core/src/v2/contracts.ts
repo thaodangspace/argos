@@ -344,7 +344,7 @@ const SleepArgsSchema = z.strictObject({
 
 const ParallelArgsSchema = z.strictObject({
   items: z.array(z.unknown()).max(V2_LIMITS.maxFanout),
-  concurrency: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun),
+  concurrency: z.number().int().min(0).max(V2_LIMITS.maxConcurrentWorkersPerRun),
 });
 
 const CommandBaseFields = {
@@ -395,7 +395,7 @@ export const ParallelCommandEnvelopeSchema = z.strictObject({
   schema: z.null(),
   schemaDigest: z.null(),
   branchCount: z.number().int().min(0).max(V2_LIMITS.maxFanout),
-  concurrency: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun),
+  concurrency: z.number().int().min(0).max(V2_LIMITS.maxConcurrentWorkersPerRun),
 });
 
 export const CommandEnvelopeSchema = z.discriminatedUnion("kind", [
@@ -516,6 +516,19 @@ export function validateCommandEnvelope(value: unknown): CommandEnvelope {
     }
     if (parsed.args.concurrency !== parsed.concurrency) {
       throw new ArgosV2Error("invalid_command", "parallel concurrency must equal the effective concurrency");
+    }
+    if (parsed.branchCount === 0) {
+      if (parsed.concurrency !== 0) {
+        throw new ArgosV2Error("invalid_command", "empty parallel input must freeze concurrency 0");
+      }
+    } else if (
+      parsed.concurrency < 1 ||
+      parsed.concurrency > Math.min(parsed.branchCount, V2_LIMITS.maxConcurrentWorkersPerRun)
+    ) {
+      throw new ArgosV2Error(
+        "invalid_command",
+        `parallel concurrency must be between 1 and ${String(Math.min(parsed.branchCount, V2_LIMITS.maxConcurrentWorkersPerRun))}`,
+      );
     }
   }
   return parsed as unknown as CommandEnvelope;

@@ -220,6 +220,7 @@
     this.name = "WorkflowAggregateError";
     this.errors = ordered;
     this.failures = Object.freeze(ordered.map(function (error) { return error.failure; }));
+    this.__argosOperationFailure = true;
   }
   WorkflowAggregateError.prototype = Object.create(WorkflowOperationError.prototype);
   WorkflowAggregateError.prototype.constructor = WorkflowAggregateError;
@@ -234,6 +235,16 @@
         history[historicalEntry.key] = historicalEntry;
       }
     }
+    var configuredLimits = config && isPlainRecord(config.limits) ? config.limits : {};
+    var maxFanout =
+      typeof configuredLimits.maxFanout === "number" && configuredLimits.maxFanout >= 1
+        ? Math.floor(configuredLimits.maxFanout)
+        : 12;
+    var maxWorkers =
+      typeof configuredLimits.maxConcurrentWorkersPerRun === "number" &&
+      configuredLimits.maxConcurrentWorkersPerRun >= 1
+        ? Math.floor(configuredLimits.maxConcurrentWorkersPerRun)
+        : 3;
     var consumedOrder = [];
     var consumedTrace = [];
     var consumedSet = Object.create(null);
@@ -248,6 +259,11 @@
     var checkScheduled = false;
     var checkRetries = 0;
     var rootBranch = null;
+    var branchStorage =
+      config && config.branchContext && typeof config.branchContext === "object"
+        ? config.branchContext
+        : null;
+    var fallbackBranch = null;
     var NEVER = new Promise(function () {});
 
     function canon(value) {
@@ -284,6 +300,42 @@
       return JSON.parse(text);
     }
 
+    function deepFreeze(value) {
+      if (value === null || typeof value !== "object") return value;
+      if (Object.isFrozen(value)) return value;
+      Object.freeze(value);
+      if (Array.isArray(value)) {
+        for (var index = 0; index < value.length; index += 1) deepFreeze(value[index]);
+        return value;
+      }
+      var keys = Object.keys(value);
+      for (var keyIndex = 0; keyIndex < keys.length; keyIndex += 1) {
+        deepFreeze(value[keys[keyIndex]]);
+      }
+      return value;
+    }
+
+    function branchNow() {
+      if (branchStorage !== null && typeof branchStorage.get === "function") {
+        var stored = branchStorage.get();
+        return stored === undefined ? null : stored;
+      }
+      return fallbackBranch;
+    }
+
+    function withBranchContext(branch, fn) {
+      if (branchStorage !== null && typeof branchStorage.run === "function") {
+        return branchStorage.run(branch, fn);
+      }
+      var previous = fallbackBranch;
+      fallbackBranch = branch;
+      try {
+        return fn();
+      } finally {
+        fallbackBranch = previous;
+      }
+    }
+
     function makeBranch(branchPath) {
       var branch = {
         branchPath: branchPath,
@@ -298,12 +350,12 @@
       return branch;
     }
 
-    function blockRoot() {
-      if (rootBranch === null || rootBranch.blocked) return;
-      rootBranch.blocked = true;
-      if (rootBranch.blockedResolve) {
-        var resolve = rootBranch.blockedResolve;
-        rootBranch.blockedResolve = null;
+    function blockBranch(branch) {
+      if (branch === null || branch === undefined || branch.blocked) return;
+      branch.blocked = true;
+      if (branch.blockedResolve) {
+        var resolve = branch.blockedResolve;
+        branch.blockedResolve = null;
         resolve();
       }
     }
@@ -337,27 +389,22 @@
 
     function addCommand(command, commandKey) {
       if (newCommandKeys[commandKey] === true) return;
-      if (newCommands.length > 0) {
-        setFatal("nondeterministic_workflow", "multiple_commands", "multiple concurrent root operations are not supported");
-        return;
-      }
       newCommandKeys[commandKey] = true;
       newCommands.push(command);
     }
 
+    function unconsumedHistoryKey() {
+      for (var i = 0; i < historyList.length; i += 1) {
+        if (consumedSet[historyList[i].key] !== true) return historyList[i].key;
+      }
+      return null;
+    }
+
     function historyConsumptionError() {
       if (consumedOrder.length !== historyList.length) {
-        for (var i = 0; i < historyList.length; i += 1) {
-          if (consumedSet[historyList[i].key] !== true) {
-            return "workflow left historical operation unconsumed: " + historyList[i].key;
-          }
-        }
+        var missing = unconsumedHistoryKey();
+        if (missing !== null) return "workflow left historical operation unconsumed: " + missing;
         return "historical operations were consumed more than once";
-      }
-      for (var j = 0; j < historyList.length; j += 1) {
-        if (consumedOrder[j] !== historyList[j].key) {
-          return "historical operations were consumed out of order";
-        }
       }
       return null;
     }
@@ -378,8 +425,8 @@
       return error;
     }
 
-    function neverCall() {
-      var record = { awaited: false };
+    function neverCall(branch) {
+      var record = { branch: branch, awaited: false };
       outstanding.push(record);
       return {
         then: function () {
@@ -397,41 +444,120 @@
       };
     }
 
-    function resolvedCall(value) {
-      var record = { awaited: false };
+    function resolvedCall(value, branch) {
+      var record = { branch: branch, awaited: false };
       outstanding.push(record);
       var promise = Promise.resolve(value);
       return {
         then: function (onOk, onErr) {
           record.awaited = true;
-          return promise.then(onOk, onErr);
+          return promise.then(
+            function (resolved) {
+              return withBranchContext(branch, function () {
+                return onOk ? onOk(resolved) : resolved;
+              });
+            },
+            function (rejected) {
+              return withBranchContext(branch, function () {
+                return onErr ? onErr(rejected) : Promise.reject(rejected);
+              });
+            },
+          );
         },
         catch: function (onErr) {
           record.awaited = true;
-          return promise.then(undefined, onErr);
+          return promise.then(undefined, function (rejected) {
+            return withBranchContext(branch, function () {
+              return onErr ? onErr(rejected) : Promise.reject(rejected);
+            });
+          });
         },
         finally: function (onFin) {
           record.awaited = true;
-          return promise.finally(onFin);
+          return promise.finally(function () {
+            return withBranchContext(branch, function () {
+              return onFin ? onFin() : undefined;
+            });
+          });
         },
       };
     }
 
-    function rejectedCall(error) {
-      var record = { awaited: false };
+    function rejectedCall(error, branch) {
+      var record = { branch: branch, awaited: false };
       outstanding.push(record);
       return {
         then: function (onOk, onErr) {
           record.awaited = true;
-          return Promise.reject(error).then(onOk, onErr);
+          return Promise.reject(error).then(
+            function (resolved) {
+              return withBranchContext(branch, function () {
+                return onOk ? onOk(resolved) : resolved;
+              });
+            },
+            function (rejected) {
+              return withBranchContext(branch, function () {
+                return onErr ? onErr(rejected) : Promise.reject(rejected);
+              });
+            },
+          );
         },
         catch: function (onErr) {
           record.awaited = true;
-          return Promise.reject(error).then(undefined, onErr);
+          return Promise.reject(error).then(undefined, function (rejected) {
+            return withBranchContext(branch, function () {
+              return onErr ? onErr(rejected) : Promise.reject(rejected);
+            });
+          });
         },
         finally: function (onFin) {
           record.awaited = true;
-          return Promise.reject(error).finally(onFin);
+          return Promise.reject(error).finally(function () {
+            return withBranchContext(branch, function () {
+              return onFin ? onFin() : undefined;
+            });
+          });
+        },
+      };
+    }
+
+    function trackParallelPromise(promise, branch) {
+      var record = { branch: branch, awaited: false, settled: false };
+      outstanding.push(record);
+      return {
+        then: function (onOk, onErr) {
+          record.awaited = true;
+          return promise.then(
+            function (resolved) {
+              record.settled = true;
+              return withBranchContext(branch, function () {
+                return onOk ? onOk(resolved) : resolved;
+              });
+            },
+            function (rejected) {
+              record.settled = true;
+              return withBranchContext(branch, function () {
+                return onErr ? onErr(rejected) : Promise.reject(rejected);
+              });
+            },
+          );
+        },
+        catch: function (onErr) {
+          record.awaited = true;
+          return promise.then(undefined, function (rejected) {
+            record.settled = true;
+            return withBranchContext(branch, function () {
+              return onErr ? onErr(rejected) : Promise.reject(rejected);
+            });
+          });
+        },
+        finally: function (onFin) {
+          record.awaited = true;
+          return promise.finally(function () {
+            return withBranchContext(branch, function () {
+              return onFin ? onFin() : undefined;
+            });
+          });
         },
       };
     }
@@ -446,24 +572,21 @@
       return { args: { role: role, prompt: prompt }, schema: schema };
     }
 
-    function operation(kind, options) {
-      if (fatal !== null || finalized) return neverCall();
-      if (rootBranch === null) {
+    function agent(options) {
+      if (fatal !== null || finalized) return neverCall(branchNow());
+      var branch = branchNow();
+      if (branch === null) {
         setFatal("policy_violation", "no_branch", "operation outside workflow");
-        return neverCall();
+        return neverCall(null);
       }
-      if (kind !== "agent") {
-        setFatal("policy_violation", "unsupported_operation", "operation kind is not supported in this phase: " + kind);
-        return neverCall();
-      }
-      var ordinal = rootBranch.ordinal;
-      rootBranch.ordinal = ordinal + 1;
+      var ordinal = branch.ordinal;
+      branch.ordinal = ordinal + 1;
       var parsed;
       try {
         parsed = parseAgentOptions(options);
       } catch (error) {
         setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
-        return neverCall();
+        return neverCall(branch);
       }
       var argCanonical;
       var schemaCanonical;
@@ -472,22 +595,26 @@
         schemaCanonical = canon(parsed.schema);
       } catch (error) {
         setFatal("policy_violation", "invalid_arguments", "arguments or schema are not finite JSON");
-        return neverCall();
+        return neverCall(branch);
       }
-      var key = runId + ":" + rootBranch.branchPath + ":" + String(ordinal);
+      var key = runId + ":" + branch.branchPath + ":" + String(ordinal);
       var historical = history[key];
       if (historical !== undefined) {
-        if (historical.kind !== kind) {
+        if (historical.kind !== "agent") {
           setFatal("nondeterministic_workflow", "kind", "operation " + key + " changed kind");
-          return neverCall();
+          return neverCall(branch);
         }
-        if ((historical.schemaCanonical === null || historical.schemaCanonical === undefined ? null : historical.schemaCanonical) !== schemaCanonical) {
+        if (
+          (historical.schemaCanonical === null || historical.schemaCanonical === undefined
+            ? null
+            : historical.schemaCanonical) !== schemaCanonical
+        ) {
           setFatal("nondeterministic_workflow", "output_schema", "operation " + key + " changed output schema");
-          return neverCall();
+          return neverCall(branch);
         }
         if (historical.argCanonical !== argCanonical) {
           setFatal("nondeterministic_workflow", "argument", "operation " + key + " changed arguments");
-          return neverCall();
+          return neverCall(branch);
         }
         var traceArgs;
         var traceSchema;
@@ -496,54 +623,346 @@
           traceSchema = cloneJson(parsed.schema);
         } catch (error) {
           setFatal("policy_violation", "invalid_arguments", "arguments or schema are not finite JSON");
-          return neverCall();
+          return neverCall(branch);
         }
         recordConsumed(key, {
           key: key,
-          branchPath: rootBranch.branchPath,
+          branchPath: branch.branchPath,
           ordinal: ordinal,
-          kind: kind,
+          kind: "agent",
           args: traceArgs,
           schema: traceSchema,
         });
-        if (fatal !== null) return neverCall();
+        if (fatal !== null) return neverCall(branch);
         if (historical.status === "settled") {
           var value;
           try {
-            value = cloneJson(historical.result);
+            value = deepFreeze(cloneJson(historical.result));
           } catch (error) {
             setFatal("policy_violation", "non_json_result", "stored result is not finite JSON");
-            return neverCall();
+            return neverCall(branch);
           }
-          return resolvedCall(value);
+          return resolvedCall(value, branch);
         }
         if (historical.status === "failed") {
-          return rejectedCall(operationError(historical.failure));
+          return rejectedCall(operationError(historical.failure), branch);
         }
         addPending(key);
-        blockRoot();
-        return neverCall();
+        blockBranch(branch);
+        return neverCall(branch);
       }
       addCommand(
         {
           kind: "agent",
-          branchPath: rootBranch.branchPath,
+          branchPath: branch.branchPath,
           ordinal: ordinal,
           args: parsed.args,
           schema: parsed.schema,
         },
         key,
       );
-      if (fatal !== null) return neverCall();
-      blockRoot();
-      return neverCall();
+      if (fatal !== null) return neverCall(branch);
+      blockBranch(branch);
+      return neverCall(branch);
     }
 
-    function findUnawaited() {
+    function branchPathFor(parentBranch, ordinal, index) {
+      var extension = String(ordinal) + "." + String(index);
+      return parentBranch.branchPath === "" ? extension : parentBranch.branchPath + "/" + extension;
+    }
+
+    function hasUnawaitedForBranch(branch) {
+      for (var i = 0; i < outstanding.length; i += 1) {
+        if (outstanding[i].branch === branch && outstanding[i].awaited !== true) return true;
+      }
+      return false;
+    }
+
+    function hasUnawaitedAny() {
       for (var i = 0; i < outstanding.length; i += 1) {
         if (outstanding[i].awaited !== true) return true;
       }
       return false;
+    }
+
+    function hasUnconsumedHistoryUnder(branchPath) {
+      var prefix = branchPath + "/";
+      for (var i = 0; i < historyList.length; i += 1) {
+        var entry = historyList[i];
+        if (consumedSet[entry.key] === true) continue;
+        if (entry.branchPath === branchPath || entry.branchPath.indexOf(prefix) === 0) return entry.key;
+      }
+      return null;
+    }
+
+    function hasUnconsumedHistoryUnderParallel(parentPath, ordinal) {
+      var base = parentPath === "" ? String(ordinal) + "." : parentPath + "/" + String(ordinal) + ".";
+      for (var i = 0; i < historyList.length; i += 1) {
+        var entry = historyList[i];
+        if (consumedSet[entry.key] === true) continue;
+        if (entry.branchPath.indexOf(base) === 0) return entry.key;
+      }
+      return null;
+    }
+
+    async function executeParallel(parentBranch, ordered, run, effective, ordinal) {
+      if (fatal !== null || finalized) return await NEVER;
+      var unconsumedEmpty = hasUnconsumedHistoryUnderParallel(parentBranch.branchPath, ordinal);
+      if (ordered.length === 0) {
+        if (unconsumedEmpty !== null) {
+          setFatal(
+            "nondeterministic_workflow",
+            "branch_history",
+            "unconsumed history at parallel boundary: " + unconsumedEmpty,
+          );
+          return await NEVER;
+        }
+        return [];
+      }
+      var results = new Array(ordered.length);
+      var errors = new Array(ordered.length);
+      var nextIndex = 0;
+      var active = 0;
+      var blockedCount = 0;
+      while (true) {
+        while (nextIndex < ordered.length && active < effective) {
+          var index = nextIndex;
+          nextIndex += 1;
+          active += 1;
+          var branch = makeBranch(branchPathFor(parentBranch, ordinal, index));
+          var itemClone;
+          try {
+            itemClone = deepFreeze(cloneJson(ordered[index]));
+          } catch (error) {
+            setFatal("policy_violation", "invalid_arguments", "parallel item is not finite JSON");
+            return await NEVER;
+          }
+          var runResult;
+          try {
+            runResult = withBranchContext(branch, function () {
+              return run(itemClone, index);
+            });
+          } catch (error) {
+            runResult = Promise.reject(error);
+          }
+          var runPromise = Promise.resolve(runResult);
+          var race = await Promise.race([
+            runPromise.then(
+              function (value) { return { kind: "value", value: value }; },
+              function (error) { return { kind: "error", error: error }; },
+            ),
+            branch.blockedPromise.then(function () { return { kind: "blocked" }; }),
+          ]);
+          if (fatal !== null || finalized) return await NEVER;
+          if (race.kind === "blocked") {
+            blockedCount += 1;
+            continue;
+          }
+          active -= 1;
+          if (race.kind === "value") {
+            if (hasUnawaitedForBranch(branch)) {
+              setFatal(
+                "policy_violation",
+                "floating_promise",
+                "unawaited operation in parallel branch " + branch.branchPath,
+              );
+              return await NEVER;
+            }
+            var clonedResult;
+            try {
+              clonedResult = cloneJson(race.value);
+            } catch (error) {
+              setFatal("policy_violation", "non_json_result", "branch result is not finite JSON");
+              return await NEVER;
+            }
+            results[index] = clonedResult;
+            var unconsumedBranch = hasUnconsumedHistoryUnder(branch.branchPath);
+            if (unconsumedBranch !== null) {
+              setFatal(
+                "nondeterministic_workflow",
+                "branch_history",
+                "unconsumed history at branch boundary: " + unconsumedBranch,
+              );
+              return await NEVER;
+            }
+          } else {
+            errors[index] = race.error;
+          }
+        }
+        if (fatal !== null || finalized) return await NEVER;
+        if (nextIndex >= ordered.length && active === 0) {
+          var unconsumedParallel = hasUnconsumedHistoryUnderParallel(parentBranch.branchPath, ordinal);
+          if (unconsumedParallel !== null) {
+            setFatal(
+              "nondeterministic_workflow",
+              "branch_history",
+              "unconsumed history at parallel boundary: " + unconsumedParallel,
+            );
+            return await NEVER;
+          }
+          var typedErrors = [];
+          for (var errorIndex = 0; errorIndex < ordered.length; errorIndex += 1) {
+            if (errors[errorIndex] === undefined) continue;
+            var branchError = errors[errorIndex];
+            if (branchError instanceof WorkflowOperationError || (branchError && branchError.__argosOperationFailure === true)) {
+              typedErrors.push(branchError);
+            } else {
+              typedErrors.push(
+                new WorkflowOperationError({
+                  code: "workflow_error",
+                  message: String(
+                    branchError && branchError.message ? branchError.message : "parallel branch failed",
+                  ).slice(0, 500),
+                }),
+              );
+            }
+          }
+          if (typedErrors.length > 0) throw new WorkflowAggregateError(typedErrors);
+          return results;
+        }
+        if (blockedCount > 0) {
+          blockBranch(parentBranch);
+          return await NEVER;
+        }
+        blockBranch(parentBranch);
+        return await NEVER;
+      }
+    }
+
+    function parallel(items, run, options) {
+      if (fatal !== null || finalized) return neverCall(branchNow());
+      var parentBranch = branchNow();
+      if (parentBranch === null) {
+        setFatal("policy_violation", "no_branch", "parallel outside workflow");
+        return neverCall(null);
+      }
+      var ordinal = parentBranch.ordinal;
+      parentBranch.ordinal = ordinal + 1;
+      if (!Array.isArray(items) || typeof run !== "function") {
+        setFatal("policy_violation", "invalid_arguments", "parallel requires an items array and callback");
+        return neverCall(parentBranch);
+      }
+      if (items.length > maxFanout) {
+        setFatal(
+          "fanout_limit",
+          "fanout_limit",
+          "parallel fanout " + String(items.length) + " exceeds " + String(maxFanout),
+        );
+        return neverCall(parentBranch);
+      }
+      var ordered;
+      try {
+        canon(items);
+        ordered = cloneJson(items);
+        if (!Array.isArray(ordered)) throw new Error("not_array");
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", "parallel items are not finite JSON");
+        return neverCall(parentBranch);
+      }
+      var requested;
+      if (options !== undefined && options !== null) {
+        if (!isPlainRecord(options)) {
+          setFatal("policy_violation", "invalid_arguments", "parallel options must be an object");
+          return neverCall(parentBranch);
+        }
+        var optionKeys = Object.keys(options).sort();
+        if (optionKeys.length > 1 || (optionKeys.length === 1 && optionKeys[0] !== "concurrency")) {
+          setFatal("policy_violation", "invalid_arguments", "parallel options contain unsupported fields");
+          return neverCall(parentBranch);
+        }
+        if (options.concurrency === undefined) {
+          requested = ordered.length === 0 ? 0 : Math.min(ordered.length, maxWorkers);
+        } else {
+          requested = options.concurrency;
+          if (
+            typeof requested !== "number" ||
+            !Number.isFinite(requested) ||
+            Math.floor(requested) !== requested ||
+            requested < 1
+          ) {
+            setFatal("policy_violation", "invalid_arguments", "concurrency must be a positive integer");
+            return neverCall(parentBranch);
+          }
+          if (ordered.length > 0 && requested > maxWorkers) {
+            setFatal(
+              "worker_limit",
+              "worker_limit",
+              "parallel concurrency " + String(requested) + " exceeds " + String(maxWorkers),
+            );
+            return neverCall(parentBranch);
+          }
+        }
+      } else {
+        requested = ordered.length === 0 ? 0 : Math.min(ordered.length, maxWorkers);
+      }
+      var effective;
+      if (ordered.length === 0) effective = 0;
+      else effective = Math.max(1, Math.min(Math.floor(requested), ordered.length, maxWorkers));
+      var args = { items: ordered, concurrency: effective };
+      var argCanonical;
+      try {
+        argCanonical = canon(args);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", "parallel arguments are not finite JSON");
+        return neverCall(parentBranch);
+      }
+      var key = runId + ":" + parentBranch.branchPath + ":" + String(ordinal);
+      var historical = history[key];
+      if (historical === undefined) {
+        addCommand(
+          {
+            kind: "parallel",
+            branchPath: parentBranch.branchPath,
+            ordinal: ordinal,
+            args: args,
+            schema: null,
+          },
+          key,
+        );
+        if (fatal !== null) return neverCall(parentBranch);
+        blockBranch(parentBranch);
+        return neverCall(parentBranch);
+      }
+      if (historical.kind !== "parallel") {
+        setFatal("nondeterministic_workflow", "kind", "operation " + key + " changed kind");
+        return neverCall(parentBranch);
+      }
+      if ((historical.branchCount === null || historical.branchCount === undefined ? null : historical.branchCount) !== ordered.length) {
+        setFatal("nondeterministic_workflow", "branch_count", "operation " + key + " changed branch count");
+        return neverCall(parentBranch);
+      }
+      if ((historical.schemaCanonical === null || historical.schemaCanonical === undefined ? null : historical.schemaCanonical) !== null) {
+        setFatal("nondeterministic_workflow", "output_schema", "operation " + key + " changed output schema");
+        return neverCall(parentBranch);
+      }
+      if (historical.argCanonical !== argCanonical) {
+        setFatal("nondeterministic_workflow", "argument", "operation " + key + " changed arguments");
+        return neverCall(parentBranch);
+      }
+      var traceArgs;
+      try {
+        traceArgs = cloneJson(args);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", "parallel arguments are not finite JSON");
+        return neverCall(parentBranch);
+      }
+      recordConsumed(key, {
+        key: key,
+        branchPath: parentBranch.branchPath,
+        ordinal: ordinal,
+        kind: "parallel",
+        args: traceArgs,
+        schema: null,
+      });
+      if (fatal !== null) return neverCall(parentBranch);
+      if (historical.status === "failed") {
+        return rejectedCall(operationError(historical.failure), parentBranch);
+      }
+      return trackParallelPromise(executeParallel(parentBranch, ordered, run, effective, ordinal), parentBranch);
+    }
+
+    function findUnawaited() {
+      return hasUnawaitedAny();
     }
 
     function handleUserResult(value) {
@@ -569,14 +988,9 @@
 
     function handleUserReject(error) {
       if (fatal !== null || finalized) return;
-      var consumptionError = historyConsumptionError();
-      if (consumptionError !== null) {
-        setFatal("nondeterministic_workflow", "return", consumptionError);
-        return;
-      }
       var failure;
-      if (error && error.__argosOperationFailure === true) {
-        var raw = error.failure || { code: "operation_failed", message: "operation failed" };
+      if (error instanceof WorkflowOperationError || (error && error.__argosOperationFailure === true)) {
+        var raw = (error && error.failure) || { code: "operation_failed", message: "operation failed" };
         failure = { code: String(raw.code), message: String(raw.message).slice(0, 500) };
       } else {
         failure = { code: "workflow_error", message: "workflow raised an uncaught error" };
@@ -627,23 +1041,31 @@
     function start(definition, ctx, inputValue) {
       if (fatal !== null || finalized) return;
       rootBranch = makeBranch("");
+      deepFreeze(inputValue);
       var promise;
       try {
-        promise = Promise.resolve(definition.run(ctx, inputValue));
+        promise = Promise.resolve(
+          withBranchContext(rootBranch, function () {
+            return definition.run(ctx, inputValue);
+          }),
+        );
       } catch (error) {
         userSettled = true;
         handleUserReject(error);
         return;
       }
-      promise.then(function (value) {
-        if (userSettled) return;
-        userSettled = true;
-        handleUserResult(value);
-      }, function (error) {
-        if (userSettled) return;
-        userSettled = true;
-        handleUserReject(error);
-      });
+      promise.then(
+        function (value) {
+          if (userSettled) return;
+          userSettled = true;
+          handleUserResult(value);
+        },
+        function (error) {
+          if (userSettled) return;
+          userSettled = true;
+          handleUserReject(error);
+        },
+      );
       rootBranch.blockedPromise.then(function () {
         scheduleBlockedCheck();
       });
@@ -652,19 +1074,25 @@
     function unsupported(kind) {
       return function () {
         if (fatal === null && !finalized) {
-          setFatal("policy_violation", "unsupported_operation", "operation kind is not supported in this phase: " + kind);
+          setFatal(
+            "policy_violation",
+            "unsupported_operation",
+            "operation kind is not supported in this phase: " + kind,
+          );
         }
-        return neverCall();
+        return neverCall(branchNow());
       };
     }
 
     var replayContext = {
       agent: function (options) {
-        return operation("agent", options);
+        return agent(options);
       },
       gate: unsupported("gate"),
       sleep: unsupported("sleep"),
-      parallel: unsupported("parallel"),
+      parallel: function (items, run, options) {
+        return parallel(items, run, options);
+      },
     };
 
     return {

@@ -157,7 +157,7 @@ const ReplaySleepArgsSchema = z.strictObject({
 });
 const ReplayParallelArgsSchema = z.strictObject({
   items: z.array(z.unknown()).max(V2_LIMITS.maxFanout),
-  concurrency: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun),
+  concurrency: z.number().int().min(0).max(V2_LIMITS.maxConcurrentWorkersPerRun),
 });
 
 export const ReplayAgentCommandDraftSchema = z.strictObject({
@@ -207,7 +207,7 @@ export const ReplayHistoryEntrySchema = z.strictObject({
   argDigest: DigestSchema,
   schemaDigest: DigestSchema.nullable(),
   branchCount: z.number().int().min(0).max(V2_LIMITS.maxFanout).nullable(),
-  concurrency: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun).nullable(),
+  concurrency: z.number().int().min(0).max(V2_LIMITS.maxConcurrentWorkersPerRun).nullable(),
   result: z.unknown().nullable(),
   failure: FailureSchema.nullable(),
 });
@@ -238,7 +238,7 @@ export const ReplayOutcomeSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     kind: z.literal("blocked"),
-    commands: z.array(ReplayCommandDraftSchema).max(1),
+    commands: z.array(ReplayCommandDraftSchema).max(64),
     pendingKeys: ReplayPendingKeysSchema,
     consumed: ReplayConsumedSchema,
   }),
@@ -333,6 +333,8 @@ export const HelperReplayRequestSchema = z.strictObject({
   input: z.unknown(),
   history: z.array(ReplayHistoryEntrySchema).max(1_000),
   wallMs: z.number().int().min(1).max(V2_LIMITS.evalWallMs),
+  maxFanout: z.number().int().min(1).max(V2_LIMITS.maxFanout),
+  maxConcurrentWorkersPerRun: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun),
 });
 
 export interface HelperReplayRequest {
@@ -348,6 +350,8 @@ export interface HelperReplayRequest {
   readonly input: JsonValue;
   readonly history: readonly ReplayHistoryEntryInput[];
   readonly wallMs: number;
+  readonly maxFanout: number;
+  readonly maxConcurrentWorkersPerRun: number;
 }
 
 export const HelperRequestSchema = z.union([
@@ -421,7 +425,24 @@ function validateReplayValue(value: unknown, maxBytes: number, label: string): J
 
 function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
   if (entry.result !== null) validateReplayValue(entry.result, V2_LIMITS.maxResultBytes, "history result");
-  if (entry.status === "settled" && entry.result === null) {
+  if (entry.kind === "parallel") {
+    if (
+      entry.status !== "settled" ||
+      entry.result !== null ||
+      entry.failure !== null ||
+      entry.schemaCanonical !== null ||
+      entry.schemaDigest !== null ||
+      entry.branchCount === null ||
+      entry.concurrency === null ||
+      entry.branchCount > V2_LIMITS.maxFanout ||
+      (entry.branchCount === 0
+        ? entry.concurrency !== 0
+        : entry.concurrency < 1 ||
+          entry.concurrency > Math.min(entry.branchCount, V2_LIMITS.maxConcurrentWorkersPerRun))
+    ) {
+      throw new ArgosV2Error("invalid_result", "parallel replay history entry shape is invalid");
+    }
+  } else if (entry.status === "settled" && entry.result === null) {
     throw new ArgosV2Error("invalid_result", "settled replay history needs a result");
   }
   if (entry.status === "failed" && entry["failure"] === null) {
@@ -486,6 +507,16 @@ function validateReplayCommandDraft(command: ReplayCommandDraft): void {
     for (const item of command.args.items) {
       validateReplayValue(item, V2_LIMITS.maxJsonValueBytes, "parallel item");
     }
+    if (command.args.items.length === 0) {
+      if (command.args.concurrency !== 0) {
+        throw new ArgosV2Error("invalid_command", "empty parallel input must freeze concurrency 0");
+      }
+    } else if (
+      command.args.concurrency < 1 ||
+      command.args.concurrency > Math.min(command.args.items.length, V2_LIMITS.maxConcurrentWorkersPerRun)
+    ) {
+      throw new ArgosV2Error("invalid_command", "parallel concurrency is outside its effective bound");
+    }
   }
 }
 
@@ -505,6 +536,8 @@ function validateReplayConsumedTrace(consumed: unknown): void {
   if (!Array.isArray(consumed) || consumed.length > 1_000) {
     throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace is invalid");
   }
+  const lastOrdinalByBranch = new Map<string, number>();
+  const consumedByPathOrdinal = new Map<string, { readonly kind: string }>();
   for (const entry of consumed) {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
       throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace entry is invalid");
@@ -516,6 +549,47 @@ function validateReplayConsumedTrace(consumed: unknown): void {
     ) {
       throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace entry is incomplete");
     }
+    const key = record["key"];
+    const branchPath = record["branchPath"];
+    const ordinal = record["ordinal"];
+    const kind = record["kind"];
+    if (
+      typeof key !== "string" ||
+      key.length === 0 ||
+      typeof branchPath !== "string" ||
+      typeof ordinal !== "number" ||
+      !Number.isInteger(ordinal) ||
+      ordinal < 0 ||
+      typeof kind !== "string"
+    ) {
+      throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace identity is invalid");
+    }
+    const previous = lastOrdinalByBranch.get(branchPath);
+    const expectedOrdinal = previous === undefined ? 0 : previous + 1;
+    if (ordinal !== expectedOrdinal) {
+      throw new ArgosV2Error(
+        "nondeterministic_workflow",
+        "replayed history trace is out of branch-local causal order",
+      );
+    }
+    if (branchPath !== "") {
+      const segments = branchPath.split("/");
+      const last = segments[segments.length - 1] ?? "";
+      const match = /^(\d+)\.(\d+)$/u.exec(last);
+      if (match === null) {
+        throw new ArgosV2Error("nondeterministic_workflow", "replayed history trace branch path is invalid");
+      }
+      const parentPath = segments.slice(0, -1).join("/");
+      const parent = consumedByPathOrdinal.get(`${parentPath}#${String(Number(match[1]))}`);
+      if (parent === undefined || parent.kind !== "parallel") {
+        throw new ArgosV2Error(
+          "nondeterministic_workflow",
+          "replayed descendant history was consumed before its parent container",
+        );
+      }
+    }
+    lastOrdinalByBranch.set(branchPath, ordinal);
+    consumedByPathOrdinal.set(`${branchPath}#${String(ordinal)}`, { kind });
     try {
       validateReplayValue(record["args"], V2_LIMITS.maxJsonValueBytes, "replayed arguments");
       const schema = record["schema"];

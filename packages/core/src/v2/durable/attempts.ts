@@ -75,6 +75,10 @@ export function recordWorkerAttemptIntent(
     projectRoot: request.projectRoot,
     projectMatchedRoot: request.projectMatchedRoot,
     workerWriteMode: request.workerWriteMode,
+    exclusiveCheckout:
+      request.exclusiveCheckout === true ||
+      (request.exclusiveCheckout === undefined && request.workerWriteMode !== "read-only"),
+    checkoutHeld: false,
     name: request.name,
     labels,
     phase: "intended",
@@ -268,6 +272,10 @@ export function workerAttemptRequestFromHistory(
     projectRoot: attempt.projectRoot,
     projectMatchedRoot: attempt.projectMatchedRoot,
     workerWriteMode: attempt.workerWriteMode as WorkerAttemptIdentity["workerWriteMode"],
+    exclusiveCheckout:
+      attempt.exclusiveCheckout === true ||
+      attempt.workerWriteMode !== "read-only" ||
+      entry.exclusiveCheckout === true,
     limits,
     deadlineAt: history.deadlineAt,
     requireCostCap: options["requireCostCap"] === true,

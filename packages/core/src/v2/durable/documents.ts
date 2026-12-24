@@ -22,6 +22,7 @@ export const V2_RECEIPT_DOC_KIND = "argos.v2.receipt";
 export const V2_EVENTS_DOC_KIND = "argos.v2.events";
 export const V2_RUNS_INDEX_DOC_KIND = "argos.v2.runs";
 export const V2_HISTORY_DOC_KIND = "argos.v2.history";
+export const V2_CAPACITY_DOC_KIND = "argos.v2.capacity";
 
 export const V2_ROOT_TASK_NAME = "argos.v2.root";
 export const V2_EXTENSION_NAME = "argos.v2";
@@ -252,6 +253,10 @@ export type V2HistoryEntryValue = {
   schemaDigest: string | null;
   executor: string | null;
   target: string | null;
+  /** True when the operation must hold the home-wide canonical checkout exclusively. */
+  exclusiveCheckout: boolean;
+  /** True once this operation's active-worker reservation has been durably released. */
+  reservationReleased: boolean;
   branchCount: number | null;
   concurrency: number | null;
   status: "pending" | "settled" | "failed";
@@ -300,6 +305,10 @@ export type V2WorkerAttemptState = {
   projectRoot: string;
   projectMatchedRoot: string;
   workerWriteMode: string;
+  /** Frozen access classification: unsafe/shared checkout workers run exclusively home-wide. */
+  exclusiveCheckout: boolean;
+  /** Whether this attempt currently counts in the home-wide checkout occupancy/lock. */
+  checkoutHeld: boolean;
   name: string;
   labels: Record<string, string>;
   phase: V2WorkerAttemptPhase;
@@ -342,7 +351,7 @@ export type V2HistoryDocumentValue = {
   reservations: V2ReservationCounts;
   result: JsonValue | null;
   failure: Failure | null;
-  fence: { cancelled: boolean; at: number | null };
+  fence: { cancelled: boolean; at: number | null; fatal?: Failure | null };
   suspension: V2HistorySuspension | null;
   workerAttempts: V2WorkerAttemptState[];
   unresolvedWorkers: V2UnresolvedWorker[];
@@ -365,6 +374,8 @@ function cloneHistoryEntry(entry: V2HistoryEntryValue): V2HistoryEntryValue {
     schemaDigest: entry.schemaDigest,
     executor: entry.executor,
     target: entry.target,
+    exclusiveCheckout: entry.exclusiveCheckout,
+    reservationReleased: entry.reservationReleased,
     branchCount: entry.branchCount,
     concurrency: entry.concurrency,
     status: entry.status,
@@ -398,7 +409,10 @@ function cloneHistory(seed: V2HistoryDocumentValue): V2HistoryDocumentValue {
     reservations: { ...seed.reservations },
     result: seed.result === null ? null : (JSON.parse(JSON.stringify(seed.result)) as JsonValue),
     failure: cloneFailure(seed.failure),
-    fence: { ...seed.fence },
+    fence:
+      seed.fence.fatal === undefined
+        ? { ...seed.fence }
+        : { ...seed.fence, fatal: cloneFailure(seed.fence.fatal) },
     suspension:
       seed.suspension === null
         ? null
@@ -437,6 +451,8 @@ function cloneWorkerAttempt(attempt: V2WorkerAttemptState): V2WorkerAttemptState
     projectRoot: attempt.projectRoot,
     projectMatchedRoot: attempt.projectMatchedRoot,
     workerWriteMode: attempt.workerWriteMode,
+    exclusiveCheckout: attempt.exclusiveCheckout,
+    checkoutHeld: attempt.checkoutHeld,
     name: attempt.name,
     labels,
     phase: attempt.phase,
@@ -498,6 +514,24 @@ export const HistoryDocumentFamily = defineDocFamily<
   family: true,
   scope: "session",
   initial: (seed) => cloneHistory(seed),
+  checkpointWhen: () => true,
+});
+
+// ------------------------------------------------------------------ shared home worker capacity
+
+export type CapacityDocumentValue = {
+  activeWorkers: number;
+  /** Active worker leases per canonical project checkout. */
+  checkoutWorkers: Record<string, number>;
+  /** The one launch ID currently holding a checkout exclusively, per canonical project root. */
+  exclusiveCheckouts: Record<string, string>;
+};
+
+export const CapacityDoc = defineDoc<CapacityDocumentValue>({
+  kind: V2_CAPACITY_DOC_KIND,
+  version: 1,
+  scope: "session",
+  initial: () => ({ activeWorkers: 0, checkoutWorkers: {}, exclusiveCheckouts: {} }),
   checkpointWhen: () => true,
 });
 

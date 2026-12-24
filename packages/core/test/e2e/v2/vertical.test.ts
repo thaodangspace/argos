@@ -605,19 +605,20 @@ describe("v2 Phase 11 vertical CLI slice", () => {
           ),
         })),
       );
+      // Admission returns queued; a receipt replay reads the run's current status.
+      const queuedIds = new Set<string>();
+      const runIdById = new Map<string, string>();
       for (const { plan, result } of results) {
         expect(result.code, `client ${String(plan.index)}: ${result.stderr}`).toBe(0);
         const parsed = JSON.parse(result.stdout) as { readonly runId: string; readonly status: string };
-        expect(parsed.status).toBe("queued");
-      }
-      const runIdById = new Map<string, string>();
-      for (const { plan, result } of results) {
-        const parsed = JSON.parse(result.stdout) as { readonly runId: string };
+        expect(["queued", "suspended"]).toContain(parsed.status);
+        if (parsed.status === "queued") queuedIds.add(plan.id);
         const previous = runIdById.get(plan.id);
         if (previous === undefined) runIdById.set(plan.id, parsed.runId);
         else expect(parsed.runId).toBe(previous);
       }
       expect(new Set(runIdById.values()).size).toBe(10);
+      expect(queuedIds).toEqual(new Set(runIdById.keys()));
 
       const status = await runCli(fixture, ["daemon", "status", "--json"]);
       expect(status.code, status.stderr).toBe(0);
@@ -631,6 +632,23 @@ describe("v2 Phase 11 vertical CLI slice", () => {
       expect(metadata.pid).toBe(ownerPid);
       const owners = psPidsContaining(fixture.home).filter((pid) => pidAlive(pid));
       expect(owners).toContain(ownerPid);
+
+      // The fixture's private hc socket is absent. Check every run, even if both clients
+      // saw queued, then replay one request after advancement without depending on race timing.
+      for (const runId of runIdById.values()) {
+        await expect.poll(async () => {
+          const detail = await runCli(fixture, ["status", runId, "--json"]);
+          expect(detail.code, detail.stderr).toBe(0);
+          return (JSON.parse(detail.stdout) as { run: unknown }).run;
+        }, { timeout: 10_000 }).toMatchObject({
+          status: "suspended",
+          suspensionReason: expect.stringMatching(/^adapter_missing:/),
+        });
+      }
+      expect(await submitCli(fixture, "race-0", "goal-0")).toEqual({
+        runId: runIdById.get("race-0"),
+        status: "suspended",
+      });
 
       const list = await runCli(fixture, ["ls", "--json"]);
       expect(list.code, list.stderr).toBe(0);

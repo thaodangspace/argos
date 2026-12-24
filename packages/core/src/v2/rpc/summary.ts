@@ -141,6 +141,12 @@ export function buildRunDetail(
     launchIds: entry.launchIds.slice(-16),
     failureCode: entry.failure === null ? null : entry.failure.code,
     timing: operationTiming(history, entry.key),
+    ...(entry.kind === "parallel"
+      ? {
+          branchCount: entry.branchCount ?? 0,
+          concurrency: entry.concurrency ?? 0,
+        }
+      : {}),
   }));
 
   detail.attempts = history.workerAttempts.map(
@@ -157,6 +163,7 @@ export function buildRunDetail(
       cleanupReason: attempt.cleanupReason,
       failureCode: attempt.failure === null ? null : attempt.failure.code,
       timing: { startedAt: attempt.startedAt, updatedAt: attempt.updatedAt },
+      workerWriteMode: attempt.workerWriteMode as "read-only" | "isolated-worktree",
     }),
   );
 

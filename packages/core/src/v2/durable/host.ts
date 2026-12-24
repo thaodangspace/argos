@@ -87,6 +87,7 @@ import {
   type WorkerLaunchResult,
   type WorkerPortRegistry,
 } from "../adapters/port.js";
+import { decideSharedWorkerAccess } from "../adapters/access.js";
 import {
   assertWorkerAdapterCapabilities,
   deriveWorkerLabels,
@@ -104,6 +105,10 @@ import {
 } from "./worker.js";
 import { workerAttemptRequestFromHistory } from "./attempts.js";
 import { reconcileCancelledRun, RunLaunchFence } from "./cancel.js";
+import {
+  releaseTerminalActiveWorkers,
+  setHomeCapacityState,
+} from "./parallel.js";
 import {
   checkSchemaValue,
   copyHistoryDocument,
@@ -324,8 +329,8 @@ function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean
   return (options as Record<string, unknown>)["requireCostCap"] === true;
 }
 
-/** SDK operations supported by the Phase 11 workflow evaluator. */
-const WORKFLOW_SUPPORTED_OPERATIONS = ["agent"] as const;
+/** SDK operations supported by the Phase 12 workflow evaluator (gate/sleep still refused). */
+const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "parallel"] as const;
 
 // ------------------------------------------------------------------ host
 
@@ -527,6 +532,17 @@ export class V2Host {
     });
     hostRef = host;
     if (workflowMode) {
+      try {
+        await host.#ensureHomeCapacity();
+        await host.#reconcileRecoveredAttempts();
+      } catch (error) {
+        try {
+          await host.close();
+        } catch {
+          // Preserve the fail-closed startup refusal.
+        }
+        throw error;
+      }
       host.#harness.resume();
     }
     return host;
@@ -543,6 +559,60 @@ export class V2Host {
   #assertOpen(): void {
     if (this.#closed) {
       throw new ArgosV2Error("lock_unavailable", "the argos v2 host is closed");
+    }
+  }
+
+  /**
+   * Rebuild the shared home worker/checkout capacity from the authoritative per-run histories in
+   * one serialized transaction. Every indexed history must be readable and valid (fail closed,
+   * never silently dropping a live reservation), and the rebuild cannot race a dispatch commit.
+   */
+  async #ensureHomeCapacity(): Promise<void> {
+    try {
+      await this.#harness.commit(async (tx: Tx) => {
+        const index = (await tx.doc(RunsIndexDoc)) as unknown as { readonly ids: unknown[] };
+        const ids = index.ids.filter((id): id is string => typeof id === "string");
+        let active = 0;
+        const checkoutWorkers: Record<string, number> = {};
+        const exclusiveCheckouts: Record<string, string> = {};
+        for (const runId of ids) {
+          const raw = await tx.doc(HistoryDocumentFamily, runId, emptyHistoryDocSeed(runId));
+          let history;
+          try {
+            history = validateHistoryDocument(raw, runId);
+          } catch (error) {
+            throw new ArgosV2Error(
+              "invalid_run_state",
+              `home capacity rebuild could not validate history for run ${runId}`,
+              { cause: error },
+            );
+          }
+          active += history.reservations.activeWorkers;
+          for (const attempt of history.workerAttempts) {
+            if (!attempt.checkoutHeld) continue;
+            const root = attempt.projectRoot;
+            checkoutWorkers[root] = (checkoutWorkers[root] ?? 0) + 1;
+            if (attempt.exclusiveCheckout) {
+              const holder = exclusiveCheckouts[root];
+              if (holder !== undefined && holder !== attempt.launchId) {
+                throw new ArgosV2Error(
+                  "invalid_run_state",
+                  "home capacity rebuild found two conflicting exclusive checkout holders",
+                );
+              }
+              exclusiveCheckouts[root] = attempt.launchId;
+            }
+          }
+        }
+        await setHomeCapacityState(tx, {
+          activeWorkers: active,
+          checkoutWorkers,
+          exclusiveCheckouts,
+        });
+      }, this.#context);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) throw error;
+      throw new ArgosV2Error("invalid_run_state", "home capacity rebuild failed", { cause: error });
     }
   }
 
@@ -859,6 +929,7 @@ export class V2Host {
 
   async recover(): Promise<void> {
     this.#assertOpen();
+    await this.#ensureHomeCapacity();
     await this.#reconcileRecoveredAttempts();
     this.#harness.resume();
     this.notifyWorkChanged();
@@ -942,8 +1013,85 @@ export class V2Host {
         suspend: { reason: "policy_denied: worker write mode is invalid", code: "policy_denied" },
       };
     }
-    const authorizations: V2DispatchAuthorizationEntry[] = [];
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const accessFor = (
+      executor: string,
+      branchConcurrent: boolean,
+    ): ReturnType<typeof decideSharedWorkerAccess> => {
+      const port = resolveWorkerAdapter(this.#adapters, executor);
+      const capabilities =
+        port !== undefined && isWorkerAttemptAdapter(port) ? port.capabilities : undefined;
+      return decideSharedWorkerAccess({
+        workerWriteMode,
+        ...(capabilities === undefined ? {} : { capabilities }),
+        branchConcurrent,
+        verifiedCheckout: false,
+        maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+      });
+    };
+    let sharedCap = effectiveLimits.maxConcurrentWorkersPerRun;
+    let anyExclusive = false;
+    for (const entry of history.entries) {
+      if (entry.status !== "pending" || entry.kind !== "agent" || entry.executor === null) continue;
+      const entryAccess = accessFor(entry.executor, entry.branchPath !== "");
+      if (!entryAccess.ok) {
+        return {
+          ok: false,
+          suspend: {
+            reason: `${entryAccess.code}: ${entryAccess.message}`,
+            code: entryAccess.code,
+          },
+        };
+      }
+      sharedCap = Math.min(sharedCap, entryAccess.maxConcurrentWorkers);
+      if (entryAccess.mode !== "enforced-read-only" || entry.exclusiveCheckout) anyExclusive = true;
+    }
+    const draftAuthorizations: Array<
+      Omit<V2DispatchAuthorizationEntry, "maxConcurrentWorkers"> & {
+        readonly maxConcurrentWorkers: number;
+      }
+    > = [];
     for (const command of commands) {
+      if (command.kind === "parallel") {
+        if (command.branchCount > effectiveLimits.maxFanout) {
+          return {
+            ok: false,
+            fatal: {
+              code: "fanout_limit",
+              message: `parallel fanout ${String(command.branchCount)} exceeds ${String(effectiveLimits.maxFanout)}`,
+            },
+          };
+        }
+        if (command.concurrency > effectiveLimits.maxConcurrentWorkersPerRun) {
+          return {
+            ok: false,
+            fatal: {
+              code: "worker_limit",
+              message: `parallel concurrency ${String(command.concurrency)} exceeds ${String(effectiveLimits.maxConcurrentWorkersPerRun)}`,
+            },
+          };
+        }
+        if (workerWriteMode === "isolated-worktree" && command.branchCount > 0) {
+          return {
+            ok: false,
+            suspend: {
+              reason:
+                "write_mode_unsupported: isolated-worktree parallel work requires a verified per-branch checkout",
+              code: "write_mode_unsupported",
+            },
+          };
+        }
+        draftAuthorizations.push({
+          role: "",
+          executor: "",
+          target: "",
+          limits: effectiveLimits,
+          workerWriteMode,
+          maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
+          exclusiveCheckout: false,
+        });
+        continue;
+      }
       if (command.kind !== "agent") {
         return {
           ok: false,
@@ -1054,15 +1202,35 @@ export class V2Host {
           };
         }
       }
-      authorizations.push({
+      const branchConcurrent = command.branchPath !== "";
+      const access = accessFor(executor, branchConcurrent);
+      if (!access.ok) {
+        return {
+          ok: false,
+          suspend: {
+            reason: `${access.code}: ${access.message}`,
+            code: access.code,
+          },
+        };
+      }
+      sharedCap = Math.min(sharedCap, access.maxConcurrentWorkers);
+      const exclusiveCheckout = access.mode !== "enforced-read-only";
+      if (exclusiveCheckout) anyExclusive = true;
+      draftAuthorizations.push({
         role,
         executor,
         target: frozenGrant.target,
-        limits: tightenLimits(frozenLimits, currentPolicy.limits),
+        limits: effectiveLimits,
         workerWriteMode,
+        maxConcurrentWorkers: access.maxConcurrentWorkers,
+        exclusiveCheckout,
       });
     }
-    void history;
+    const finalCap = anyExclusive ? 1 : sharedCap;
+    const authorizations: V2DispatchAuthorizationEntry[] = draftAuthorizations.map((entry) => ({
+      ...entry,
+      maxConcurrentWorkers: entry.executor === "" ? entry.maxConcurrentWorkers : finalCap,
+    }));
     return { ok: true, authorizations };
   }
 
@@ -1269,6 +1437,7 @@ export class V2Host {
       projectRoot: project.projectRoot,
       projectMatchedRoot: project.matchedRoot,
       workerWriteMode,
+      exclusiveCheckout: entry.exclusiveCheckout,
       limits: effectiveLimits,
       deadlineAt: history.deadlineAt,
       requireCostCap: requireCostCapOf(run),
@@ -1458,7 +1627,7 @@ export class V2Host {
     if (historyRaw === undefined || historyRaw.runId === "") return "terminal";
     const record = historyRaw as unknown as V2HistoryDocumentValue;
     if (record.fence?.cancelled === true || record.status === "cancelled") return "cancelled";
-    if (isTerminalStatus(record.status)) return "terminal";
+    if (record.fence?.fatal !== undefined || isTerminalStatus(record.status)) return "terminal";
     return "active";
   }
 
@@ -1746,6 +1915,7 @@ export class V2Host {
           now,
           frozenLimits,
         );
+        await releaseTerminalActiveWorkers(tx, historyDraft);
       }, this.#context);
       this.notifyWorkChanged();
       throw new ArgosV2Error("run_deadline_exceeded", "the run deadline elapsed");
@@ -1849,6 +2019,7 @@ export class V2Host {
           commitNow,
           limits,
         );
+        await releaseTerminalActiveWorkers(tx, historyDraft);
         expiredInsideCommit = true;
         return;
       }
@@ -1964,6 +2135,7 @@ export class V2Host {
         }
         const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
         markRunCancelled(historyDraft, runDraft, eventsDraft, now, limits);
+        await releaseTerminalActiveWorkers(tx, historyDraft, now);
         const numeric = Number(runDraft.rootTaskId);
         if (Number.isInteger(numeric)) rootTaskId = numeric;
       }, this.#context);

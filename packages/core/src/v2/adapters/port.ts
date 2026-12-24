@@ -40,6 +40,8 @@ export interface WorkerLaunchRequest {
   readonly projectRoot: string;
   readonly projectMatchedRoot: string;
   readonly workerWriteMode: WorkerWriteMode;
+  /** Frozen access classification: unsafe shared-checkout workers hold the checkout exclusively. */
+  readonly exclusiveCheckout?: boolean;
   readonly limits: V2PolicyLimits;
   readonly deadlineAt: number;
   /** Frozen requirement that a dollar cap be enforced; adapters without usage refuse it. */
