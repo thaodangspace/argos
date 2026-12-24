@@ -24,6 +24,7 @@ import {
   type HelperErrorPayload,
   type HelperSchemaRequest,
   type SchemaHelperResult,
+  type SupportedOperation,
 } from "./bridge.js";
 
 export const PINNED_COMPILER_VERSION = "7.0.2";
@@ -37,6 +38,11 @@ const coreDir = resolve(evaluatorDir, "../../..");
 const assetsDir = join(coreDir, "assets", "v2");
 const sdkTypesPath = join(assetsDir, "argos-sdk.d.ts");
 const sdkRuntimePath = join(assetsDir, "argos-sdk-runtime.js");
+
+export interface CompileWorkflowOptions {
+  /** Restricted SDK operation set for this compilation phase; omitted permits the full SDK. */
+  readonly supportedOperations?: readonly SupportedOperation[];
+}
 
 export interface PinnedAssets {
   readonly sdkVersion: string;
@@ -160,6 +166,7 @@ function throwHelperFailure(error: HelperErrorPayload): never {
 export async function compileWorkflowIsolated(
   assets: PinnedAssets,
   source: string,
+  options: CompileWorkflowOptions = {},
 ): Promise<CompileHelperResult> {
   const channelId = newChannelId();
   const request: HelperCompileRequest = {
@@ -170,6 +177,9 @@ export async function compileWorkflowIsolated(
     mode: "compile",
     source,
     sdkTypes: assets.sdkTypes,
+    ...(options.supportedOperations === undefined
+      ? {}
+      : { supportedOperations: [...options.supportedOperations] }),
   };
   const requestFrame = encodeHelperRequestFrame(request);
   const execution = await runIsolatedHelper({

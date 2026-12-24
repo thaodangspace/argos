@@ -13,6 +13,7 @@ import { dirname, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ArgosV2Error } from "@thaodangspace/argos-core/v2/errors";
+import { normalizeHcRoutingEnv } from "@thaodangspace/argos-core/v2/rpc";
 
 export const V2_DAEMON_INTERNAL_SUBCOMMAND = "__serve";
 export const V2_DAEMON_ENTRY_FILE = "index.js";
@@ -46,6 +47,7 @@ function safeParentValue(value: string | undefined, requireAbsolute = false): st
   return trimmed;
 }
 
+
 /**
  * Build the exact detached daemon spawn specification. The environment is allowlisted: only
  * runtime lookup paths and locale defaults survive; every `ARGOS_*` variable (including a v2
@@ -70,6 +72,7 @@ export function daemonSpawnSpec(options: DaemonSpawnOptions): DaemonSpawnSpec {
   };
   const home = safeParentValue(parentEnv["HOME"], true);
   if (home !== undefined) env["HOME"] = home;
+  Object.assign(env, normalizeHcRoutingEnv(parentEnv));
   const entryPath =
     options.entryPath ?? fileURLToPath(new URL(`./${V2_DAEMON_ENTRY_FILE}`, import.meta.url));
   if (!isAbsolute(entryPath) || entryPath.includes("\0")) {

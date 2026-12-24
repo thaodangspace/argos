@@ -197,9 +197,34 @@ function validateFrozenLaunch(request: WorkerAttemptIdentity, capabilities: Work
   return null;
 }
 
+/**
+ * A terminal must resolve to either the recorded template argv form (the fake port, only when the
+ * trusted template command is exactly the template name) or the exact real `sh -c <command>`
+ * wrapper whose command equals the trusted template command from `templates.list`.
+ */
+function argvMatchesTrustedTemplate(
+  argv: readonly string[],
+  template: string,
+  trustedCommand: string,
+  prompt: string | undefined,
+): boolean {
+  if (trustedCommand.length === 0 || trustedCommand.trim().length === 0) return false;
+  if (trustedCommand === template) {
+    if (argv.length === 1 && argv[0] === template) return true;
+    if (prompt !== undefined && argv.length === 2 && argv[0] === template && argv[1] === prompt) return true;
+  }
+  return (
+    argv.length === 3 &&
+    (argv[0] === "sh" || argv[0] === "/bin/sh") &&
+    argv[1] === "-c" &&
+    argv[2] === trustedCommand
+  );
+}
+
 function terminalMatches(
   request: WorkerAttemptIdentity,
   terminal: HcTerminal,
+  trustedCommand: string | undefined,
 ): { readonly ok: true; readonly handle: WorkerHandle } | { readonly ok: false; readonly reason: string } {
   if (typeof terminal.address !== "string" || terminal.address.length === 0 || terminal.address.length > 128) {
     return { ok: false, reason: "hc terminal address is missing" };
@@ -216,8 +241,11 @@ function terminalMatches(
   if (template === undefined || terminal.template !== template) {
     return { ok: false, reason: "hc terminal target does not match the frozen target" };
   }
-  if (terminal.argv.length > 0 && terminal.argv[0] !== template) {
-    return { ok: false, reason: "hc terminal argv does not match the frozen target" };
+  if (trustedCommand === undefined || trustedCommand.length === 0 || trustedCommand.trim().length === 0) {
+    return { ok: false, reason: "hc template command is not available for verification" };
+  }
+  if (!argvMatchesTrustedTemplate(terminal.argv, template, trustedCommand, promptOf(request))) {
+    return { ok: false, reason: "hc terminal argv does not match the trusted template command" };
   }
   if (terminal.cwd !== request.projectRoot) {
     return { ok: false, reason: "hc terminal working directory does not match the frozen project" };
@@ -264,14 +292,48 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
   const capabilities = HC_WORKER_CAPABILITIES;
   const readLines = options.readLines ?? HC_WORKER_READ_LINES;
   let catalog: HcCatalog | undefined = options.catalog;
-  if (catalog === undefined && options.templates !== undefined) {
-    catalog = HcCatalog.fromTemplates(options.templates);
+  const templateCommands = new Map<string, string>();
+  let templatesLoaded = false;
+  const rememberTemplates = (templates: readonly HcTemplate[]): void => {
+    templateCommands.clear();
+    for (const template of templates) {
+      if (template.error !== null) continue;
+      const name = template.name.trim();
+      if (name.length === 0) continue;
+      templateCommands.set(name, typeof template.command === "string" ? template.command : "");
+    }
+    templatesLoaded = true;
+  };
+  if (options.templates !== undefined) {
+    rememberTemplates(options.templates);
+    if (catalog === undefined) catalog = HcCatalog.fromTemplates(options.templates);
   }
 
-  async function ensureCatalog(): Promise<HcCatalog> {
-    if (catalog !== undefined) return catalog;
-    catalog = await HcCatalog.load(port);
+  async function ensureCatalogAndCommands(): Promise<HcCatalog> {
+    if (catalog !== undefined && templatesLoaded) return catalog;
+    const templates = await port.templatesList();
+    rememberTemplates(templates);
+    if (catalog === undefined) catalog = HcCatalog.fromTemplates(templates);
     return catalog;
+  }
+
+  async function trustedCommandFor(
+    request: WorkerAttemptIdentity,
+  ): Promise<{ readonly ok: true; readonly command: string; readonly template: string } | { readonly ok: false; readonly reason: string }> {
+    const template = hcTemplateOfTarget(request.target);
+    if (template === undefined) {
+      return { ok: false, reason: "hc worker target must be a canonical hc/<template>" };
+    }
+    try {
+      await ensureCatalogAndCommands();
+    } catch {
+      return { ok: false, reason: "hc template catalog is unavailable for command verification" };
+    }
+    const command = templateCommands.get(template);
+    if (command === undefined || command.length === 0 || command.trim().length === 0) {
+      return { ok: false, reason: "hc template command is not available for verification" };
+    }
+    return { ok: true, command, template };
   }
 
   const preparedKeys = new Map<string, true>();
@@ -382,6 +444,8 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
       if (protocol.status !== "ok") {
         return { status: "uncertain", reason: "hc protocol check did not prove a safe adoption scan" };
       }
+      const trusted = await trustedCommandFor(request);
+      if (!trusted.ok) return { status: "uncertain", reason: trusted.reason };
       const launchLabel = request.labels[WORKER_LABELS.launch];
       if (typeof launchLabel !== "string") return { status: "uncertain", reason: "hc launch label is missing" };
       let matches: HcTerminal[];
@@ -404,7 +468,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
       if (labelled.length > 1) {
         return { status: "uncertain", reason: "multiple hc terminals match the frozen launch labels" };
       }
-      const matched = terminalMatches(request, labelled[0] as HcTerminal);
+      const matched = terminalMatches(request, labelled[0] as HcTerminal, trusted.command);
       if (!matched.ok) return { status: "mismatch", reason: matched.reason };
       return { status: "found", handle: matched.handle };
     },
@@ -432,7 +496,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
       if (protocol.status === "uncertain") return { status: "uncertain", reason: protocol.reason };
       let targetCatalog: HcCatalog | undefined;
       try {
-        targetCatalog = await ensureCatalog();
+        targetCatalog = await ensureCatalogAndCommands();
       } catch {
         return { status: "uncertain", reason: "hc template catalog is unavailable before launch" };
       }
@@ -440,6 +504,15 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
         return {
           status: "failed",
           failure: { code: "operation_failed", message: "hc template is not offered by the core" },
+          confirmed: true,
+          retryable: false,
+        };
+      }
+      const trusted = await trustedCommandFor(request);
+      if (!trusted.ok) {
+        return {
+          status: "failed",
+          failure: { code: "operation_failed", message: trusted.reason },
           confirmed: true,
           retryable: false,
         };
@@ -466,6 +539,10 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
       preparedKeys.delete(key);
       const template = hcTemplateOfTarget(request.target) as string;
       const prompt = promptOf(request) as string;
+      const trustedCommand = templateCommands.get(template);
+      if (trustedCommand === undefined || trustedCommand.length === 0 || trustedCommand.trim().length === 0) {
+        return { status: "uncertain", reason: "hc template command is not available for verification" };
+      }
       try {
         const terminal = await port.runTerminal({
           argv: [template, prompt],
@@ -473,7 +550,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
           name: request.name,
           labels: { ...request.labels },
         });
-        const matched = terminalMatches(request, terminal);
+        const matched = terminalMatches(request, terminal, trustedCommand);
         if (!matched.ok) {
           return { status: "uncertain", reason: matched.reason };
         }
@@ -534,6 +611,8 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
     ): Promise<WorkerStatusResult> {
       const invalid = validateFrozenLaunch(request, capabilities);
       if (invalid !== null) return { status: "uncertain", reason: invalid };
+      const trusted = await trustedCommandFor(request);
+      if (!trusted.ok) return { status: "uncertain", reason: trusted.reason };
       let terminal: HcTerminal;
       try {
         terminal = await port.getTerminal(handle.address);
@@ -547,7 +626,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
         }
         return { status: "uncertain", reason: "hc terminal status was refused" };
       }
-      const matched = terminalMatches(request, terminal);
+      const matched = terminalMatches(request, terminal, trusted.command);
       if (!matched.ok) return { status: "uncertain", reason: matched.reason };
       const protocolState = terminal.status?.state ?? null;
       if (protocolState === "error") {
@@ -628,6 +707,8 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
       if (invalid !== null) return { status: "unresolved", reason: invalid };
       const removed = isRecord(handle) && typeof handle.address === "string" ? handle.address : "";
       if (removed.length === 0) return { status: "unresolved", reason: "hc handle address is missing" };
+      const trusted = await trustedCommandFor(request);
+      if (!trusted.ok) return { status: "unresolved", reason: trusted.reason };
       let terminal: HcTerminal;
       try {
         terminal = await port.getTerminal(removed);
@@ -641,7 +722,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
         }
         return { status: "unresolved", reason: "hc cleanup inspection was refused" };
       }
-      const matched = terminalMatches(request, terminal);
+      const matched = terminalMatches(request, terminal, trusted.command);
       if (!matched.ok) {
         return {
           status: "unresolved",

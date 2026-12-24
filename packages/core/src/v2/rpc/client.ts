@@ -57,6 +57,11 @@ import {
 } from "./protocol.js";
 
 export * from "./protocol.js";
+export {
+  HC_ROUTING_PATH_VARIABLES,
+  HC_ROUTING_SESSION_VARIABLE,
+  normalizeHcRoutingEnv,
+} from "../routing.js";
 export type { V2HomeIdentity } from "../home.js";
 export type { DaemonPaths } from "../platform/socket.js";
 export type { JsonValue } from "../json.js";

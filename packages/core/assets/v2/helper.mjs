@@ -1622,13 +1622,28 @@ function scanFunctionDefinitions(tokens, starts, declarations, contextName, runS
   return definitions;
 }
 
-function validateContextUsage(tokens, starts, runSig, callbacks, contextName) {
+function validateContextUsage(tokens, starts, runSig, callbacks, contextName, allowedMethods, restricted) {
   if (runSig === null) return;
   const expressionArrowIndices = new Set();
   for (const callback of callbacks) {
     if (callback.expressionBody && callback.arrowIndex >= 0) expressionArrowIndices.add(callback.arrowIndex);
   }
-  const allowedMethods = new Set(["agent", "parallel", "gate", "sleep"]);
+  const knownMethods = new Set(["agent", "parallel", "gate", "sleep"]);
+  const closureCode = restricted ? "policy_violation" : "unsupported_closure";
+  const unsupported = (method, token) => {
+    throw new HelperError(
+      "policy_violation",
+      `unsupported SDK operation: ${method} is not supported in this phase (${location(starts, token)})`,
+      [`policy_violation at ${location(starts, token)}`],
+    );
+  };
+  const rejectContextAlias = (token) => {
+    throw new HelperError(
+      closureCode,
+      `workflow context cannot be aliased, destructured or passed as a value (${location(starts, token)})`,
+      [`${closureCode} at ${location(starts, token)}`],
+    );
+  };
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token.kind !== "id" || token.value !== contextName) continue;
@@ -1637,28 +1652,41 @@ function validateContextUsage(tokens, starts, runSig, callbacks, contextName) {
     if (tokenIs(prev, "punct", ".") || tokenIs(prev, "punct", "?.")) continue;
     const next = tokens[index + 1];
     if (tokenIs(next, "punct", ":") && (tokenIs(prev, "punct", "{") || tokenIs(prev, "punct", ","))) continue;
+    if (tokenIs(next, "punct", "?.")) {
+      const optionalMethod = tokens[index + 2];
+      if (optionalMethod !== undefined && optionalMethod.kind === "id" && knownMethods.has(optionalMethod.value) && !allowedMethods.has(optionalMethod.value)) {
+        unsupported(optionalMethod.value, token);
+      }
+      rejectContextAlias(token);
+    }
+    if (tokenIs(next, "punct", "[")) {
+      const bracketKey = tokens[index + 2];
+      if (bracketKey !== undefined && bracketKey.kind === "str" && knownMethods.has(bracketKey.value) && !allowedMethods.has(bracketKey.value)) {
+        unsupported(bracketKey.value, token);
+      }
+      rejectContextAlias(token);
+    }
     if (!tokenIs(next, "punct", ".")) {
-      throw new HelperError(
-        "unsupported_closure",
-        `workflow context cannot be aliased, destructured or passed as a value (${location(starts, token)})`,
-        [`unsupported_closure at ${location(starts, token)}`],
-      );
+      rejectContextAlias(token);
     }
     const method = tokens[index + 2];
+    if (method !== undefined && method.kind === "id" && knownMethods.has(method.value) && !allowedMethods.has(method.value)) {
+      unsupported(method.value, token);
+    }
     const callOpen = tokens[index + 3];
     if (method === undefined || method.kind !== "id" || !allowedMethods.has(method.value) || !tokenIs(callOpen, "punct", "(")) {
       throw new HelperError(
-        "unsupported_closure",
+        closureCode,
         `workflow context must be used only through approved SDK methods (${location(starts, token)})`,
-        [`unsupported_closure at ${location(starts, token)}`],
+        [`${closureCode} at ${location(starts, token)}`],
       );
     }
     const close = matchingClose(tokens, index + 3, "(", ")");
     if (close < 0) {
       throw new HelperError(
-        "unsupported_closure",
+        closureCode,
         `workflow SDK call must be a direct call (${location(starts, token)})`,
-        [`unsupported_closure at ${location(starts, token)}`],
+        [`${closureCode} at ${location(starts, token)}`],
       );
     }
     const afterCall = tokens[close + 1];
@@ -1681,7 +1709,10 @@ function validateContextUsage(tokens, starts, runSig, callbacks, contextName) {
   }
 }
 
-function validateSourcePolicy(source) {
+function validateSourcePolicy(source, supportedOperations) {
+  const allOperations = ["agent", "parallel", "gate", "sleep"];
+  const restricted = supportedOperations !== undefined && supportedOperations !== null;
+  const allowedOperations = new Set(restricted ? supportedOperations : allOperations);
   const tokens = tokenizeSource(source);
   const starts = lineStarts(source);
   const declarations = collectDeclarations(tokens, starts);
@@ -1693,6 +1724,15 @@ function validateSourcePolicy(source) {
     const prev = tokens[index - 1];
     const next = tokens[index + 1];
     const loc = location(starts, token);
+
+    if (token.kind === "punct" && token.value === "\\") {
+      const code = restricted ? "policy_violation" : "unsupported_closure";
+      throw new HelperError(
+        code,
+        `escaped identifiers are not supported (${loc})`,
+        [`${code} at ${loc}`],
+      );
+    }
 
     if (token.kind === "id" && token.value === "import") {
       if (tokenIs(prev, "punct", ".")) continue;
@@ -1948,7 +1988,7 @@ function validateSourcePolicy(source) {
     }
   }
 
-  validateContextUsage(tokens, starts, runSig, callbacks, runSig.contextName);
+  validateContextUsage(tokens, starts, runSig, callbacks, runSig.contextName, allowedOperations, restricted);
   validateCaptures(tokens, starts, allDeclarations, runSig, callbacks, runSig.contextName);
   void diagnostics;
 }
@@ -2007,7 +2047,20 @@ function compileMode(request, args) {
   if (byteLength(request.sdkTypes) > MAX_SDK_BYTES) {
     throw new HelperError("invalid_request", `sdkTypes exceeds ${String(MAX_SDK_BYTES)} bytes`);
   }
-  validateSourcePolicy(request.source);
+  let supportedOperations = null;
+  if (request.supportedOperations !== undefined) {
+    const known = new Set(["agent", "parallel", "gate", "sleep"]);
+    if (
+      !Array.isArray(request.supportedOperations) ||
+      request.supportedOperations.length === 0 ||
+      request.supportedOperations.length > 4 ||
+      request.supportedOperations.some((entry) => typeof entry !== "string" || !known.has(entry))
+    ) {
+      throw new HelperError("invalid_request", "supportedOperations must be a bounded list of SDK operations");
+    }
+    supportedOperations = request.supportedOperations;
+  }
+  validateSourcePolicy(request.source, supportedOperations);
 
   try {
     fs.accessSync(args.compiler, fs.constants.X_OK);
@@ -2446,15 +2499,24 @@ function validateRequestShape(request, args) {
   if (args.mode !== "compile" && args.mode !== "schema" && args.mode !== "replay") {
     throw new HelperError("invalid_request", `unsupported helper mode: ${String(args.mode)}`);
   }
-  const expectedKeys =
-    args.mode === "compile"
-      ? ["channelId", "mode", "protocol", "sdkTypes", "source", "type", "version"]
-      : args.mode === "schema"
+  const actualKeys = Object.keys(request).sort();
+  if (args.mode === "compile") {
+    const requiredKeys = ["channelId", "mode", "protocol", "sdkTypes", "source", "type", "version"];
+    const optionalKeys = new Set(["supportedOperations"]);
+    if (
+      requiredKeys.some((key) => !Object.prototype.hasOwnProperty.call(request, key)) ||
+      actualKeys.some((key) => !requiredKeys.includes(key) && !optionalKeys.has(key))
+    ) {
+      throw new HelperError("invalid_frame", "helper request envelope has unexpected fields");
+    }
+  } else {
+    const expectedKeys =
+      args.mode === "schema"
         ? ["channelId", "compiled", "mode", "protocol", "sdkRuntime", "type", "version"]
         : ["channelId", "compiled", "history", "input", "invocationId", "mode", "protocol", "runId", "sdkRuntime", "type", "version", "wallMs"];
-  const actualKeys = Object.keys(request).sort();
-  if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, index) => key !== expectedKeys[index])) {
-    throw new HelperError("invalid_frame", "helper request envelope has unexpected fields");
+    if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, index) => key !== expectedKeys[index])) {
+      throw new HelperError("invalid_frame", "helper request envelope has unexpected fields");
+    }
   }
   return request;
 }

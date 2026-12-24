@@ -324,6 +324,9 @@ function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean
   return (options as Record<string, unknown>)["requireCostCap"] === true;
 }
 
+/** SDK operations supported by the Phase 11 workflow evaluator. */
+const WORKFLOW_SUPPORTED_OPERATIONS = ["agent"] as const;
+
 // ------------------------------------------------------------------ host
 
 export class V2Host {
@@ -345,6 +348,7 @@ export class V2Host {
   readonly #inflightLaunches = new Map<string, Map<string, Promise<WorkerLaunchResult>>>();
   readonly #workerPollMs: number;
   #workChangedListener: (() => void) | undefined;
+  readonly #workSubscribers = new Set<() => void>();
   #closed = false;
 
   private constructor(init: {
@@ -457,9 +461,9 @@ export class V2Host {
           return hostRef.cleanupWorkerAttempts(runId, launchIds);
         },
         ...(options.workflowHooks === undefined ? {} : { hooks: options.workflowHooks }),
-        ...(options.onWorkChanged === undefined
-          ? {}
-          : { notifyWorkChanged: options.onWorkChanged }),
+        notifyWorkChanged: () => {
+          hostRef?.notifyWorkChanged();
+        },
       };
       const operationTask = createWorkflowOperationTaskDefinition(services);
       workflowRootTask = createWorkflowRootTaskDefinition(services, operationTask);
@@ -498,7 +502,11 @@ export class V2Host {
       throw error;
     }
     const provider: ArtifactProvider =
-      options.artifactProvider ?? ((source: string) => validateWorkflowSource(source));
+      options.artifactProvider ??
+      ((source: string) =>
+        workflowMode
+          ? validateWorkflowSource(source, { supportedOperations: WORKFLOW_SUPPORTED_OPERATIONS })
+          : validateWorkflowSource(source));
     const host = new V2Host({
       harness,
       context,
@@ -591,7 +599,6 @@ export class V2Host {
       assertReceiptPayload(existing, homeIdentity, prepared.requestDigest);
       return this.#priorResult(existing);
     }
-
     const initialLimits = resolveNewAdmissionLimits(prepared, initialPolicy);
     const rawArtifact = await this.#obtainArtifact(prepared.source);
     const artifact = validateArtifactForAdmission(rawArtifact, initialLimits);
@@ -821,7 +828,28 @@ export class V2Host {
     this.#workChangedListener = listener;
   }
 
+  /**
+   * Subscribe to durable work-state notifications (used by `run.wait`). Returns an unsubscribe
+   * function; a listener throw never fails a durable transition.
+   */
+  subscribeWork(listener: () => void): () => void {
+    if (typeof listener !== "function") {
+      throw new ArgosV2Error("invalid_request", "a work-state listener must be a function");
+    }
+    this.#workSubscribers.add(listener);
+    return () => {
+      this.#workSubscribers.delete(listener);
+    };
+  }
+
   notifyWorkChanged(): void {
+    for (const listener of [...this.#workSubscribers]) {
+      try {
+        listener();
+      } catch {
+        // A wait subscriber must never fail a durable transition.
+      }
+    }
     try {
       this.#workChangedListener?.();
     } catch {

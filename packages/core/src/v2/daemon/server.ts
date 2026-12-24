@@ -31,12 +31,7 @@ import {
   DaemonStopParamsSchema,
   DaemonStopResultSchema,
   RpcFrameDecoder,
-  RunListParamsSchema,
-  RunListResultSchema,
-  RunStatusParamsSchema,
-  RunStatusResultSchema,
-  RunSubmitParamsSchema,
-  RunSubmitResultSchema,
+  RunWaitParamsSchema,
   V2_WORK_METHODS,
   buildRpcErrorResponse,
   buildRpcSuccessResponse,
@@ -47,8 +42,9 @@ import {
   type DaemonHelloResult,
   type DaemonStatusResult,
   type DaemonStopResult,
-  type RunInfo,
 } from "../rpc/protocol.js";
+import { handleRunsRpc } from "../rpc/runs.js";
+import { waitForRunTerminal } from "../rpc/wait.js";
 import type { DaemonAuth, DaemonPendingHello } from "./auth.js";
 import type { DaemonClock, DaemonLifecycle } from "./lifecycle.js";
 import type { V2DaemonHost } from "./owner.js";
@@ -165,6 +161,7 @@ export async function listenDaemonServer(options: DaemonServerOptions): Promise<
     onStopRequested,
   } = options;
   const sockets = new Set<Socket>();
+  const waitControllers = new Set<AbortController>();
   let closed = false;
 
   const server: Server = createServer((socket) => {
@@ -388,6 +385,7 @@ export async function listenDaemonServer(options: DaemonServerOptions): Promise<
           case "daemon.stop": {
             parseStrictResult(DaemonStopParamsSchema, request.params, "invalid_params", "stop params");
             lifecycle.beginStop();
+            for (const controller of waitControllers) controller.abort();
             stopRequested = true;
             const stop: DaemonStopResult = {
               stopping: true,
@@ -397,73 +395,26 @@ export async function listenDaemonServer(options: DaemonServerOptions): Promise<
             result = parseStrictResult(DaemonStopResultSchema, stop, "internal_error", "daemon stop");
             break;
           }
-          case "run.submit": {
-            const params = parseStrictResult(
-              RunSubmitParamsSchema,
-              request.params,
-              "invalid_params",
-              "run.submit params",
-            );
-            const admitted = await host.admit({
-              requestId: params.requestId,
-              source: params.source,
-              cwd: params.cwd,
-              ...(params.input === undefined ? {} : { input: params.input }),
-              ...(params.options === undefined ? {} : { options: params.options }),
-            });
-            result = parseStrictResult(RunSubmitResultSchema, admitted, "internal_error", "run.submit result");
+          case "run.submit":
+          case "run.status":
+          case "run.list":
+          case "run.cancel":
+          case "run.resume": {
+            result = await handleRunsRpc(request.method, request.params, host);
             break;
           }
-          case "run.status": {
-            const params = parseStrictResult(
-              RunStatusParamsSchema,
-              request.params,
-              "invalid_params",
-              "run.status params",
-            );
-            const run = await host.getRun(params.runId);
-            if (run === undefined) {
-              throw new ArgosV2Error("run_unknown", "no run has that id", { runId: params.runId });
+          case "run.wait": {
+            parseStrictResult(RunWaitParamsSchema, request.params, "invalid_params", "run.wait params");
+            const controller = new AbortController();
+            waitControllers.add(controller);
+            const abortWait = (): void => controller.abort();
+            socket.once("close", abortWait);
+            try {
+              result = await waitForRunTerminal(host, request.params, { signal: controller.signal });
+            } finally {
+              waitControllers.delete(controller);
+              socket.off("close", abortWait);
             }
-            const info: RunInfo = {
-              runId: run.runId,
-              status: parseStatusName(run.status),
-              createdAt: run.createdAt,
-              updatedAt: run.updatedAt,
-            };
-            result = parseStrictResult(
-              RunStatusResultSchema,
-              { run: info },
-              "internal_error",
-              "run.status result",
-            );
-            break;
-          }
-          case "run.list": {
-            parseStrictResult(RunListParamsSchema, request.params, "invalid_params", "run.list params");
-            const ids = await host.listRunIds();
-            const runs: RunInfo[] = [];
-            for (const runId of ids) {
-              const run = await host.getRun(runId);
-              if (run === undefined) continue;
-              runs.push({
-                runId: run.runId,
-                status: parseStatusName(run.status),
-                createdAt: run.createdAt,
-                updatedAt: run.updatedAt,
-              });
-            }
-            runs.sort((left, right) =>
-              right.createdAt !== left.createdAt
-                ? right.createdAt - left.createdAt
-                : left.runId.localeCompare(right.runId),
-            );
-            result = parseStrictResult(
-              RunListResultSchema,
-              { runs },
-              "internal_error",
-              "run.list result",
-            );
             break;
           }
           default: {
@@ -653,6 +604,7 @@ export async function listenDaemonServer(options: DaemonServerOptions): Promise<
           // Best effort.
         }
       }
+      for (const controller of waitControllers) controller.abort();
       for (const socket of [...sockets]) {
         try {
           socket.destroy();
@@ -664,12 +616,4 @@ export async function listenDaemonServer(options: DaemonServerOptions): Promise<
       await closedPromise;
     },
   };
-}
-
-function parseStatusName(status: string): RunInfo["status"] {
-  const parsed = RunStatusResultSchema.shape.run.shape.status.safeParse(status);
-  if (!parsed.success) {
-    throw new ArgosV2Error("internal_error", "the stored run status is not a v2 status");
-  }
-  return parsed.data;
 }

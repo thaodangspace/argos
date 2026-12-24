@@ -46,6 +46,7 @@ function testEnv(base: string, home: string): NodeJS.ProcessEnv {
     LANG: "C",
     LC_ALL: "C",
     TZ: "UTC",
+    HC_SOCKET: join(base, "private-hc", "absent.sock"),
   };
 }
 
@@ -403,6 +404,9 @@ describe("v2 daemon passive CLI and detached spawn specification", () => {
         HOME: base,
         TMPDIR: "/tmp",
         LANG: "en_US.UTF-8",
+        HC_SOCKET: join(base, "private-hc", "operator.sock"),
+        XDG_RUNTIME_DIR: join(base, "private-xdg", "run"),
+        HC_SESSION: "private-session",
         ARGOS_V2_HOME: home,
         ARGOS_HOME: "/tmp/v1-home",
         ARGOS_PASEO_PASSWORD: "synthetic-secret",
@@ -431,6 +435,9 @@ describe("v2 daemon passive CLI and detached spawn specification", () => {
     expect(spec.env["LANG"]).toBe("C");
     expect(spec.env["LC_ALL"]).toBe("C");
     expect(spec.env["TZ"]).toBe("UTC");
+    expect(spec.env["HC_SOCKET"]).toBe(join(base, "private-hc", "operator.sock"));
+    expect(spec.env["XDG_RUNTIME_DIR"]).toBe(join(base, "private-xdg", "run"));
+    expect(spec.env["HC_SESSION"]).toBe("private-session");
     expect(Object.keys(spec.env).some((key) => key.startsWith("ARGOS_"))).toBe(false);
     expect(spec.env["ARGOS_PASEO_PASSWORD"]).toBeUndefined();
     expect(spec.env["HTTP_PROXY"]).toBeUndefined();
@@ -438,5 +445,42 @@ describe("v2 daemon passive CLI and detached spawn specification", () => {
     expect(() => daemonSpawnSpec({ homePath: "relative/home", entryPath: fileURLToPath(import.meta.url) })).toThrowError(
       expect.objectContaining({ code: "invalid_request" }),
     );
+    for (const invalid of [
+      { HC_SOCKET: "" },
+      { HC_SOCKET: "   " },
+      { HC_SOCKET: "relative.sock" },
+      { HC_SOCKET: `${base}/bad\0path` },
+      { HC_SOCKET: ` ${base}/padded.sock` },
+      { XDG_RUNTIME_DIR: "" },
+      { XDG_CONFIG_HOME: "relative/config" },
+      { HC_SESSION: "" },
+      { HC_SESSION: "bad/session" },
+      { HC_SESSION: " padded " },
+    ] as const) {
+      expect(
+        () =>
+          daemonSpawnSpec({
+            homePath: home,
+            env: { PATH: "/usr/bin:/bin", HOME: base, ...invalid },
+            entryPath: fileURLToPath(import.meta.url),
+            execPath: "/usr/bin/node",
+          }),
+        JSON.stringify(invalid),
+      ).toThrowError(expect.objectContaining({ code: "invalid_request" }));
+    }
+  });
+
+  it("refuses malformed or empty hc routing before spawning or creating a home", async () => {
+    const base = makeTempRoot();
+    const home = join(base, "home");
+    const io = captureIo();
+    const env = {
+      ...testEnv(base, home),
+      HC_SOCKET: "",
+    };
+    expect(await runV2Cli(["daemon", "start", "--home", home, "--json"], io.io, { env })).toBe(2);
+    expect((JSON.parse(io.stdout) as Record<string, unknown>)["code"]).toBe("invalid_request");
+    expect(existsSync(home)).toBe(false);
+    expect(readdirSync(base)).toEqual([]);
   });
 });

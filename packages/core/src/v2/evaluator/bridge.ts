@@ -296,6 +296,9 @@ export const HelperResponseSchema = z.union([
   HelperFailureSchema,
 ]);
 
+export const SupportedOperationSchema = z.enum(["agent", "parallel", "gate", "sleep"]);
+export type SupportedOperation = z.infer<typeof SupportedOperationSchema>;
+
 export const HelperCompileRequestSchema = z.strictObject({
   protocol: z.literal(V2_PROTOCOL_MAJOR),
   version: z.literal(V2_CONTRACT_VERSION),
@@ -304,6 +307,7 @@ export const HelperCompileRequestSchema = z.strictObject({
   mode: z.literal("compile"),
   source: z.string(),
   sdkTypes: NoNulString.max(V2_LIMITS.maxFrameBytes),
+  supportedOperations: z.array(SupportedOperationSchema).min(1).max(4).optional(),
 });
 
 export const HelperSchemaRequestSchema = z.strictObject({
@@ -360,6 +364,7 @@ export interface HelperCompileRequest {
   readonly mode: "compile";
   readonly source: string;
   readonly sdkTypes: string;
+  readonly supportedOperations?: readonly SupportedOperation[];
 }
 
 export interface HelperSchemaRequest {

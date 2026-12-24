@@ -11,7 +11,12 @@
 import { z } from "zod";
 
 import {
+  BRANCH_PATH_LIMIT,
   ErrorCodeSchema,
+  FAILURE_MESSAGE_LIMIT,
+  FailureSchema,
+  OPERATION_KEY_LIMIT,
+  OperationKindSchema,
   RunIdSchema,
   RunStatusSchema,
   V2_CONTRACT_VERSION,
@@ -197,11 +202,180 @@ export const RunInfoSchema = z.strictObject({
 });
 export type RunInfo = z.infer<typeof RunInfoSchema>;
 
-export const RunStatusResultSchema = z.strictObject({ run: RunInfoSchema });
+const RunBaseShape = {
+  runId: RunIdSchema,
+  status: RunStatusSchema,
+  createdAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  updatedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+};
+
+const SuspensionReasonSchema = z
+  .string()
+  .min(1)
+  .max(FAILURE_MESSAGE_LIMIT)
+  .refine(noNul, { message: "must not contain NUL" })
+  .nullable();
+
+/** Bounded public run summary used by `ls` and as the base of `status`; never carries replay data. */
+export const RunSummarySchema = z.strictObject({
+  ...RunBaseShape,
+  cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  deadlineAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable().optional(),
+  suspensionReason: SuspensionReasonSchema.optional(),
+});
+export type RunSummary = z.infer<typeof RunSummarySchema>;
+
+const RunTimingSchema = z.strictObject({
+  startedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(),
+  updatedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(),
+});
+
+const OperationKeySummarySchema = z
+  .string()
+  .min(1)
+  .max(OPERATION_KEY_LIMIT)
+  .refine(noNul, { message: "must not contain NUL" });
+const LaunchIdSummarySchema = z
+  .string()
+  .min(1)
+  .max(OPERATION_KEY_LIMIT + 16)
+  .refine(noNul, { message: "must not contain NUL" });
+const TargetSummarySchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine(noNul, { message: "must not contain NUL" });
+const ExecutorSummarySchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine(noNul, { message: "must not contain NUL" });
+
+/** One realized operation without prompts, arguments, schemas or results. */
+export const RunOperationSummarySchema = z.strictObject({
+  operationKey: OperationKeySummarySchema,
+  branchPath: z.string().max(BRANCH_PATH_LIMIT).regex(/^(?:[0-9]+\.[0-9]+(?:\/[0-9]+\.[0-9]+)*)?$/u),
+  ordinal: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  kind: OperationKindSchema,
+  status: z.enum(["pending", "settled", "failed"]),
+  attempt: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  attempts: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  executor: ExecutorSummarySchema.nullable(),
+  target: TargetSummarySchema.nullable(),
+  launchIds: z.array(LaunchIdSummarySchema).max(16),
+  failureCode: ErrorCodeSchema.nullable(),
+  timing: RunTimingSchema,
+});
+export type RunOperationSummary = z.infer<typeof RunOperationSummarySchema>;
+
+/** One durable worker attempt's bounded public metadata. */
+export const RunAttemptSummarySchema = z.strictObject({
+  launchId: LaunchIdSummarySchema,
+  operationKey: OperationKeySummarySchema,
+  attempt: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  executor: ExecutorSummarySchema,
+  target: TargetSummarySchema,
+  role: z.string().max(64).optional(),
+  phase: z.enum(["intended", "issued", "adopted", "settled", "failed", "suspended", "abandoned"]),
+  crossed: z.boolean(),
+  cleanup: z.enum(["none", "pending", "done", "unresolved"]),
+  cleanupReason: z.string().max(FAILURE_MESSAGE_LIMIT).nullable(),
+  failureCode: ErrorCodeSchema.nullable(),
+  timing: RunTimingSchema,
+});
+export type RunAttemptSummary = z.infer<typeof RunAttemptSummarySchema>;
+
+/** One explicitly unresolved remote worker; reported separately, never claimed rolled back. */
+export const RunUnresolvedWorkerSummarySchema = z.strictObject({
+  launchId: LaunchIdSummarySchema,
+  operationKey: OperationKeySummarySchema,
+  attempt: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  executor: ExecutorSummarySchema,
+  target: TargetSummarySchema,
+  name: z.string().max(128),
+  reason: z.string().min(1).max(FAILURE_MESSAGE_LIMIT),
+  at: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  handleAddress: z.string().max(128).nullable(),
+});
+export type RunUnresolvedWorkerSummary = z.infer<typeof RunUnresolvedWorkerSummarySchema>;
+
+const ReservationsSchema = z.strictObject({
+  operations: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  workers: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  attempts: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  activeWorkers: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+});
+
+/** Public budget counters and the frozen finite operator limits for one run. */
+export const RunBudgetSummarySchema = z.strictObject({
+  reservations: ReservationsSchema,
+  limits: z.record(z.string(), z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)),
+});
+export type RunBudgetSummary = z.infer<typeof RunBudgetSummarySchema>;
+
+/** Bounded public run detail: operations, attempts, timing, targets, budgets, suspension and unresolved. */
+export const RunDetailSchema = z.strictObject({
+  ...RunBaseShape,
+  cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  deadlineAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable().optional(),
+  suspensionReason: SuspensionReasonSchema.optional(),
+  failure: FailureSchema.nullable().optional(),
+  operations: z.array(RunOperationSummarySchema).max(1000).optional(),
+  attempts: z.array(RunAttemptSummarySchema).max(2000).optional(),
+  budgets: RunBudgetSummarySchema.optional(),
+  unresolvedWorkers: z.array(RunUnresolvedWorkerSummarySchema).max(1000).optional(),
+});
+export type RunDetail = z.infer<typeof RunDetailSchema>;
+
+export const RunStatusResultSchema = z.strictObject({ run: RunDetailSchema });
 export type RunStatusResult = z.infer<typeof RunStatusResultSchema>;
 
-export const RunListResultSchema = z.strictObject({ runs: z.array(RunInfoSchema).max(V2_LIMITS.maxOperations * 100) });
+export const RunListResultSchema = z.strictObject({ runs: z.array(RunSummarySchema).max(V2_LIMITS.maxOperations * 100) });
 export type RunListResult = z.infer<typeof RunListResultSchema>;
+
+/** Server-side wait slice cap; clients loop with their own absolute timeout. */
+export const V2_RUN_WAIT_MAX_SLICE_MS = 10_000;
+
+export const RunWaitParamsSchema = z.strictObject({
+  runId: RunIdSchema,
+  timeoutMs: z.number().int().min(0).max(V2_LIMITS.runDeadlineMs),
+});
+export type RunWaitParams = z.infer<typeof RunWaitParamsSchema>;
+
+/** Explicit wait result; the terminal value is present only for a terminal `completed` run. */
+export const RunWaitResultSchema = z
+  .strictObject({
+    runId: RunIdSchema,
+    status: RunStatusSchema,
+    terminal: z.boolean(),
+    cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    createdAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    updatedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    result: z.unknown().optional(),
+    failure: FailureSchema.nullable().optional(),
+    suspensionReason: SuspensionReasonSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    const terminalStatus =
+      value.status === "completed" || value.status === "failed" || value.status === "cancelled";
+    if (value.terminal !== terminalStatus) {
+      ctx.addIssue({ code: "custom", message: "terminal must match whether the run status is terminal" });
+    }
+    if (value.status === "completed") {
+      if (!Object.prototype.hasOwnProperty.call(value, "result")) {
+        ctx.addIssue({ code: "custom", message: "completed wait results must carry the terminal value" });
+      }
+      if (value.failure !== undefined && value.failure !== null) {
+        ctx.addIssue({ code: "custom", message: "completed wait results must not carry a failure" });
+      }
+    } else if (value.result !== undefined) {
+      ctx.addIssue({ code: "custom", message: "only a completed wait result may carry the terminal value" });
+    }
+    if (value.status === "failed" && (value.failure === undefined || value.failure === null)) {
+      ctx.addIssue({ code: "custom", message: "failed wait results must carry a failure" });
+    }
+  });
+export type RunWaitResult = z.infer<typeof RunWaitResultSchema>;
 
 export function isV2ErrorCodeName(value: unknown): value is V2ErrorCode {
   return ErrorCodeSchema.safeParse(value).success;

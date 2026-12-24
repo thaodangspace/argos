@@ -563,6 +563,109 @@ describe("v2 Phase 10 hc adoption and protocol/exit/result validation", () => {
     expect(reusedFake.terminals()).toHaveLength(1);
   });
 
+  it("verifies the resolved sh -c command against the trusted template command on launch, adoption, polling and destructive cleanup", async () => {
+    const request = frozenIdentity();
+    const trustedCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify("/opt/worker.mjs")}`;
+    const template = { name: "claude", description: "", command: trustedCommand, error: null as string | null };
+    const wrappedPort = (
+      fake: ReturnType<typeof createFakeHcPort>,
+      argv: () => readonly string[],
+    ) => ({
+      ...fake,
+      async runTerminal(input: Parameters<typeof fake.runTerminal>[0]) {
+        const terminal = await fake.runTerminal(input);
+        return { ...terminal, argv: [...argv()] };
+      },
+      async getTerminal(address: string) {
+        const terminal = await fake.getTerminal(address);
+        return { ...terminal, argv: [...argv()] };
+      },
+      async listTerminals(options?: Parameters<typeof fake.listTerminals>[0]) {
+        const terminals = await fake.listTerminals(options);
+        return terminals.map((terminal) => ({ ...terminal, argv: [...argv()] }));
+      },
+    });
+
+    const acceptedFake = createFakeHcPort({
+      templates: [template],
+      successText: frame({ areas: ["auth"], meta: { ok: true, counts: [1] }, summary: "ok" }),
+    });
+    const acceptedAdapter = createHcWorkerAdapter({
+      port: wrappedPort(acceptedFake, () => ["sh", "-c", trustedCommand]),
+      templates: [template],
+    });
+    const launched = await prepareAndLaunch(acceptedAdapter, request);
+    expect(launched.status).toBe("launched");
+    if (launched.status !== "launched") return;
+    expect(await acceptedAdapter.status(request, launched.handle)).toMatchObject({
+      status: "terminal",
+      ok: true,
+    });
+    expect(await acceptedAdapter.cleanup(request, launched.handle)).toMatchObject({
+      status: "cleaned",
+    });
+
+    const adoptFake = createFakeHcPort({ templates: [template] });
+    const seeded = adoptFake.seedTerminal({
+      name: request.name,
+      labels: request.labels,
+      cwd: PROJECT,
+      template: "claude",
+      argv: ["sh", "-c", trustedCommand],
+    });
+    const adoptAdapter = createHcWorkerAdapter({ port: adoptFake, templates: [template] });
+    const adopted = await adoptAdapter.adopt(request);
+    expect(adopted).toMatchObject({ status: "found", handle: { address: seeded.address } });
+
+    // Any other non-empty sh -c command, malformed argv or a template form with a mismatched
+    // trusted command must fail closed on adoption, polling and cleanup.
+    const wrongCommand = createFakeHcPort({ templates: [template] });
+    wrongCommand.seedTerminal({
+      name: request.name,
+      labels: request.labels,
+      cwd: PROJECT,
+      template: "claude",
+      argv: ["sh", "-c", `${trustedCommand} --evil`],
+    });
+    const wrongAdapter = createHcWorkerAdapter({ port: wrongCommand, templates: [template] });
+    expect(await wrongAdapter.adopt(request)).toMatchObject({
+      status: "mismatch",
+      reason: expect.stringContaining("trusted template command"),
+    });
+
+    const mismatchFake = createFakeHcPort({ templates: [template] });
+    const mismatchAdapter = createHcWorkerAdapter({
+      port: wrappedPort(mismatchFake, () => ["sh", "-c", "untrusted command"]),
+      templates: [template],
+    });
+    const mismatchLaunch = await prepareAndLaunch(mismatchAdapter, request);
+    expect(mismatchLaunch).toMatchObject({
+      status: "uncertain",
+      reason: expect.stringContaining("trusted template command"),
+    });
+
+    const liveFake = createFakeHcPort({ outcomes: ["running"], templates: [template] });
+    let reportedArgv: readonly string[] = ["sh", "-c", trustedCommand];
+    const liveAdapter = createHcWorkerAdapter({
+      port: wrappedPort(liveFake, () => reportedArgv),
+      templates: [template],
+    });
+    const liveLaunch = await prepareAndLaunch(liveAdapter, request);
+    if (liveLaunch.status !== "launched") throw new Error("expected launch");
+    reportedArgv = ["sh", "-c", `${trustedCommand} --evil`];
+    expect(await liveAdapter.status(request, liveLaunch.handle)).toMatchObject({
+      status: "uncertain",
+      reason: expect.stringContaining("trusted template command"),
+    });
+    expect(await liveAdapter.cleanup(request, liveLaunch.handle)).toMatchObject({
+      status: "unresolved",
+      reason: expect.stringContaining("trusted template command"),
+    });
+    expect(liveFake.kills).toHaveLength(0);
+    expect(liveFake.removes).toHaveLength(0);
+    expect(liveFake.terminals()).toHaveLength(1);
+  });
+
   it("refuses an incompatible protocol generation before launch and reports uncertain adoption", async () => {
     const fake = createFakeHcPort({
       generation: 2,

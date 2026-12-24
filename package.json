@@ -27,6 +27,7 @@
     "postbuild": "node packages/cli/scripts/make-bin-executable.mjs",
     "test": "npm run build && vitest run",
     "test:e2e": "npm run build && vitest run --config vitest.e2e.config.ts",
+    "test:v2:hc": "npm run build && vitest run --config vitest.v2-real.config.ts packages/core/test/e2e/v2/hc.real.ts",
     "test:package": "node packages/cli/scripts/package-smoke.mjs",
     "test:perf": "vitest run --config vitest.perf.config.ts",
     "bench": "vitest bench --reporter=verbose packages/core/bench",

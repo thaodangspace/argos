@@ -2,8 +2,8 @@
 /**
  * Argos v2 development CLI entry (not wired to the public v1 `argos` bin until Phase 18).
  *
- * Invoke with `node packages/cli/dist/v2/index.js validate <file|-> [--json]` or
- * `node packages/cli/dist/v2/index.js daemon start|status|stop [--json]`.
+ * Invoke with `node packages/cli/dist/v2/index.js validate <file|-> [--json]`, `run`,
+ * `ls`, `status`, `cancel`, `resume`, `wait`, or `daemon start|status|stop [--json]`.
  *
  * `validate` is offline: it never opens SQLite, starts a daemon or launches workers. The daemon
  * command is loaded dynamically so validation keeps the durable/daemon modules out of its graph.
@@ -25,6 +25,12 @@ const USAGE = [
   "argos v2 development CLI",
   "usage:",
   "  argos validate <file|-> [--json]",
+  "  argos run <file|-> [--input-json <json>] [--request-id <id>] [--home <dir>] [--json]",
+  "  argos ls [--home <dir>] [--json]",
+  "  argos status <runId> [--home <dir>] [--json]",
+  "  argos cancel <runId> [--home <dir>] [--json]",
+  "  argos resume <runId> [--home <dir>] [--json]",
+  "  argos wait <runId> --timeout <duration> [--home <dir>] [--json]",
   "  argos daemon start|status|stop [--home <dir>] [--json]",
   "",
 ].join("\n");
@@ -41,6 +47,31 @@ export async function runV2Cli(
   }
   if (command === "validate") {
     return await runValidateCommand(argv.slice(1), io);
+  }
+  const commandOptions = runtime.env === undefined ? {} : { env: runtime.env };
+  if (command === "run") {
+    const { runRunCommand } = await import("./run.js");
+    return await runRunCommand(argv.slice(1), io, commandOptions);
+  }
+  if (command === "ls") {
+    const { runLsCommand } = await import("./inspect.js");
+    return await runLsCommand(argv.slice(1), io, commandOptions);
+  }
+  if (command === "status") {
+    const { runStatusCommand } = await import("./inspect.js");
+    return await runStatusCommand(argv.slice(1), io, commandOptions);
+  }
+  if (command === "cancel") {
+    const { runCancelCommand } = await import("./control.js");
+    return await runCancelCommand(argv.slice(1), io, commandOptions);
+  }
+  if (command === "resume") {
+    const { runResumeCommand } = await import("./control.js");
+    return await runResumeCommand(argv.slice(1), io, commandOptions);
+  }
+  if (command === "wait") {
+    const { runWaitCommand } = await import("./wait.js");
+    return await runWaitCommand(argv.slice(1), io, commandOptions);
   }
   if (command === "daemon") {
     const { runDaemonCommand } = await import("./daemon.js");

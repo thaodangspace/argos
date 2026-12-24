@@ -10,6 +10,7 @@
 
 import type { ArtifactEnvelope } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
+import type { SupportedOperation } from "./bridge.js";
 import { encodeUtf8, sha256HexBytes } from "../json.js";
 import { createArtifactEnvelope, summarizeArtifact, verifyHelperDigests } from "./artifact.js";
 import {
@@ -23,6 +24,11 @@ export type { ArtifactSummary } from "./artifact.js";
 
 export interface WorkflowValidationRequest {
   readonly source: string;
+}
+
+export interface WorkflowValidationOptions {
+  /** Restrict operations accepted during this validation/compilation phase. */
+  readonly supportedOperations?: readonly SupportedOperation[];
 }
 
 function isWellFormedUnicode(text: string): boolean {
@@ -68,10 +74,11 @@ function normalizeRequest(input: string | WorkflowValidationRequest): string {
  */
 export async function validateWorkflowSource(
   input: string | WorkflowValidationRequest,
+  options: WorkflowValidationOptions = {},
 ): Promise<ArtifactEnvelope> {
   const source = normalizeRequest(input);
   const assets = resolvePinnedAssets();
-  const compiled = await compileWorkflowIsolated(assets, source);
+  const compiled = await compileWorkflowIsolated(assets, source, options);
   const schema = await extractInputSchemaIsolated(assets, compiled.compiled);
 
   verifyHelperDigests({

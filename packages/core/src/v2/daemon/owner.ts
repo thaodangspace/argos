@@ -12,6 +12,12 @@
 import { randomBytes } from "node:crypto";
 
 import { ArgosV2Error, type V2ErrorCode } from "../errors.js";
+import type { RunStateEnvelope } from "../contracts.js";
+import type { V2HistoryDocumentValue } from "../durable/documents.js";
+import { createHcClient } from "../../hc/client.js";
+import { normalizeHcRoutingEnv } from "../routing.js";
+import { HC_PROTOCOL_GENERATION } from "../../hc/port.js";
+import { createHcWorkerAdapter } from "../adapters/hc.js";
 import { openV2Home, type V2HomeIdentity } from "../home.js";
 import {
   tryAcquireDaemonLock,
@@ -69,6 +75,9 @@ export interface V2DaemonRun {
   readonly status: string;
   readonly createdAt: number;
   readonly updatedAt: number;
+  readonly policy?: unknown;
+  readonly deadlineAt?: number | null;
+  readonly suspensionReason?: string | null;
 }
 
 /** Minimal host surface the daemon lifecycle needs; the production `V2Host` satisfies it. */
@@ -76,6 +85,12 @@ export interface V2DaemonHost {
   admit(request: V2DaemonAdmissionRequest): Promise<{ readonly runId: string; readonly status: string }>;
   getRun(runId: string): Promise<V2DaemonRun | undefined>;
   listRunIds(): Promise<string[]>;
+  /** Durable run state for status/wait/public summary projections. */
+  getRunState?(runId: string): Promise<RunStateEnvelope | undefined>;
+  getHistory?(runId: string): Promise<V2HistoryDocumentValue | undefined>;
+  cancel?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
+  resume?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
+  subscribeWork?(listener: () => void): () => void;
   /** Optional recovery hook run after storage opens and before readiness. */
   recover?(): Promise<void> | void;
   /** Optional listener invoked when durable work state changes (idle-exit notification). */
@@ -159,7 +174,49 @@ function refused(error: unknown): Extract<StartDaemonOwnerResult, { readonly kin
   };
 }
 
+/** Explicit empty executor registry keeps the daemon in workflow mode with deterministic suspension. */
+function emptyAdapterRegistry(): NonNullable<V2HostOptions["adapters"]> {
+  return Object.create(null) as NonNullable<V2HostOptions["adapters"]>;
+}
+
+/**
+ * Default real executor discovery: register the `hc` worker adapter only when a core answers
+ * `hello` with protocol generation 1 under this daemon's controlled environment. Missing,
+ * unreachable or incompatible cores yield an explicit empty registry (never admission-only mode),
+ * so dispatch parks the run as suspended with a deterministic unavailable outcome that an explicit
+ * resume can recover once a reachable core is registered. An explicit `adapters` injection (tests
+ * or a future registry) always wins and never probes hc.
+ */
+async function discoverDefaultHcAdapter(
+  env: NodeJS.ProcessEnv | undefined,
+): Promise<NonNullable<V2HostOptions["adapters"]>> {
+  normalizeHcRoutingEnv(env ?? process.env);
+  const client = createHcClient({
+    ...(env === undefined ? {} : { env }),
+    timeoutMs: 1_000,
+  });
+  try {
+    const hello = await client.hello();
+    if (hello.generation !== HC_PROTOCOL_GENERATION) {
+      await client.close();
+      return emptyAdapterRegistry();
+    }
+    return { hc: createHcWorkerAdapter({ port: client }) };
+  } catch {
+    try {
+      await client.close();
+    } catch {
+      // Already closed.
+    }
+    return emptyAdapterRegistry();
+  }
+}
+
 async function defaultOpenHost(options: V2DaemonHostOpenOptions): Promise<V2DaemonHost> {
+  const adapters =
+    options.adapters === undefined
+      ? await discoverDefaultHcAdapter(options.env)
+      : options.adapters;
   const host = await V2Host.open({
     home: options.home,
     ...(options.env === undefined ? {} : { env: options.env }),
@@ -167,7 +224,7 @@ async function defaultOpenHost(options: V2DaemonHostOpenOptions): Promise<V2Daem
     clock: options.clock,
     ...(options.storage === undefined ? {} : { storage: options.storage }),
     ...(options.artifactProvider === undefined ? {} : { artifactProvider: options.artifactProvider }),
-    ...(options.adapters === undefined ? {} : { adapters: options.adapters }),
+    ...(adapters === undefined ? {} : { adapters }),
     ...(options.workerPollMs === undefined ? {} : { workerPollMs: options.workerPollMs }),
     authenticate: options.authenticate ?? (() => undefined),
   });
@@ -198,6 +255,11 @@ export async function startDaemonOwner(
       kind: "refused",
       error: { code: "unsupported_platform", message: `unsupported platform ${process.platform}` },
     };
+  }
+  try {
+    normalizeHcRoutingEnv(options.env ?? process.env);
+  } catch (error) {
+    return refused(error);
   }
   let homeIdentity: V2HomeIdentity;
   try {

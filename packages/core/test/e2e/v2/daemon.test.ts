@@ -40,6 +40,9 @@ import {
   readDaemonToken,
   verifyDaemonProof,
 } from "../../../src/v2/daemon/auth.js";
+import { createHcWorkerAdapter } from "../../../src/v2/adapters/hc.js";
+import { encodeFramedStructuredResult } from "../../../src/v2/adapters/result.js";
+import { V2Host } from "../../../src/v2/durable/host.js";
 import {
   startDaemonOwner,
   type DaemonClock,
@@ -65,13 +68,24 @@ import {
   V2_PROTOCOL_MAJOR,
   encodeRpcWireFrame,
 } from "../../../src/v2/rpc/protocol.js";
+import { createFakeHcPort } from "../../v2/fakes/hc.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
 const cliEntry = join(repoRoot, "packages/cli/dist/v2/index.js");
 const coreDist = join(repoRoot, "packages/core/dist");
 const lockModulePath = join(coreDist, "v2/platform/lock.js");
 const clientModulePath = join(coreDist, "v2/rpc/client.js");
-const reviewPath = join(repoRoot, "packages/sdk/examples/review.ts");
+const SIMPLE_AGENT_SOURCE = [
+  "import { workflow, z } from '@thaodangspace/argos-sdk';",
+  "export default workflow({",
+  "  input: z.object({ goal: z.string() }),",
+  "  async run(ctx, { goal }) {",
+  "    const first = await ctx.agent({ role: 'planner', prompt: `Call one for ${goal}`, output: z.object({ ok: z.boolean() }) });",
+  "    return { first };",
+  "  },",
+  "});",
+  "",
+].join("\n");
 
 const tempRoots: string[] = [];
 const spawnedChildren = new Set<ChildProcess>();
@@ -102,6 +116,14 @@ function minimalEnv(root: string, home?: string): NodeJS.ProcessEnv {
     TMPDIR: "/tmp",
     NODE_NO_WARNINGS: "1",
     ...(home === undefined ? {} : { ARGOS_V2_HOME: home }),
+    // Explicit private routing: automatic tests can only probe this absent private socket and
+    // never an operator/default hc core through inherited HC_*/XDG_* or /run/user.
+    HC_SOCKET: join(root, "private-hc", "absent.sock"),
+    XDG_CONFIG_HOME: join(root, "private-hc", "config"),
+    XDG_STATE_HOME: join(root, "private-hc", "state"),
+    XDG_RUNTIME_DIR: join(root, "private-hc", "run"),
+    XDG_DATA_HOME: join(root, "private-hc", "data"),
+    XDG_CACHE_HOME: join(root, "private-hc", "cache"),
   };
 }
 
@@ -324,7 +346,14 @@ function parseJsonLine(stdout: string): Record<string, unknown> {
   return JSON.parse(stdout) as Record<string, unknown>;
 }
 
-function writePolicy(root: string, home: string): { readonly project: string } {
+function writePolicy(
+  root: string,
+  home: string,
+  roles: Record<string, { readonly executor: string; readonly target: string }> = {
+    planner: { executor: "hc", target: "hc/claude-opus-high" },
+    reviewer: { executor: "paseo", target: "paseo/anthropic/claude" },
+  },
+): { readonly project: string } {
   const project = join(root, "project");
   mkdirSync(project, { mode: 0o700 });
   chmodSync(project, 0o700);
@@ -332,10 +361,7 @@ function writePolicy(root: string, home: string): { readonly project: string } {
   const policy = {
     version: 1,
     allowedProjectRoots: [realProject],
-    roles: {
-      planner: { executor: "hc", target: "hc/claude-opus-high" },
-      reviewer: { executor: "paseo", target: "paseo/anthropic/claude" },
-    },
+    roles,
     workers: { trust: "trusted", write: "read-only" },
     approvals: { mode: "voluntary" },
     limits: { ...V2_PROPOSED_LIMITS },
@@ -472,6 +498,8 @@ describe("Argos v2 E2E authenticated auto-daemon", () => {
       const home = makeHome(root);
       const env = minimalEnv(root, home);
       const { project } = writePolicy(root, home);
+      const simpleSourcePath = join(root, "simple-agent.ts");
+      writeFileSync(simpleSourcePath, SIMPLE_AGENT_SOURCE, { mode: 0o600 });
 
       const start1 = await runCli(["daemon", "start", "--home", home, "--json"], env, 40_000);
       expect(start1.code, start1.stderr).toBe(0);
@@ -505,7 +533,7 @@ describe("Argos v2 E2E authenticated auto-daemon", () => {
           clientModulePath,
           home,
           project,
-          reviewPath,
+          simpleSourcePath,
         ],
         env,
       );
@@ -529,17 +557,30 @@ describe("Argos v2 E2E authenticated auto-daemon", () => {
       const { daemonCallOnce } = (await import(
         pathToFileURL(clientModulePath).href
       )) as typeof import("../../../src/v2/rpc/client.js");
-      const queried = await daemonCallOnce(
-        { home, env, timeoutMs: 5_000 },
-        "run.status",
-        { runId },
-      );
-      expect(queried.kind).toBe("ok");
-      if (queried.kind === "ok") {
-        const result = queried.result as Record<string, unknown>;
-        expect((result["run"] as Record<string, unknown>)["runId"]).toBe(runId);
-        expect((result["run"] as Record<string, unknown>)["status"]).toBe("queued");
+      let queriedStatus: string | undefined;
+      let queriedReason: unknown;
+      const suspendedDeadline = Date.now() + 15_000;
+      for (;;) {
+        const queried = await daemonCallOnce(
+          { home, env, timeoutMs: 5_000 },
+          "run.status",
+          { runId },
+        );
+        expect(queried.kind).toBe("ok");
+        if (queried.kind === "ok") {
+          const result = queried.result as Record<string, unknown>;
+          const run = result["run"] as Record<string, unknown>;
+          expect(run["runId"]).toBe(runId);
+          queriedStatus = String(run["status"]);
+          queriedReason = run["suspensionReason"];
+          if (queriedStatus === "suspended") break;
+        }
+        if (Date.now() > suspendedDeadline) break;
+        await sleep(25);
       }
+      expect(queriedStatus).toBe("suspended");
+      expect(String(queriedReason)).toContain("adapter_missing");
+      expect(String(queriedReason)).toContain("hc");
 
       // Intentional stop closes storage without cancelling; restart keeps the same run/receipt.
       const stop = await runCli(["daemon", "stop", "--home", home, "--json"], env);
@@ -561,16 +602,16 @@ describe("Argos v2 E2E authenticated auto-daemon", () => {
       );
       expect(afterRestart.kind).toBe("ok");
       if (afterRestart.kind === "ok") {
-        expect(((afterRestart.result as Record<string, unknown>)["run"] as Record<string, unknown>)["status"]).toBe(
-          "queued",
-        );
+        const run = (afterRestart.result as Record<string, unknown>)["run"] as Record<string, unknown>;
+        expect(run["status"]).toBe("suspended");
+        expect(String(run["suspensionReason"])).toContain("adapter_missing");
       }
       const duplicate = await daemonCallOnce(
         { home, env, timeoutMs: 30_000 },
         "run.submit",
         {
           requestId: "author-1",
-          source: readFileSync(reviewPath, "utf8"),
+          source: SIMPLE_AGENT_SOURCE,
           cwd: project,
           input: { goal: "Review login flow" },
         },
@@ -611,6 +652,109 @@ describe("Argos v2 E2E authenticated auto-daemon", () => {
       const stop3 = await runCli(["daemon", "stop", "--home", home, "--json"], env);
       expect(stop3.code, stop3.stderr).toBe(0);
       await waitPidDead(pid3);
+    },
+    120_000,
+  );
+
+  it(
+    "keeps a missing real hc deterministic (suspended adapter_missing, never admission-only) and recovers on explicit resume",
+    async () => {
+      const root = makeInProcessRoot();
+      const home = makeHome(root);
+      const env = inProcessEnv(root, home);
+      const { project } = writePolicy(root, home, {
+        planner: { executor: "hc", target: "hc/claude-opus-high" },
+      });
+
+      const start = await runCli(["daemon", "start", "--home", home, "--json"], env, 40_000);
+      expect(start.code, start.stderr).toBe(0);
+      const pid = Number(parseJsonLine(start.stdout)["pid"]);
+      cleanupPids.add(pid);
+
+      const submitted = await daemonCallOnce(
+        { home, env, timeoutMs: 30_000 },
+        "run.submit",
+        {
+          requestId: "missing-hc-1",
+          source: SIMPLE_AGENT_SOURCE,
+          cwd: project,
+          input: { goal: "missing-hc" },
+        },
+      );
+      expect(submitted.kind).toBe("ok");
+      if (submitted.kind !== "ok") throw new Error("expected admitted run");
+      const admitted = submitted.result as { readonly runId: string; readonly status: string };
+      expect(admitted.status).toBe("queued");
+      const runId = admitted.runId;
+
+      const deadline = Date.now() + 15_000;
+      let status = "queued";
+      let suspensionReason: unknown;
+      for (;;) {
+        const queried = await daemonCallOnce(
+          { home, env, timeoutMs: 5_000 },
+          "run.status",
+          { runId },
+        );
+        expect(queried.kind).toBe("ok");
+        if (queried.kind === "ok") {
+          const run = (queried.result as Record<string, unknown>)["run"] as Record<string, unknown>;
+          status = String(run["status"]);
+          suspensionReason = run["suspensionReason"];
+          if (status === "suspended") break;
+        }
+        if (Date.now() > deadline) break;
+        await sleep(25);
+      }
+      expect(status).toBe("suspended");
+      expect(String(suspensionReason)).toContain("adapter_missing");
+      expect(String(suspensionReason)).toContain("hc");
+
+      const stop = await runCli(["daemon", "stop", "--home", home, "--json"], env);
+      expect(stop.code, stop.stderr).toBe(0);
+      await waitPidDead(pid);
+
+      const fake = createFakeHcPort({
+        templates: [{ name: "claude-opus-high", command: "claude-opus-high", error: null }],
+        successText: encodeFramedStructuredResult(JSON.stringify({ ok: true })),
+      });
+      const template = {
+        name: "claude-opus-high",
+        description: "fixture",
+        command: "claude-opus-high",
+        error: null,
+      };
+      const started = await startDaemonOwner({
+        home,
+        env,
+        openHost: async (options) =>
+          V2Host.open({
+            home: options.home,
+            ...(options.env === undefined ? {} : { env: options.env }),
+            clock: options.clock,
+            authenticate: options.authenticate ?? (() => undefined),
+            adapters: { hc: createHcWorkerAdapter({ port: fake, templates: [template] }) },
+            workerPollMs: 10,
+          }),
+      });
+      expect(started.kind).toBe("owner");
+      if (started.kind !== "owner") throw new Error("expected recovery owner");
+      inProcessOwners.add(started.owner);
+
+      const resumed = await runCli(["resume", runId, "--home", home, "--json"], env);
+      expect(resumed.code, resumed.stderr).toBe(0);
+      const waited = await runCli(
+        ["wait", runId, "--timeout", "30s", "--home", home, "--json"],
+        env,
+        45_000,
+      );
+      expect(waited.code, waited.stderr).toBe(0);
+      expect(JSON.parse(waited.stdout)).toMatchObject({
+        runId,
+        status: "completed",
+        terminal: true,
+        result: { first: { ok: true } },
+      });
     },
     120_000,
   );
@@ -882,6 +1026,12 @@ function inProcessEnv(base: string, home: string): NodeJS.ProcessEnv {
     LANG: "C",
     LC_ALL: "C",
     TZ: "UTC",
+    HC_SOCKET: join(base, "private-hc", "absent.sock"),
+    XDG_CONFIG_HOME: join(base, "private-hc", "config"),
+    XDG_STATE_HOME: join(base, "private-hc", "state"),
+    XDG_RUNTIME_DIR: join(base, "private-hc", "run"),
+    XDG_DATA_HOME: join(base, "private-hc", "data"),
+    XDG_CACHE_HOME: join(base, "private-hc", "cache"),
   };
 }
 
