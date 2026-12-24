@@ -23,6 +23,8 @@ export const V2_EVENTS_DOC_KIND = "argos.v2.events";
 export const V2_RUNS_INDEX_DOC_KIND = "argos.v2.runs";
 export const V2_HISTORY_DOC_KIND = "argos.v2.history";
 export const V2_CAPACITY_DOC_KIND = "argos.v2.capacity";
+export const V2_GATE_DOC_KIND = "argos.v2.gate";
+export const V2_GATE_RECEIPT_DOC_KIND = "argos.v2.gate_receipt";
 
 export const V2_ROOT_TASK_NAME = "argos.v2.root";
 export const V2_EXTENSION_NAME = "argos.v2";
@@ -259,6 +261,10 @@ export type V2HistoryEntryValue = {
   reservationReleased: boolean;
   branchCount: number | null;
   concurrency: number | null;
+  /** Stable voluntary-gate id for a gate entry; null for every other operation kind. */
+  gateId: string | null;
+  /** Absolute sleep wake instant (ms) resolved once at dispatch; null for every other kind. */
+  wakeAt: number | null;
   status: "pending" | "settled" | "failed";
   attempt: number;
   attempts: number;
@@ -378,6 +384,8 @@ function cloneHistoryEntry(entry: V2HistoryEntryValue): V2HistoryEntryValue {
     reservationReleased: entry.reservationReleased,
     branchCount: entry.branchCount,
     concurrency: entry.concurrency,
+    gateId: entry.gateId,
+    wakeAt: entry.wakeAt,
     status: entry.status,
     attempt: entry.attempt,
     attempts: entry.attempts,
@@ -514,6 +522,136 @@ export const HistoryDocumentFamily = defineDocFamily<
   family: true,
   scope: "session",
   initial: (seed) => cloneHistory(seed),
+  checkpointWhen: () => true,
+});
+
+// ------------------------------------------------------------------ voluntary gates
+
+export type GateDecisionState = "pending" | "decided";
+
+export type GateDocumentValue = {
+  version: 1;
+  runId: string;
+  gateId: string;
+  operationKey: string;
+  invocationId: string;
+  branchPath: string;
+  ordinal: number;
+  question: string;
+  choices: string[];
+  status: GateDecisionState;
+  decision: string | null;
+  comment: string | null;
+  clientRequestId: string | null;
+  decidedAt: number | null;
+  decidedBy: string | null;
+  decidedVia: string | null;
+  createdAt: number;
+};
+
+export function emptyGateDocSeed(): GateDocumentValue {
+  return {
+    version: 1,
+    runId: "",
+    gateId: "",
+    operationKey: "",
+    invocationId: "",
+    branchPath: "",
+    ordinal: 0,
+    question: "",
+    choices: [],
+    status: "pending",
+    decision: null,
+    comment: null,
+    clientRequestId: null,
+    decidedAt: null,
+    decidedBy: null,
+    decidedVia: null,
+    createdAt: 0,
+  };
+}
+
+export const GateDocumentFamily = defineDocFamily<GateDocumentValue, GateDocumentValue>({
+  kind: V2_GATE_DOC_KIND,
+  version: 1,
+  family: true,
+  scope: "session",
+  initial: (seed) => ({
+    version: 1,
+    runId: seed.runId,
+    gateId: seed.gateId,
+    operationKey: seed.operationKey,
+    invocationId: seed.invocationId,
+    branchPath: seed.branchPath,
+    ordinal: seed.ordinal,
+    question: seed.question,
+    choices: [...seed.choices],
+    status: seed.status,
+    decision: seed.decision,
+    comment: seed.comment,
+    clientRequestId: seed.clientRequestId,
+    decidedAt: seed.decidedAt,
+    decidedBy: seed.decidedBy,
+    decidedVia: seed.decidedVia,
+    createdAt: seed.createdAt,
+  }),
+  checkpointWhen: () => true,
+});
+
+export type GateReceiptDocumentValue = {
+  requestId: string;
+  homeIdentity: string;
+  requestDigest: string;
+  runId: string;
+  gateId: string;
+  operationKey: string;
+  decision: string;
+  comment: string | null;
+  decidedBy: string | null;
+  decidedVia: string | null;
+  decidedAt: number;
+  createdAt: number;
+};
+
+export function emptyGateReceiptDocSeed(): GateReceiptDocumentValue {
+  return {
+    requestId: "",
+    homeIdentity: "",
+    requestDigest: "",
+    runId: "",
+    gateId: "",
+    operationKey: "",
+    decision: "",
+    comment: null,
+    decidedBy: null,
+    decidedVia: null,
+    decidedAt: 0,
+    createdAt: 0,
+  };
+}
+
+export const GateReceiptDocumentFamily = defineDocFamily<
+  GateReceiptDocumentValue,
+  GateReceiptDocumentValue
+>({
+  kind: V2_GATE_RECEIPT_DOC_KIND,
+  version: 1,
+  family: true,
+  scope: "session",
+  initial: (seed) => ({
+    requestId: seed.requestId,
+    homeIdentity: seed.homeIdentity,
+    requestDigest: seed.requestDigest,
+    runId: seed.runId,
+    gateId: seed.gateId,
+    operationKey: seed.operationKey,
+    decision: seed.decision,
+    comment: seed.comment,
+    decidedBy: seed.decidedBy,
+    decidedVia: seed.decidedVia,
+    decidedAt: seed.decidedAt,
+    createdAt: seed.createdAt,
+  }),
   checkpointWhen: () => true,
 });
 

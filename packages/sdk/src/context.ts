@@ -33,6 +33,7 @@ export interface ParallelOptions {
   readonly concurrency?: number;
 }
 
+/** Voluntary gate options: bounded non-empty question and 1..16 unique bounded choices. */
 export interface GateOptions<C extends string> {
   readonly question: string;
   readonly choices: readonly C[];
@@ -45,8 +46,12 @@ export interface WorkflowContext {
     run: (item: T, index: number) => Promise<R> | R,
     options?: ParallelOptions,
   ): Promise<R[]>;
+  /** Ask a voluntary human decision; resolves with the first committed choice. */
   gate<C extends string>(options: GateOptions<C>): Promise<C>;
-  /** Pause this branch for `ms` milliseconds. Non-negative safe integer milliseconds only. */
+  /**
+   * Pause this branch for `ms` milliseconds. Non-negative safe integer milliseconds only. The
+   * duration is resolved once into an absolute wake instant; recovery reuses that instant.
+   */
   sleep(ms: SleepMilliseconds): Promise<void>;
 }
 

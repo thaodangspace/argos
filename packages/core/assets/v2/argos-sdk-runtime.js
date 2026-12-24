@@ -666,6 +666,56 @@
       return neverCall(branch);
     }
 
+    function parseGateOptions(options) {
+      if (!isPlainRecord(options)) throw new Error("gate options must be an object");
+      var keys = ownKeys(options);
+      if (keys.length !== 2 || keys[0] !== "choices" || keys[1] !== "question") {
+        throw new Error("gate options must contain exactly question and choices");
+      }
+      var question = ownData(options, "question");
+      var choices = ownData(options, "choices");
+      if (
+        typeof question !== "string" ||
+        question.length === 0 ||
+        question.length > 500 ||
+        question.indexOf("\0") !== -1
+      ) {
+        throw new Error("question must be a bounded NUL-free string");
+      }
+      if (!Array.isArray(choices) || choices.length < 1 || choices.length > 16) {
+        throw new Error("choices must contain between 1 and 16 options");
+      }
+      var normalized = [];
+      for (var i = 0; i < choices.length; i += 1) {
+        var choice = choices[i];
+        if (
+          typeof choice !== "string" ||
+          choice.length === 0 ||
+          choice.length > 64 ||
+          choice.indexOf("\0") !== -1
+        ) {
+          throw new Error("choice must be a bounded NUL-free string");
+        }
+        if (normalized.indexOf(choice) !== -1) throw new Error("choices must be unique");
+        normalized.push(choice);
+      }
+      return { args: { question: question, choices: normalized }, schema: null };
+    }
+
+    function parseSleepArguments(ms, argumentCount) {
+      if (argumentCount !== 1) throw new Error("sleep takes exactly one millisecond argument");
+      if (
+        typeof ms !== "number" ||
+        !Number.isFinite(ms) ||
+        Math.floor(ms) !== ms ||
+        ms < 0 ||
+        ms > Number.MAX_SAFE_INTEGER
+      ) {
+        throw new Error("sleep duration must be a non-negative safe integer in milliseconds");
+      }
+      return { args: { ms: ms }, schema: null };
+    }
+
     function branchPathFor(parentBranch, ordinal, index) {
       var extension = String(ordinal) + "." + String(index);
       return parentBranch.branchPath === "" ? extension : parentBranch.branchPath + "/" + extension;
@@ -827,6 +877,176 @@
         blockBranch(parentBranch);
         return await NEVER;
       }
+    }
+
+    function gate(options) {
+      if (fatal !== null || finalized) return neverCall(branchNow());
+      var branch = branchNow();
+      if (branch === null) {
+        setFatal("policy_violation", "no_branch", "operation outside workflow");
+        return neverCall(null);
+      }
+      var ordinal = branch.ordinal;
+      branch.ordinal = ordinal + 1;
+      var parsed;
+      try {
+        parsed = parseGateOptions(options);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
+        return neverCall(branch);
+      }
+      var argCanonical;
+      try {
+        argCanonical = canon(parsed.args);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", "gate arguments are not finite JSON");
+        return neverCall(branch);
+      }
+      var key = runId + ":" + branch.branchPath + ":" + String(ordinal);
+      var historical = history[key];
+      if (historical !== undefined) {
+        if (historical.kind !== "gate") {
+          setFatal("nondeterministic_workflow", "kind", "operation " + key + " changed kind");
+          return neverCall(branch);
+        }
+        if (
+          (historical.schemaCanonical === null || historical.schemaCanonical === undefined
+            ? null
+            : historical.schemaCanonical) !== null
+        ) {
+          setFatal("nondeterministic_workflow", "output_schema", "operation " + key + " changed output schema");
+          return neverCall(branch);
+        }
+        if (historical.argCanonical !== argCanonical) {
+          setFatal("nondeterministic_workflow", "argument", "operation " + key + " changed arguments");
+          return neverCall(branch);
+        }
+        var traceArgs;
+        try {
+          traceArgs = cloneJson(parsed.args);
+        } catch (error) {
+          setFatal("policy_violation", "invalid_arguments", "gate arguments are not finite JSON");
+          return neverCall(branch);
+        }
+        recordConsumed(key, {
+          key: key,
+          branchPath: branch.branchPath,
+          ordinal: ordinal,
+          kind: "gate",
+          args: traceArgs,
+          schema: null,
+        });
+        if (fatal !== null) return neverCall(branch);
+        if (historical.status === "settled") {
+          if (typeof historical.result !== "string") {
+            setFatal("policy_violation", "invalid_result", "stored gate decision is not a string");
+            return neverCall(branch);
+          }
+          return resolvedCall(historical.result, branch);
+        }
+        if (historical.status === "failed") {
+          return rejectedCall(operationError(historical.failure), branch);
+        }
+        addPending(key);
+        blockBranch(branch);
+        return neverCall(branch);
+      }
+      addCommand(
+        {
+          kind: "gate",
+          branchPath: branch.branchPath,
+          ordinal: ordinal,
+          args: parsed.args,
+          schema: null,
+        },
+        key,
+      );
+      if (fatal !== null) return neverCall(branch);
+      blockBranch(branch);
+      return neverCall(branch);
+    }
+
+    function sleep(ms) {
+      if (fatal !== null || finalized) return neverCall(branchNow());
+      var branch = branchNow();
+      if (branch === null) {
+        setFatal("policy_violation", "no_branch", "operation outside workflow");
+        return neverCall(null);
+      }
+      var ordinal = branch.ordinal;
+      branch.ordinal = ordinal + 1;
+      var parsed;
+      try {
+        parsed = parseSleepArguments(ms, arguments.length);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
+        return neverCall(branch);
+      }
+      var argCanonical;
+      try {
+        argCanonical = canon(parsed.args);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", "sleep arguments are not finite JSON");
+        return neverCall(branch);
+      }
+      var key = runId + ":" + branch.branchPath + ":" + String(ordinal);
+      var historical = history[key];
+      if (historical !== undefined) {
+        if (historical.kind !== "sleep") {
+          setFatal("nondeterministic_workflow", "kind", "operation " + key + " changed kind");
+          return neverCall(branch);
+        }
+        if (
+          (historical.schemaCanonical === null || historical.schemaCanonical === undefined
+            ? null
+            : historical.schemaCanonical) !== null
+        ) {
+          setFatal("nondeterministic_workflow", "output_schema", "operation " + key + " changed output schema");
+          return neverCall(branch);
+        }
+        if (historical.argCanonical !== argCanonical) {
+          setFatal("nondeterministic_workflow", "argument", "operation " + key + " changed arguments");
+          return neverCall(branch);
+        }
+        var traceArgs;
+        try {
+          traceArgs = cloneJson(parsed.args);
+        } catch (error) {
+          setFatal("policy_violation", "invalid_arguments", "sleep arguments are not finite JSON");
+          return neverCall(branch);
+        }
+        recordConsumed(key, {
+          key: key,
+          branchPath: branch.branchPath,
+          ordinal: ordinal,
+          kind: "sleep",
+          args: traceArgs,
+          schema: null,
+        });
+        if (fatal !== null) return neverCall(branch);
+        if (historical.status === "settled") {
+          return resolvedCall(undefined, branch);
+        }
+        if (historical.status === "failed") {
+          return rejectedCall(operationError(historical.failure), branch);
+        }
+        addPending(key);
+        blockBranch(branch);
+        return neverCall(branch);
+      }
+      addCommand(
+        {
+          kind: "sleep",
+          branchPath: branch.branchPath,
+          ordinal: ordinal,
+          args: parsed.args,
+          schema: null,
+        },
+        key,
+      );
+      if (fatal !== null) return neverCall(branch);
+      blockBranch(branch);
+      return neverCall(branch);
     }
 
     function parallel(items, run, options) {
@@ -1088,8 +1308,12 @@
       agent: function (options) {
         return agent(options);
       },
-      gate: unsupported("gate"),
-      sleep: unsupported("sleep"),
+      gate: function (options) {
+        return gate(options);
+      },
+      sleep: function (ms) {
+        return sleep(ms);
+      },
       parallel: function (items, run, options) {
         return parallel(items, run, options);
       },

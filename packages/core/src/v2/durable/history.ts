@@ -10,6 +10,10 @@
 
 import {
   ErrorCodeSchema,
+  GATE_CHOICE_LIMIT,
+  GATE_CHOICES_LIMIT,
+  GATE_ID_LIMIT,
+  GATE_QUESTION_LIMIT,
   OPERATION_KEY_LIMIT,
   BRANCH_PATH_LIMIT,
   FAILURE_MESSAGE_LIMIT,
@@ -26,6 +30,7 @@ import {
   canonicalJsonByteLength,
   canonicalJsonDigest,
   JSON_MAX_DEPTH,
+  sha256HexText,
   validateJsonValue,
   type JsonValue,
 } from "../json.js";
@@ -145,6 +150,9 @@ export function validateHistoryEntry(
     invalid(`entries[${String(index)}].kind is invalid`);
   }
   const isParallel = kind === "parallel";
+  const isGate = kind === "gate";
+  const isSleep = kind === "sleep";
+  const isWait = isGate || isSleep;
   let args: JsonValue;
   try {
     args = validateJsonValue(entry["args"], { maxDepth: JSON_MAX_DEPTH, maxBytes: 65_536 });
@@ -159,6 +167,65 @@ export function validateHistoryEntry(
       invalid(`entries[${String(index)}].schema is not finite bounded JSON`);
     }
     storedSchemaDescriptor(schemaRaw as JsonValue);
+  }
+  if (isParallel || isWait) {
+    if (schemaRaw !== null) invalid(`entries[${String(index)}] ${kind} entry must not carry a schema`);
+  }
+  if (isGate) {
+    if (!isRecord(args)) invalid(`entries[${String(index)}].args is not a gate argument object`);
+    const gateArgs = args as Record<string, unknown>;
+    const argKeys = Object.keys(gateArgs).sort();
+    if (argKeys.length !== 2 || argKeys[0] !== "choices" || argKeys[1] !== "question") {
+      invalid(`entries[${String(index)}].args is not a gate argument object`);
+    }
+    const question = gateArgs["question"];
+    if (
+      typeof question !== "string" ||
+      question.length === 0 ||
+      question.length > GATE_QUESTION_LIMIT ||
+      question.includes("\0")
+    ) {
+      invalid(`entries[${String(index)}].args.question is invalid`);
+    }
+    const choicesRaw = gateArgs["choices"];
+    if (
+      !Array.isArray(choicesRaw) ||
+      choicesRaw.length < 1 ||
+      choicesRaw.length > GATE_CHOICES_LIMIT
+    ) {
+      invalid(`entries[${String(index)}].args.choices is invalid`);
+    }
+    const choices = choicesRaw.map((choice, choiceIndex) => {
+      if (
+        typeof choice !== "string" ||
+        choice.length === 0 ||
+        choice.length > GATE_CHOICE_LIMIT ||
+        choice.includes("\0")
+      ) {
+        invalid(`entries[${String(index)}].args.choices[${String(choiceIndex)}] is invalid`);
+      }
+      return choice;
+    });
+    if (new Set(choices).size !== choices.length) {
+      invalid(`entries[${String(index)}].args.choices must be unique`);
+    }
+  }
+  if (isSleep) {
+    if (!isRecord(args)) invalid(`entries[${String(index)}].args is not a sleep argument object`);
+    const sleepArgs = args as Record<string, unknown>;
+    const argKeys = Object.keys(sleepArgs).sort();
+    if (argKeys.length !== 1 || argKeys[0] !== "ms") {
+      invalid(`entries[${String(index)}].args is not a sleep argument object`);
+    }
+    const ms = sleepArgs["ms"];
+    if (
+      typeof ms !== "number" ||
+      !Number.isFinite(ms) ||
+      !Number.isSafeInteger(ms) ||
+      ms < 0
+    ) {
+      invalid(`entries[${String(index)}].args.ms is invalid`);
+    }
   }
   const digests = historyEntryDigests({ args, schema: schemaRaw as JsonValue | null });
   const argDigest = requireString(entry["argDigest"], `entries[${String(index)}].argDigest`, 64);
@@ -198,6 +265,29 @@ export function validateHistoryEntry(
   const concurrencyRaw = entry["concurrency"] ?? null;
   if (branchCountRaw !== null) requireNumber(branchCountRaw, `entries[${String(index)}].branchCount`, 0);
   if (concurrencyRaw !== null) requireNumber(concurrencyRaw, `entries[${String(index)}].concurrency`, 0);
+  const gateIdRaw = entry["gateId"] ?? null;
+  let gateId: string | null = null;
+  if (gateIdRaw !== null) {
+    gateId = requireString(gateIdRaw, `entries[${String(index)}].gateId`, GATE_ID_LIMIT);
+    if (gateId.length === 0) invalid(`entries[${String(index)}].gateId is invalid`);
+  }
+  if (isGate) {
+    if (gateId === null || gateId !== `gate-${sha256HexText(key).slice(0, 32)}`) {
+      invalid(`entries[${String(index)}].gateId does not match its stable operation identity`);
+    }
+  } else if (gateId !== null) {
+    invalid(`entries[${String(index)}] non-gate entry must not carry a gateId`);
+  }
+  const wakeAtRaw = entry["wakeAt"] ?? null;
+  let wakeAt: number | null = null;
+  if (wakeAtRaw !== null) {
+    wakeAt = requireNumber(wakeAtRaw, `entries[${String(index)}].wakeAt`, 0);
+  }
+  if (isSleep) {
+    if (wakeAt === null) invalid(`entries[${String(index)}].wakeAt is required for a sleep entry`);
+  } else if (wakeAt !== null) {
+    invalid(`entries[${String(index)}] non-sleep entry must not carry a wakeAt`);
+  }
   if (isParallel) {
     if (!isRecord(args)) invalid(`entries[${String(index)}].args is not a parallel argument object`);
     const parallelArgs = args as Record<string, unknown>;
@@ -234,11 +324,11 @@ export function validateHistoryEntry(
   if (isParallel && status !== "settled") {
     invalid(`entries[${String(index)}] parallel container must be settled`);
   }
-  const attempt = requireNumber(entry["attempt"], `entries[${String(index)}].attempt`, isParallel ? 0 : 1);
-  const attempts = requireNumber(entry["attempts"], `entries[${String(index)}].attempts`, isParallel ? 0 : 1);
-  if (!isParallel && attempts < attempt) invalid(`entries[${String(index)}].attempts is behind attempt`);
-  if (isParallel && (attempt !== 0 || attempts !== 0)) {
-    invalid(`entries[${String(index)}] parallel container must not carry attempts`);
+  const attempt = requireNumber(entry["attempt"], `entries[${String(index)}].attempt`, isParallel || isWait ? 0 : 1);
+  const attempts = requireNumber(entry["attempts"], `entries[${String(index)}].attempts`, isParallel || isWait ? 0 : 1);
+  if (kind === "agent" && attempts < attempt) invalid(`entries[${String(index)}].attempts is behind attempt`);
+  if ((isParallel || isWait) && (attempt !== 0 || attempts !== 0)) {
+    invalid(`entries[${String(index)}] ${kind} entry must not carry worker attempts`);
   }
   const childTaskIdRaw = entry["childTaskId"] ?? null;
   let childTaskId: string | null = null;
@@ -252,7 +342,9 @@ export function validateHistoryEntry(
   const launchIdsRaw = entry["launchIds"];
   if (
     !Array.isArray(launchIdsRaw) ||
-    (isParallel ? launchIdsRaw.length !== 0 : launchIdsRaw.length === 0 || launchIdsRaw.length > 64)
+    (isParallel || isWait
+      ? launchIdsRaw.length !== 0
+      : launchIdsRaw.length === 0 || launchIdsRaw.length > 64)
   ) {
     invalid(`entries[${String(index)}].launchIds is invalid`);
   }
@@ -282,7 +374,19 @@ export function validateHistoryEntry(
       invalid(`entries[${String(index)}] pending entry shape is inconsistent`);
     }
   } else if (status === "settled") {
-    if (result === null || failure !== null) invalid(`entries[${String(index)}] settled entry shape is inconsistent`);
+    if (failure !== null) invalid(`entries[${String(index)}] settled entry shape is inconsistent`);
+    if (isGate) {
+      if (typeof result !== "string" || result.length === 0) {
+        invalid(`entries[${String(index)}] settled gate entry needs a string decision`);
+      }
+      if (isRecord(args) && Array.isArray(args["choices"]) && !(args["choices"] as unknown[]).includes(result)) {
+        invalid(`entries[${String(index)}] settled gate decision is outside its choices`);
+      }
+    } else if (isSleep) {
+      if (result !== null) invalid(`entries[${String(index)}] settled sleep entry result must be null`);
+    } else if (result === null) {
+      invalid(`entries[${String(index)}] settled entry shape is inconsistent`);
+    }
   } else if (failure === null || result !== null) {
     invalid(`entries[${String(index)}] failed entry shape is inconsistent`);
   }
@@ -302,6 +406,12 @@ export function validateHistoryEntry(
   if (isParallel && attemptFailuresRaw.length !== 0) {
     invalid(`entries[${String(index)}] parallel container must not carry attempt failures`);
   }
+  if (isWait && attemptFailuresRaw.length !== 0) {
+    invalid(`entries[${String(index)}] ${kind} entry must not carry attempt failures`);
+  }
+  if (isWait && (executor !== null || target !== null)) {
+    invalid(`entries[${String(index)}] ${kind} entry must not carry an executor or target`);
+  }
   return {
     key,
     invocationId,
@@ -318,6 +428,8 @@ export function validateHistoryEntry(
     reservationReleased: reservationReleasedRaw,
     branchCount: branchCountRaw as number | null,
     concurrency: concurrencyRaw as number | null,
+    gateId,
+    wakeAt,
     status,
     attempt,
     attempts,

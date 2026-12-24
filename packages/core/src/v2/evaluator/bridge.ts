@@ -16,6 +16,9 @@ import {
   DigestSchema,
   ErrorCodeSchema,
   FAILURE_MESSAGE_LIMIT,
+  GATE_CHOICE_LIMIT,
+  GATE_CHOICES_LIMIT,
+  GATE_QUESTION_LIMIT,
   OPERATION_KEY_LIMIT,
   V2_CONTRACT_VERSION,
   V2_LIMITS,
@@ -149,8 +152,24 @@ const ReplayAgentArgsSchema = z.strictObject({
   prompt: z.string(),
 });
 const ReplayGateArgsSchema = z.strictObject({
-  question: z.string().min(1),
-  choices: z.array(z.string().min(1)).min(1),
+  question: z
+    .string()
+    .min(1)
+    .max(GATE_QUESTION_LIMIT)
+    .refine((value) => !value.includes("\0"), { message: "must not contain NUL" }),
+  choices: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(GATE_CHOICE_LIMIT)
+        .refine((value) => !value.includes("\0"), { message: "must not contain NUL" }),
+    )
+    .min(1)
+    .max(GATE_CHOICES_LIMIT)
+    .refine((choices) => new Set(choices).size === choices.length, {
+      message: "choices must be unique",
+    }),
 });
 const ReplaySleepArgsSchema = z.strictObject({
   ms: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
@@ -442,6 +461,18 @@ function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
     ) {
       throw new ArgosV2Error("invalid_result", "parallel replay history entry shape is invalid");
     }
+  } else if (entry.kind === "gate" || entry.kind === "sleep") {
+    if (
+      entry.schemaCanonical !== null ||
+      entry.schemaDigest !== null ||
+      entry.branchCount !== null ||
+      entry.concurrency !== null
+    ) {
+      throw new ArgosV2Error("invalid_result", `${entry.kind} replay history entry shape is invalid`);
+    }
+    if (entry.status === "failed" && entry.failure === null) {
+      throw new ArgosV2Error("invalid_result", "failed replay history needs a failure");
+    }
   } else if (entry.status === "settled" && entry.result === null) {
     throw new ArgosV2Error("invalid_result", "settled replay history needs a result");
   }
@@ -457,6 +488,37 @@ function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
   if (entry.schemaCanonical === null || entry.schemaDigest === null) {
     if (entry.schemaCanonical !== null || entry.schemaDigest !== null) {
       throw new ArgosV2Error("digest_mismatch", "history schema canonical and digest must agree");
+    }
+    if (entry.kind === "gate") {
+      let rawArgs: unknown;
+      try {
+        rawArgs = JSON.parse(entry.argCanonical) as unknown;
+      } catch {
+        throw new ArgosV2Error("invalid_result", "gate replay history arguments are invalid");
+      }
+      const parsed = ReplayGateArgsSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        throw new ArgosV2Error("invalid_result", "gate replay history arguments are invalid");
+      }
+      if (
+        entry.status === "settled" &&
+        (typeof entry.result !== "string" || !parsed.data.choices.includes(entry.result))
+      ) {
+        throw new ArgosV2Error("invalid_result", "settled gate replay history needs a valid decision");
+      }
+    } else if (entry.kind === "sleep") {
+      let rawArgs: unknown;
+      try {
+        rawArgs = JSON.parse(entry.argCanonical) as unknown;
+      } catch {
+        throw new ArgosV2Error("invalid_result", "sleep replay history arguments are invalid");
+      }
+      if (!ReplaySleepArgsSchema.safeParse(rawArgs).success) {
+        throw new ArgosV2Error("invalid_result", "sleep replay history arguments are invalid");
+      }
+      if (entry.status === "settled" && entry.result !== null) {
+        throw new ArgosV2Error("invalid_result", "settled sleep replay history result must be null");
+      }
     }
     return;
   }
@@ -501,6 +563,10 @@ function validateReplayCommandDraft(command: ReplayCommandDraft): void {
   if (command.kind === "agent") {
     validateReplayValue(command.args, V2_LIMITS.maxJsonValueBytes, "command arguments");
     validateSchemaDescriptor(command.schema);
+    return;
+  }
+  if (command.kind === "gate" || command.kind === "sleep") {
+    validateReplayValue(command.args, V2_LIMITS.maxJsonValueBytes, "command arguments");
     return;
   }
   if (command.kind === "parallel") {

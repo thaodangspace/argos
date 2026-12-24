@@ -412,7 +412,7 @@ function singleOperationEvaluator(): V2WorkflowEvaluator {
 }
 
 describe("v2 Phase 9 lifecycle", () => {
-  it("moves queued -> waiting -> running -> completed with a versioned root checkpoint", async () => {
+  it("moves queued -> running while an agent branch is runnable -> completed with a versioned root checkpoint", async () => {
     const fixture = makeFixture();
     const ports = makePorts();
     let releaseFirst: (() => void) | undefined;
@@ -447,8 +447,8 @@ describe("v2 Phase 9 lifecycle", () => {
     });
     const admitted = await host.admit(request(fixture, "req-lifecycle"));
     expect(admitted.status).toBe("queued");
-    const waiting = await waitForState(host, admitted.runId, (state) => state.status === "waiting");
-    expect(waiting.status).toBe("waiting");
+    const active = await waitForState(host, admitted.runId, (state) => state.status === "running");
+    expect(active.status).toBe("running");
     const waitingHistory = await host.getHistory(admitted.runId);
     expect(waitingHistory?.entries).toHaveLength(1);
     expect(waitingHistory?.entries[0]?.status).toBe("pending");

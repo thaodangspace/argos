@@ -30,6 +30,8 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 import {
+  GATE_CHOICE_LIMIT,
+  GATE_ID_LIMIT,
   TERMINAL_FAILURE_RESERVE_BYTES,
   operationKey,
   schemaDigest,
@@ -117,6 +119,17 @@ import {
   validateHistoryDocument,
 } from "./history.js";
 import {
+  V2_GATE_DECISION_SIGNAL,
+  gateDecisionDigest,
+  gateDocumentKey,
+  validateGateDocument,
+  validateGateHistoryConsistency,
+  validateGateReceiptAgainstGate,
+  validateGateReceiptDocument,
+  type GateDecisionRecord,
+  type GateDecisionRequestOptions,
+} from "./gates.js";
+import {
   V2_OPERATION_RESUME_SIGNAL,
   V2_ROOT_RESUME_SIGNAL,
   createIsolatedWorkflowEvaluator,
@@ -131,10 +144,13 @@ import {
   type V2WorkflowHooks,
 } from "./root.js";
 import {
+  appendRunEvent,
+  deriveActiveRunStatus,
   isTerminalStatus,
   markRunCancelled,
   markRunFailed,
   markRunResumed,
+  projectHistoryOntoRun,
 } from "./transitions.js";
 import {
   authorizeAdmissionProject,
@@ -157,6 +173,8 @@ import {
 import {
   ArtifactDocumentFamily,
   EventsDocumentFamily,
+  GateDocumentFamily,
+  GateReceiptDocumentFamily,
   HistoryDocumentFamily,
   ReceiptDocumentFamily,
   RunDocumentFamily,
@@ -164,12 +182,17 @@ import {
   V2_EXTENSION_NAME,
   V2_ROOT_TASK_NAME,
   createV2RootTaskDefinition,
+  emptyArtifactDocSeed,
   emptyEventsDocSeed,
+  emptyGateDocSeed,
+  emptyGateReceiptDocSeed,
   emptyHistoryDocSeed,
   emptyReceiptDocSeed,
   emptyRunDocSeed,
   type ArtifactDocumentValue,
   type EventsDocumentValue,
+  type GateDocumentValue,
+  type GateReceiptDocumentValue,
   type ReceiptDocumentValue,
   type RunDocumentValue,
   type V2HistoryDocumentValue,
@@ -177,8 +200,11 @@ import {
 import {
   assertReceiptPayload,
   copyReceipt,
+  gateReceiptKey,
   readReceiptSnapshot,
   receiptKey,
+  validateReceiptDocument,
+  verifyReceiptTrustedRecord,
 } from "./receipts.js";
 
 export interface V2Clock {
@@ -301,6 +327,41 @@ function generateRunId(now: number): string {
   return `${encodeBase32(BigInt(time), 10)}${encodeBase32(randomValue(lastRunIdRandom), 16)}`;
 }
 
+function runStateEnvelopeFor(
+  run: RunDocumentValue,
+  history?: V2HistoryDocumentValue,
+): import("../contracts.js").RunStateEnvelope {
+  if (history === undefined) {
+    return validateRunStateEnvelope({
+      protocol: 1,
+      version: 1,
+      type: "run_state",
+      runId: run.runId,
+      status: run.status,
+      cursor: run.cursor,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+      result: null,
+      failure: null,
+      suspensionReason: null,
+    });
+  }
+  return validateRunStateEnvelope({
+    protocol: 1,
+    version: 1,
+    type: "run_state",
+    runId: history.runId,
+    status: history.status,
+    cursor: history.cursor,
+    createdAt: history.createdAt,
+    updatedAt: history.updatedAt,
+    result: history.status === "completed" ? { value: history.result as JsonValue } : null,
+    failure: history.status === "failed" ? history.failure : null,
+    suspensionReason:
+      history.status === "suspended" ? (history.suspension?.reason ?? "suspended") : null,
+  });
+}
+
 // ------------------------------------------------------------------ model stub (no model in control flow)
 
 function createV2StubModels(): Models {
@@ -329,8 +390,8 @@ function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean
   return (options as Record<string, unknown>)["requireCostCap"] === true;
 }
 
-/** SDK operations supported by the Phase 12 workflow evaluator (gate/sleep still refused). */
-const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "parallel"] as const;
+/** SDK operations supported by the Phase 13 workflow evaluator. */
+const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "parallel", "gate", "sleep"] as const;
 
 // ------------------------------------------------------------------ host
 
@@ -633,12 +694,166 @@ export class V2Host {
     }
   }
 
-  async #priorResult(receipt: Readonly<ReceiptDocumentValue>): Promise<AdmittedRun> {
-    const run = await this.#harness.snapshot(RunDocumentFamily, receipt.runId, this.#context);
-    if (run === undefined || run.runId === "") {
-      throw new ArgosV2Error("internal_error", "receipt references a missing run");
+  async #verifyReceiptTrusted(
+    receipt: Readonly<ReceiptDocumentValue>,
+    runRaw: Readonly<RunDocumentValue> | undefined,
+    artifactRaw: Readonly<ArtifactDocumentValue> | undefined,
+  ): Promise<RunDocumentValue> {
+    if (runRaw === undefined || runRaw.runId === "") {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt references a missing run");
     }
+    const run = JSON.parse(JSON.stringify(runRaw)) as RunDocumentValue;
+    if (
+      run.runId !== receipt.runId ||
+      typeof run.status !== "string" ||
+      run.rootTaskId !== receipt.rootTaskId ||
+      run.requestId !== receipt.requestId ||
+      run.requestDigest !== receipt.requestDigest ||
+      run.homeIdentity !== receipt.homeIdentity ||
+      run.artifactDigest !== receipt.artifactDigest ||
+      typeof run.projectRoot !== "string"
+    ) {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt does not match its trusted run record");
+    }
+    if (artifactRaw === undefined || artifactRaw.artifactDigest === "") {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt references a missing artifact");
+    }
+    let artifact;
+    try {
+      artifact = hydrateArtifactDocument(
+        JSON.parse(JSON.stringify(artifactRaw)) as unknown as ArtifactDocumentValue,
+        receipt.artifactDigest,
+      );
+    } catch {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt references an invalid artifact document");
+    }
+    try {
+      verifyReceiptTrustedRecord({
+        receipt,
+        run: {
+          runId: run.runId,
+          rootTaskId: run.rootTaskId,
+          requestId: run.requestId,
+          requestDigest: run.requestDigest,
+          homeIdentity: run.homeIdentity,
+          artifactDigest: run.artifactDigest,
+          projectRoot: run.projectRoot,
+          input: run.input,
+          submittedOptions: run.submittedOptions,
+        },
+        sourceSha256: artifact.source.sha256,
+      });
+    } catch {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt payload digest does not match its trusted run record");
+    }
+    return run;
+  }
+
+  async #trustedReceiptRun(receipt: Readonly<ReceiptDocumentValue>): Promise<RunDocumentValue> {
+    const runRaw = await this.#harness.snapshot(RunDocumentFamily, receipt.runId, this.#context);
+    const artifactRaw = await this.#harness.snapshot(
+      ArtifactDocumentFamily,
+      receipt.artifactDigest,
+      this.#context,
+    );
+    return await this.#verifyReceiptTrusted(receipt, runRaw, artifactRaw);
+  }
+
+  async #priorResult(receipt: Readonly<ReceiptDocumentValue>): Promise<AdmittedRun> {
+    const run = await this.#trustedReceiptRun(receipt);
     return { runId: receipt.runId, status: run.status };
+  }
+
+  async #loadGateReceiptTrustedInTx(
+    tx: Tx,
+    requestId: string,
+  ): Promise<GateReceiptDocumentValue | undefined> {
+    const homeIdentity = this.#home.identity;
+    const raw = (await tx.doc(
+      GateReceiptDocumentFamily,
+      gateReceiptKey(homeIdentity, requestId),
+      emptyGateReceiptDocSeed(),
+    )) as unknown as GateReceiptDocumentValue;
+    if (raw.requestId === "") return undefined;
+    const receipt = validateGateReceiptDocument(
+      JSON.parse(JSON.stringify(raw)) as unknown,
+      { requestId, homeIdentity },
+    );
+    const gateRaw = (await tx.doc(
+      GateDocumentFamily,
+      gateDocumentKey(receipt.runId, receipt.gateId),
+      emptyGateDocSeed(),
+    )) as unknown as GateDocumentValue;
+    if (gateRaw.runId === "" || gateRaw.gateId === "") {
+      throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt references a missing gate document");
+    }
+    const gateDoc = validateGateDocument(
+      JSON.parse(JSON.stringify(gateRaw)) as unknown,
+      { runId: receipt.runId, gateId: receipt.gateId },
+    );
+    const historyRaw = (await tx.doc(
+      HistoryDocumentFamily,
+      receipt.runId,
+      emptyHistoryDocSeed(""),
+    )) as unknown as V2HistoryDocumentValue;
+    if (historyRaw.runId === "") {
+      throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt references a missing history");
+    }
+    const history = validateHistoryDocument(
+      JSON.parse(JSON.stringify(historyRaw)) as unknown,
+      receipt.runId,
+    );
+    const entry = history.entries.find((candidate) => candidate.key === receipt.operationKey);
+    if (entry === undefined) {
+      throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt has no committed history outcome");
+    }
+    validateGateReceiptAgainstGate(receipt, gateDoc, entry);
+    return receipt;
+  }
+
+  async #gateDocumentsInTx(
+    tx: Tx,
+    runId: string,
+    includeDecided: boolean,
+  ): Promise<GateDocumentValue[]> {
+    const historyRaw = (await tx.doc(
+      HistoryDocumentFamily,
+      runId,
+      emptyHistoryDocSeed(""),
+    )) as unknown as V2HistoryDocumentValue;
+    if (historyRaw.runId === "") return [];
+    const history = validateHistoryDocument(
+      JSON.parse(JSON.stringify(historyRaw)) as unknown,
+      runId,
+    );
+    if (!includeDecided && (isTerminalStatus(history.status) || history.fence.cancelled)) {
+      return [];
+    }
+    const gates: GateDocumentValue[] = [];
+    for (const entry of history.entries) {
+      if (entry.kind !== "gate" || entry.gateId === null) continue;
+      if (!includeDecided && entry.status !== "pending") continue;
+      const raw = (await tx.doc(
+        GateDocumentFamily,
+        gateDocumentKey(runId, entry.gateId),
+        emptyGateDocSeed(),
+      )) as unknown as GateDocumentValue;
+      if (raw.runId === "" || raw.runId === undefined || raw.gateId === undefined || raw.gateId === "") {
+        throw new ArgosV2Error("invalid_run_state", "a gate history entry has no gate document");
+      }
+      const doc = validateGateDocument(
+        JSON.parse(JSON.stringify(raw)) as unknown,
+        { runId, gateId: entry.gateId },
+      );
+      validateGateHistoryConsistency(doc, entry);
+      gates.push(doc);
+    }
+    gates.sort((left, right) =>
+      left.createdAt !== right.createdAt
+        ? left.createdAt - right.createdAt
+        : left.gateId.localeCompare(right.gateId),
+    );
+    return gates;
   }
 
   /**
@@ -702,16 +917,27 @@ export class V2Host {
         const key = receiptKey(homeIdentity, prepared.requestId);
         const existingReceipt = await tx.doc(ReceiptDocumentFamily, key, emptyReceiptDocSeed());
         if (existingReceipt.runId !== "") {
-          assertReceiptPayload(existingReceipt, homeIdentity, prepared.requestDigest);
-          const existingRun = await tx.doc(
-            RunDocumentFamily,
-            existingReceipt.runId,
-            emptyRunDocSeed(),
+          const validatedReceipt = validateReceiptDocument(
+            JSON.parse(JSON.stringify(existingReceipt)) as unknown,
+            { requestId: prepared.requestId, homeIdentity },
           );
-          if (existingRun.runId === "") {
-            throw new ArgosV2Error("internal_error", "receipt references a missing run");
-          }
-          return { runId: existingReceipt.runId, status: existingRun.status };
+          const existingRunRaw = (await tx.doc(
+            RunDocumentFamily,
+            validatedReceipt.runId,
+            emptyRunDocSeed(),
+          )) as unknown as RunDocumentValue;
+          const artifactRaw = (await tx.doc(
+            ArtifactDocumentFamily,
+            validatedReceipt.artifactDigest,
+            emptyArtifactDocSeed(),
+          )) as unknown as ArtifactDocumentValue;
+          const existingRun = await this.#verifyReceiptTrusted(
+            validatedReceipt,
+            existingRunRaw,
+            artifactRaw,
+          );
+          assertReceiptPayload(validatedReceipt, homeIdentity, prepared.requestDigest);
+          return { runId: validatedReceipt.runId, status: existingRun.status };
         }
 
         const currentLimits = resolveNewAdmissionLimits(prepared, currentPolicy);
@@ -985,6 +1211,15 @@ export class V2Host {
         },
       };
     }
+    if (snapshot.approvals?.mode !== "voluntary") {
+      return {
+        ok: false,
+        fatal: {
+          code: "mandatory_approval_unsupported",
+          message: "only voluntary gates are allowed; mandatory human approval is unsupported",
+        },
+      };
+    }
     let currentPolicy: V2PolicyValue;
     try {
       currentPolicy = loadV2Policy(this.#home);
@@ -1092,12 +1327,24 @@ export class V2Host {
         });
         continue;
       }
+      if (command.kind === "gate" || command.kind === "sleep") {
+        draftAuthorizations.push({
+          role: "",
+          executor: "",
+          target: "",
+          limits: effectiveLimits,
+          workerWriteMode,
+          maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
+          exclusiveCheckout: false,
+        });
+        continue;
+      }
       if (command.kind !== "agent") {
         return {
           ok: false,
           fatal: {
             code: "invalid_command",
-            message: `operation kind ${command.kind} is not supported in this engine phase`,
+            message: "operation kind is not supported by this workflow engine",
           },
         };
       }
@@ -1822,42 +2069,52 @@ export class V2Host {
 
   async getRunState(runId: string): Promise<import("../contracts.js").RunStateEnvelope | undefined> {
     this.#assertOpen();
-    const runRaw = await this.#harness.snapshot(RunDocumentFamily, runId, this.#context);
-    if (runRaw === undefined || runRaw.runId === "") return undefined;
-    const run = runRaw as RunDocumentValue;
-    const historyRaw = await this.#harness.snapshot(HistoryDocumentFamily, runId, this.#context);
-    if (historyRaw === undefined || historyRaw.runId === "") {
-      return validateRunStateEnvelope({
-        protocol: 1,
-        version: 1,
-        type: "run_state",
-        runId: run.runId,
-        status: run.status,
-        cursor: run.cursor,
-        createdAt: run.createdAt,
-        updatedAt: run.updatedAt,
-        result: null,
-        failure: null,
-        suspensionReason: null,
-      });
-    }
-    const history = validateHistoryDocument(historyRaw, runId);
-    return validateRunStateEnvelope({
-      protocol: 1,
-      version: 1,
-      type: "run_state",
-      runId,
-      status: history.status,
-      cursor: history.cursor,
-      createdAt: history.createdAt,
-      updatedAt: history.updatedAt,
-      result: history.status === "completed" ? { value: history.result as JsonValue } : null,
-      failure: history.status === "failed" ? history.failure : null,
-      suspensionReason:
-        history.status === "suspended"
-          ? (history.suspension?.reason ?? "suspended")
-          : null,
-    });
+    return await this.#harness.commit(async (tx: Tx) => {
+      const runRaw = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+      if (runRaw.runId === "") return undefined;
+      const run = JSON.parse(JSON.stringify(runRaw)) as RunDocumentValue;
+      const historyRaw = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(""),
+      )) as unknown as V2HistoryDocumentValue;
+      if (historyRaw.runId === "") return runStateEnvelopeFor(run);
+      const history = validateHistoryDocument(
+        JSON.parse(JSON.stringify(historyRaw)) as unknown,
+        runId,
+      );
+      return runStateEnvelopeFor(run, history);
+    }, this.#context);
+  }
+
+  /** Consistent multi-document read for run status: run, history, state and all gates in one snapshot. */
+  async inspectRun(runId: string): Promise<{
+    readonly run: RunDocumentValue | undefined;
+    readonly history: V2HistoryDocumentValue | undefined;
+    readonly state: import("../contracts.js").RunStateEnvelope | undefined;
+    readonly gates: GateDocumentValue[];
+  }> {
+    this.#assertOpen();
+    return await this.#harness.commit(async (tx: Tx) => {
+      const runRaw = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+      const run =
+        runRaw.runId === ""
+          ? undefined
+          : (JSON.parse(JSON.stringify(runRaw)) as RunDocumentValue);
+      const historyRaw = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(""),
+      )) as unknown as V2HistoryDocumentValue;
+      const history =
+        historyRaw.runId === ""
+          ? undefined
+          : validateHistoryDocument(JSON.parse(JSON.stringify(historyRaw)) as unknown, runId);
+      const state = run === undefined ? undefined : runStateEnvelopeFor(run, history);
+      const gates =
+        history === undefined ? [] : await this.#gateDocumentsInTx(tx, runId, true);
+      return { run, history, state, gates };
+    }, this.#context);
   }
 
   async getHistory(runId: string): Promise<V2HistoryDocumentValue | undefined> {
@@ -2193,13 +2450,400 @@ export class V2Host {
 
   async getReceipt(requestId: string): Promise<ReceiptDocumentValue | undefined> {
     this.#assertOpen();
-    const value = await this.#harness.snapshot(
-      ReceiptDocumentFamily,
-      receiptKey(this.#home.identity, requestId),
+    const receipt = await readReceiptSnapshot(
+      this.#harness,
       this.#context,
+      this.#home.identity,
+      requestId,
     );
-    if (value === undefined || value.runId === "") return undefined;
-    return copyReceipt(value);
+    if (receipt === undefined) return undefined;
+    await this.#trustedReceiptRun(receipt);
+    return receipt;
+  }
+
+  /** Read one gate document; absent returns undefined. */
+  async getGate(runId: string, gateId: string): Promise<GateDocumentValue | undefined> {
+    this.#assertOpen();
+    return await this.#harness.commit(async (tx: Tx) => {
+      const raw = (await tx.doc(
+        GateDocumentFamily,
+        gateDocumentKey(runId, gateId),
+        emptyGateDocSeed(),
+      )) as unknown as GateDocumentValue;
+      if (raw.runId === "") return undefined;
+      const doc = validateGateDocument(
+        JSON.parse(JSON.stringify(raw)) as unknown,
+        { runId, gateId },
+      );
+      const historyRaw = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(""),
+      )) as unknown as V2HistoryDocumentValue;
+      if (historyRaw.runId === "") {
+        throw new ArgosV2Error("invalid_run_state", "stored gate document has no workflow history");
+      }
+      const history = validateHistoryDocument(
+        JSON.parse(JSON.stringify(historyRaw)) as unknown,
+        runId,
+      );
+      const entry = history.entries.find((candidate) => candidate.key === doc.operationKey);
+      if (entry === undefined) {
+        throw new ArgosV2Error("invalid_run_state", "stored gate document has no history entry");
+      }
+      validateGateHistoryConsistency(doc, entry);
+      return doc;
+    }, this.#context);
+  }
+
+  /** Read one gate decision idempotency receipt by request id. */
+  async getGateReceipt(requestId: string): Promise<GateReceiptDocumentValue | undefined> {
+    this.#assertOpen();
+    return await this.#harness.commit(async (tx: Tx) => {
+      return await this.#loadGateReceiptTrustedInTx(tx, requestId);
+    }, this.#context);
+  }
+
+  async #gateDocumentsForRun(
+    runId: string,
+    includeDecided: boolean,
+  ): Promise<GateDocumentValue[]> {
+    return await this.#harness.commit(async (tx: Tx) => {
+      return await this.#gateDocumentsInTx(tx, runId, includeDecided);
+    }, this.#context);
+  }
+
+  /** Outstanding pending gates, optionally scoped to one run; oldest first. */
+  async listGates(runId?: string): Promise<GateDocumentValue[]> {
+    this.#assertOpen();
+    if (runId !== undefined) return await this.#gateDocumentsForRun(runId, false);
+    return await this.#harness.commit(async (tx: Tx) => {
+      const indexRaw = (await tx.doc(RunsIndexDoc)) as unknown as { readonly ids?: unknown };
+      const ids = Array.isArray(indexRaw.ids)
+        ? indexRaw.ids.filter((id): id is string => typeof id === "string")
+        : [];
+      const gates: GateDocumentValue[] = [];
+      for (const id of ids) {
+        gates.push(...(await this.#gateDocumentsInTx(tx, id, false)));
+      }
+      gates.sort((left, right) =>
+        left.createdAt !== right.createdAt
+          ? left.createdAt - right.createdAt
+          : left.runId.localeCompare(right.runId) || left.gateId.localeCompare(right.gateId),
+      );
+      return gates;
+    }, this.#context);
+  }
+
+  /** Every gate of one run (pending and decided), oldest first; used by run status projection. */
+  async listRunGates(runId: string): Promise<GateDocumentValue[]> {
+    this.#assertOpen();
+    return await this.#gateDocumentsForRun(runId, true);
+  }
+
+  /**
+   * Decide one voluntary gate: authenticate first, accept the first valid decision together with
+   * its idempotency receipt, gate document, durable history outcome and `gate_decided` event in one
+   * commit, and deliver the decision signal to the waiting child task. An identical receipt replay
+   * returns the prior response; a different decision after a winner is `gate_already_decided`.
+   * A voluntary gate never grants policy authority or changes the frozen grants.
+   */
+  async decideGate(
+    runId: string,
+    gateId: string,
+    decision: string,
+    options: GateDecisionRequestOptions = {},
+  ): Promise<GateDecisionRecord> {
+    this.#assertOpen();
+    const authRequest = {
+      requestId: options.clientRequestId ?? `${runId}.${gateId}`,
+      source: "",
+      cwd: "",
+      runId,
+      gateId,
+      decision,
+    } as unknown as AdmitWorkflowRequest;
+    try {
+      await this.#authenticate(authRequest);
+    } catch {
+      throw new ArgosV2Error("unauthorized", "the gate decision is not authorized", { runId });
+    }
+    const requireText = (value: unknown, label: string, max: number): string => {
+      if (
+        typeof value !== "string" ||
+        value.length === 0 ||
+        value.length > max ||
+        value.includes("\0")
+      ) {
+        throw new ArgosV2Error("invalid_request", `${label} must be 1..${String(max)} NUL-free characters`);
+      }
+      return value;
+    };
+    const checkedRunId = requireText(runId, "runId", 128);
+    const checkedGateId = requireText(gateId, "gateId", GATE_ID_LIMIT);
+    const checkedDecision = requireText(decision, "decision", GATE_CHOICE_LIMIT);
+    if (options.comment !== undefined) requireText(options.comment, "comment", 500);
+    if (options.decidedBy !== undefined) requireText(options.decidedBy, "decidedBy", 128);
+    if (options.decidedVia !== undefined) requireText(options.decidedVia, "decidedVia", 128);
+    if (options.clientRequestId !== undefined) {
+      requireText(options.clientRequestId, "clientRequestId", 128);
+    }
+    const homeIdentity = this.#home.identity;
+    const digest =
+      options.clientRequestId === undefined
+        ? undefined
+        : gateDecisionDigest({
+            homeIdentity,
+            runId: checkedRunId,
+            gateId: checkedGateId,
+            decision: checkedDecision,
+            ...(options.comment === undefined ? {} : { comment: options.comment }),
+            ...(options.decidedBy === undefined ? {} : { decidedBy: options.decidedBy }),
+            ...(options.decidedVia === undefined ? {} : { decidedVia: options.decidedVia }),
+          });
+    const responseFromReceipt = (receipt: GateReceiptDocumentValue): GateDecisionRecord => ({
+      runId: receipt.runId,
+      gateId: receipt.gateId,
+      decision: receipt.decision,
+      decidedAt: receipt.decidedAt,
+      ...(receipt.comment === null ? {} : { comment: receipt.comment }),
+      ...(receipt.decidedBy === null ? {} : { decidedBy: receipt.decidedBy }),
+      ...(receipt.decidedVia === null ? {} : { decidedVia: receipt.decidedVia }),
+    });
+    const conflictForReceipt = (receipt: GateReceiptDocumentValue): ArgosV2Error => {
+      if (receipt.runId === checkedRunId && receipt.gateId === checkedGateId) {
+        return new ArgosV2Error(
+          "gate_already_decided",
+          `gate ${checkedGateId} was already decided "${receipt.decision}"`,
+          { runId: checkedRunId },
+        );
+      }
+      return new ArgosV2Error(
+        "request_conflict",
+        "the request id was already used for a different gate decision",
+        { runId: checkedRunId },
+      );
+    };
+    if (options.clientRequestId !== undefined) {
+      const validated = await this.#harness.commit(async (tx: Tx) => {
+        return await this.#loadGateReceiptTrustedInTx(tx, options.clientRequestId as string);
+      }, this.#context);
+      if (validated !== undefined) {
+        if (
+          validated.requestDigest === digest &&
+          validated.runId === checkedRunId &&
+          validated.gateId === checkedGateId
+        ) {
+          return responseFromReceipt(validated);
+        }
+        throw conflictForReceipt(validated);
+      }
+    }
+
+    let result: GateDecisionRecord | undefined;
+    await this.#harness.commit(async (tx: Tx) => {
+      await this.#authenticate(authRequest);
+      if (options.clientRequestId !== undefined) {
+        const existingReceipt = await this.#loadGateReceiptTrustedInTx(
+          tx,
+          options.clientRequestId,
+        );
+        if (existingReceipt !== undefined) {
+          if (
+            existingReceipt.requestDigest === digest &&
+            existingReceipt.runId === checkedRunId &&
+            existingReceipt.gateId === checkedGateId
+          ) {
+            result = responseFromReceipt(existingReceipt);
+            return;
+          }
+          throw conflictForReceipt(existingReceipt);
+        }
+      }
+      const runDraft = (await tx.doc(
+        RunDocumentFamily,
+        checkedRunId,
+        emptyRunDocSeed(),
+      )) as unknown as RunDocumentValue;
+      if (runDraft.runId === "") {
+        throw new ArgosV2Error("run_unknown", "no run has that id", { runId: checkedRunId });
+      }
+      const historyDraft = (await tx.doc(
+        HistoryDocumentFamily,
+        checkedRunId,
+        emptyHistoryDocSeed(checkedRunId),
+      )) as unknown as V2HistoryDocumentValue;
+      const eventsDraft = (await tx.doc(
+        EventsDocumentFamily,
+        checkedRunId,
+        emptyEventsDocSeed(checkedRunId),
+      )) as unknown as EventsDocumentValue;
+      validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, checkedRunId);
+      const gateDraft = (await tx.doc(
+        GateDocumentFamily,
+        gateDocumentKey(checkedRunId, checkedGateId),
+        emptyGateDocSeed(),
+      )) as unknown as GateDocumentValue;
+      if (gateDraft.runId === "" || gateDraft.gateId === "") {
+        if (
+          isTerminalStatus(historyDraft.status) ||
+          historyDraft.fence.cancelled ||
+          historyDraft.fence.fatal !== undefined
+        ) {
+          throw new ArgosV2Error("run_terminal", "the run is already terminal", {
+            runId: checkedRunId,
+          });
+        }
+        throw new ArgosV2Error(
+          "gate_unknown",
+          `unknown gate ${checkedGateId} for run ${checkedRunId}`,
+          { runId: checkedRunId },
+        );
+      }
+      const gateDoc = validateGateDocument(JSON.parse(JSON.stringify(gateDraft)) as unknown, {
+        runId: checkedRunId,
+        gateId: checkedGateId,
+      });
+      const entry = historyDraft.entries.find(
+        (candidate) => candidate.key === gateDoc.operationKey,
+      );
+      if (entry === undefined) {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "stored gate history entry is missing or inconsistent",
+          { runId: checkedRunId },
+        );
+      }
+      validateGateHistoryConsistency(gateDoc, entry);
+      if (gateDoc.status === "decided") {
+        throw new ArgosV2Error(
+          "gate_already_decided",
+          `gate ${checkedGateId} was already decided "${gateDoc.decision ?? "unknown"}"`,
+          { runId: checkedRunId },
+        );
+      }
+      if (
+        isTerminalStatus(historyDraft.status) ||
+        historyDraft.fence.cancelled ||
+        historyDraft.fence.fatal !== undefined
+      ) {
+        throw new ArgosV2Error("run_terminal", "the run is already terminal", {
+          runId: checkedRunId,
+        });
+      }
+      if (!gateDoc.choices.includes(checkedDecision)) {
+        throw new ArgosV2Error(
+          "gate_unknown",
+          `decision is not one of the allowed choices for gate ${checkedGateId}`,
+          { runId: checkedRunId },
+        );
+      }
+      if (entry.kind !== "gate" || entry.gateId !== checkedGateId || entry.childTaskId === null) {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "stored gate history entry is missing or inconsistent",
+          { runId: checkedRunId },
+        );
+      }
+      const childNumeric = Number(entry.childTaskId);
+      if (!Number.isInteger(childNumeric) || childNumeric <= 0) {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "stored gate child task id is invalid",
+          { runId: checkedRunId },
+        );
+      }
+      const snapshot = runDraft.policy as PolicySnapshotValue;
+      let limits: V2PolicyLimits;
+      try {
+        limits = validatePolicyLimits(snapshot.limits);
+      } catch {
+        throw new ArgosV2Error("invalid_run_state", "the stored policy snapshot limits are invalid");
+      }
+      const commitNow = this.#clock.now();
+      if (commitNow >= historyDraft.deadlineAt) {
+        throw new ArgosV2Error("run_deadline_exceeded", "the run deadline elapsed", {
+          runId: checkedRunId,
+        });
+      }
+      const signalResult = await tx.signal(
+        childNumeric as TaskId,
+        V2_GATE_DECISION_SIGNAL,
+        checkedGateId,
+        { decision: checkedDecision },
+      );
+      if (signalResult === "invalid" || signalResult === "not_found") {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "the gate child task could not accept its decision",
+          { runId: checkedRunId },
+        );
+      }
+      gateDraft.status = "decided";
+      gateDraft.decision = checkedDecision;
+      gateDraft.comment = options.comment ?? null;
+      gateDraft.clientRequestId = options.clientRequestId ?? null;
+      gateDraft.decidedAt = commitNow;
+      gateDraft.decidedBy = options.decidedBy ?? null;
+      gateDraft.decidedVia = options.decidedVia ?? null;
+      entry.status = "settled";
+      entry.result = checkedDecision;
+      entry.failure = null;
+      entry.reservationReleased = true;
+      appendRunEvent(
+        historyDraft,
+        eventsDraft,
+        {
+          kind: "gate_decided",
+          gateId: checkedGateId,
+          operationKey: entry.key,
+          decision: checkedDecision,
+        },
+        commitNow,
+        limits,
+      );
+      historyDraft.updatedAt = commitNow;
+      if (historyDraft.status !== "suspended") {
+        historyDraft.status = deriveActiveRunStatus(historyDraft);
+      }
+      projectHistoryOntoRun(historyDraft, runDraft);
+      runDraft.updatedAt = commitNow;
+      runDraft.cursor = historyDraft.cursor;
+      if (options.clientRequestId !== undefined) {
+        const receiptDraft = (await tx.doc(
+          GateReceiptDocumentFamily,
+          gateReceiptKey(homeIdentity, options.clientRequestId),
+          emptyGateReceiptDocSeed(),
+        )) as unknown as GateReceiptDocumentValue;
+        receiptDraft.requestId = options.clientRequestId;
+        receiptDraft.homeIdentity = homeIdentity;
+        receiptDraft.requestDigest = digest as string;
+        receiptDraft.runId = checkedRunId;
+        receiptDraft.gateId = checkedGateId;
+        receiptDraft.operationKey = entry.key;
+        receiptDraft.decision = checkedDecision;
+        receiptDraft.comment = options.comment ?? null;
+        receiptDraft.decidedBy = options.decidedBy ?? null;
+        receiptDraft.decidedVia = options.decidedVia ?? null;
+        receiptDraft.decidedAt = commitNow;
+        receiptDraft.createdAt = commitNow;
+      }
+      result = {
+        runId: checkedRunId,
+        gateId: checkedGateId,
+        decision: checkedDecision,
+        decidedAt: commitNow,
+        ...(options.comment === undefined ? {} : { comment: options.comment }),
+        ...(options.decidedBy === undefined ? {} : { decidedBy: options.decidedBy }),
+        ...(options.decidedVia === undefined ? {} : { decidedVia: options.decidedVia }),
+      };
+    }, this.#context);
+    this.#harness.resume();
+    this.notifyWorkChanged();
+    if (result === undefined) {
+      throw new ArgosV2Error("internal_error", "the gate decision did not commit");
+    }
+    return result;
   }
 
   async listRunIds(): Promise<string[]> {

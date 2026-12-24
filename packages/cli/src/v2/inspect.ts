@@ -135,6 +135,13 @@ export async function runStatusCommand(
             `attempt=${String(operation.attempt)}/${String(operation.attempts)} target=${target}${failure}\n`,
         );
       }
+      for (const gate of run.gates ?? []) {
+        if (gate.status !== "pending") continue;
+        io.stdout(
+          `  gate ${gate.gateId} pending question=${JSON.stringify(gate.question)} ` +
+            `choices=${gate.choices.join(",")}\n`,
+        );
+      }
       for (const worker of run.unresolvedWorkers ?? []) {
         io.stdout(
           `  unresolved ${worker.executor}/${worker.name} attempt=${String(worker.attempt)} ` +

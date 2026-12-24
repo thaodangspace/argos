@@ -142,6 +142,29 @@ export function reserveParallelContainer(
   };
 }
 
+/**
+ * Reserve one non-worker wait operation (gate/sleep). A wait counts against `maxOperations` but
+ * holds no worker slot, no attempt slot and no home-wide worker capacity.
+ */
+export function reserveWaitOperation(
+  reservations: Readonly<V2ReservationCounts>,
+  limits: V2PolicyLimits,
+): ReserveParallelResult {
+  if (reservations.operations + 1 > limitOf(limits, "maxOperations")) {
+    return {
+      ok: false,
+      failure: {
+        code: "operation_limit",
+        message: `run operation limit ${String(limitOf(limits, "maxOperations"))} reached`,
+      },
+    };
+  }
+  return {
+    ok: true,
+    reservations: { ...reservations, operations: reservations.operations + 1 },
+  };
+}
+
 export type ReserveAgentOperationResult =
   | { readonly ok: true; readonly reservations: V2ReservationCounts }
   | {

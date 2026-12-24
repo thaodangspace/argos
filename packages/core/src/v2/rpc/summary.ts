@@ -10,8 +10,9 @@
 import type { RunStateEnvelope, RunStatus } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import { validatePolicyLimits } from "../limits.js";
-import type { V2HistoryDocumentValue } from "../durable/documents.js";
+import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
 import type {
+  GateSummary,
   RunAttemptSummary,
   RunBudgetSummary,
   RunDetail,
@@ -105,11 +106,35 @@ export function buildRunSummary(source: RunSummarySource, state?: RunStateEnvelo
   return summary;
 }
 
+/** Bounded public projection of one durable gate document (question/choices only). */
+export function gateSummaryFromDocument(doc: GateDocumentValue): GateSummary {
+  const summary: GateSummary = {
+    runId: doc.runId,
+    gateId: doc.gateId,
+    operationKey: doc.operationKey,
+    branchPath: doc.branchPath,
+    ordinal: doc.ordinal,
+    question: doc.question,
+    choices: [...doc.choices],
+    status: doc.status,
+    createdAt: doc.createdAt,
+  };
+  if (doc.status === "decided" && doc.decision !== null && doc.decidedAt !== null) {
+    summary.decision = doc.decision;
+    summary.decidedAt = doc.decidedAt;
+    if (doc.comment !== null) summary.comment = doc.comment;
+    if (doc.decidedBy !== null) summary.decidedBy = doc.decidedBy;
+    if (doc.decidedVia !== null) summary.decidedVia = doc.decidedVia;
+  }
+  return summary;
+}
+
 /** Full bounded public status summary: operations, attempts, timing, targets, budgets, unresolved. */
 export function buildRunDetail(
   source: RunSummarySource,
   state: RunStateEnvelope | undefined,
   history: V2HistoryDocumentValue | undefined,
+  gates?: readonly GateDocumentValue[],
 ): RunDetail {
   const summary = buildRunSummary(source, state);
   const detail: RunDetail = {
@@ -125,6 +150,7 @@ export function buildRunDetail(
 
   const failure = state?.failure ?? (history?.status === "failed" ? history.failure : null);
   if (failure !== null && failure !== undefined) detail.failure = failure;
+  if (gates !== undefined) detail.gates = gates.map(gateSummaryFromDocument);
 
   if (history === undefined) return detail;
 
@@ -147,6 +173,8 @@ export function buildRunDetail(
           concurrency: entry.concurrency ?? 0,
         }
       : {}),
+    ...(entry.kind === "gate" && entry.gateId !== null ? { gateId: entry.gateId } : {}),
+    ...(entry.kind === "sleep" && entry.wakeAt !== null ? { wakeAt: entry.wakeAt } : {}),
   }));
 
   detail.attempts = history.workerAttempts.map(

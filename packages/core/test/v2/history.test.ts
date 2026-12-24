@@ -678,7 +678,7 @@ describe("v2 Phase 9 durable history", () => {
           }),
       },
       {
-        requestId: "req-unsupported-kind",
+        requestId: "req-invalid-gate-command",
         expectedCode: "invalid_command",
         evaluator: async (request) =>
           outcomeResult(request, {
@@ -690,7 +690,7 @@ describe("v2 Phase 9 durable history", () => {
                 kind: "gate",
                 branchPath: "",
                 ordinal: 0,
-                args: { question: "Continue?", choices: ["yes"] },
+                args: { question: "Continue?", choices: [] },
                 schema: null,
               },
             ],

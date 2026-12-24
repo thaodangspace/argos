@@ -47,6 +47,8 @@ export function parallelContainerEntry(
     reservationReleased: true,
     branchCount: command.branchCount,
     concurrency: command.concurrency,
+    gateId: null,
+    wakeAt: null,
     status: "settled",
     attempt: 0,
     attempts: 0,
@@ -172,7 +174,7 @@ export async function releaseAttemptCheckout(
   attempt.updatedAt = now;
 }
 
-/** Release one non-parallel operation entry's active-worker reservation exactly once. */
+/** Release one operation entry's reservation exactly once (workers only for agent entries). */
 export async function releaseEntryReservation(
   tx: Tx,
   history: V2HistoryDocumentValue,
@@ -180,8 +182,10 @@ export async function releaseEntryReservation(
 ): Promise<boolean> {
   if (entry.kind === "parallel" || entry.reservationReleased) return false;
   entry.reservationReleased = true;
-  history.reservations.activeWorkers = Math.max(0, history.reservations.activeWorkers - 1);
-  await changeHomeCapacity(tx, -1);
+  if (entry.kind === "agent") {
+    history.reservations.activeWorkers = Math.max(0, history.reservations.activeWorkers - 1);
+    await changeHomeCapacity(tx, -1);
+  }
   return true;
 }
 
@@ -204,6 +208,10 @@ export async function releaseSettledEntryResources(
   entry: V2HistoryEntryValue,
   now: number,
 ): Promise<void> {
+  if (entry.kind !== "agent") {
+    await releaseEntryReservation(tx, history, entry);
+    return;
+  }
   const attempt = attemptForEntry(history, entry);
   await releaseAttemptCheckout(tx, attempt, now);
   await releaseEntryReservation(tx, history, entry);
@@ -232,7 +240,7 @@ export async function releaseTerminalActiveWorkers(
 ): Promise<number> {
   let released = 0;
   for (const entry of history.entries) {
-    if (entry.kind === "parallel" || entry.reservationReleased) continue;
+    if (entry.kind !== "agent" || entry.reservationReleased) continue;
     const attempt = attemptForEntry(history, entry);
     if (!confirmedStopped(attempt)) continue;
     if (attempt !== undefined && attempt.cleanup === "done") {
@@ -261,7 +269,7 @@ export async function releaseConfirmedAttemptResources(
   await releaseAttemptCheckout(tx, attempt, now);
   if (!runIsTerminal(history)) return;
   const entry = history.entries.find((candidate) => candidate.key === attempt.operationKey);
-  if (entry === undefined || entry.kind === "parallel" || entry.reservationReleased) return;
+  if (entry === undefined || entry.kind !== "agent" || entry.reservationReleased) return;
   if (entry.launchIds[entry.launchIds.length - 1] !== launchId) return;
   await releaseEntryReservation(tx, history, entry);
 }

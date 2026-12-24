@@ -9,7 +9,7 @@
 
 import type { RunStateEnvelope } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
-import type { V2HistoryDocumentValue } from "../durable/documents.js";
+import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
 import {
   RunListParamsSchema,
   RunListResultSchema,
@@ -42,6 +42,14 @@ export interface V2RunRpcHost {
   listRunIds(): Promise<string[]>;
   getRunState?(runId: string): Promise<RunStateEnvelope | undefined>;
   getHistory?(runId: string): Promise<V2HistoryDocumentValue | undefined>;
+  listRunGates?(runId: string): Promise<GateDocumentValue[]>;
+  /** Consistent snapshot of run, history, state and gates for `run.status`. */
+  inspectRun?(runId: string): Promise<{
+    readonly run: RunSummarySource | undefined;
+    readonly history: V2HistoryDocumentValue | undefined;
+    readonly state: RunStateEnvelope | undefined;
+    readonly gates: GateDocumentValue[];
+  }>;
   cancel?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
   resume?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
   subscribeWork?(listener: () => void): () => void;
@@ -107,6 +115,26 @@ export async function handleRunsRpc(
         "invalid_params",
         "run.status params",
       );
+      if (host.inspectRun !== undefined) {
+        const inspection = await host.inspectRun(parsed.runId);
+        if (inspection.state === undefined && inspection.run === undefined) {
+          throw new ArgosV2Error("run_unknown", "no run has that id", { runId: parsed.runId });
+        }
+        const source =
+          inspection.run ?? sourceFromStateFallback(inspection.state as RunStateEnvelope);
+        const detail = buildRunDetail(
+          source,
+          inspection.state,
+          inspection.history,
+          inspection.gates,
+        );
+        return parseStrictResult(
+          RunStatusResultSchema,
+          { run: detail },
+          "internal_error",
+          "run.status result",
+        );
+      }
       const state = host.getRunState === undefined ? undefined : await host.getRunState(parsed.runId);
       const run = await host.getRun(parsed.runId);
       if (state === undefined && run === undefined) {
@@ -114,7 +142,9 @@ export async function handleRunsRpc(
       }
       const source = run ?? sourceFromStateFallback(state as RunStateEnvelope);
       const history = host.getHistory === undefined ? undefined : await host.getHistory(parsed.runId);
-      const detail = buildRunDetail(source, state, history);
+      const gates =
+        host.listRunGates === undefined ? undefined : await host.listRunGates(parsed.runId);
+      const detail = buildRunDetail(source, state, history, gates);
       return parseStrictResult(
         RunStatusResultSchema,
         { run: detail },

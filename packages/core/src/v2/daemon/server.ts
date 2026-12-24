@@ -43,6 +43,7 @@ import {
   type DaemonStatusResult,
   type DaemonStopResult,
 } from "../rpc/protocol.js";
+import { handleDecisionsRpc } from "../rpc/decisions.js";
 import { handleRunsRpc } from "../rpc/runs.js";
 import { waitForRunTerminal } from "../rpc/wait.js";
 import type { DaemonAuth, DaemonPendingHello } from "./auth.js";
@@ -401,6 +402,11 @@ export async function listenDaemonServer(options: DaemonServerOptions): Promise<
           case "run.cancel":
           case "run.resume": {
             result = await handleRunsRpc(request.method, request.params, host);
+            break;
+          }
+          case "gate.list":
+          case "gate.decide": {
+            result = await handleDecisionsRpc(request.method, request.params, host as V2DaemonHost & import("../rpc/decisions.js").V2GateRpcHost);
             break;
           }
           case "run.wait": {

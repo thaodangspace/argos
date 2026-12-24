@@ -15,6 +15,10 @@ import {
   ErrorCodeSchema,
   FAILURE_MESSAGE_LIMIT,
   FailureSchema,
+  GATE_CHOICE_LIMIT,
+  GATE_CHOICES_LIMIT,
+  GATE_ID_LIMIT,
+  GATE_QUESTION_LIMIT,
   OPERATION_KEY_LIMIT,
   OperationKindSchema,
   RunIdSchema,
@@ -258,7 +262,7 @@ export const RunOperationSummarySchema = z.strictObject({
   ordinal: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   kind: OperationKindSchema,
   status: z.enum(["pending", "settled", "failed"]),
-  attempt: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  attempt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   attempts: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   executor: ExecutorSummarySchema.nullable(),
   target: TargetSummarySchema.nullable(),
@@ -267,8 +271,47 @@ export const RunOperationSummarySchema = z.strictObject({
   timing: RunTimingSchema,
   branchCount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   concurrency: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  gateId: z.string().min(1).max(GATE_ID_LIMIT).refine(noNul, { message: "must not contain NUL" }).optional(),
+  wakeAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
 });
 export type RunOperationSummary = z.infer<typeof RunOperationSummarySchema>;
+
+/** One voluntary gate as a client sees it; bounded question/choices only, never replay data. */
+export const GateSummarySchema = z.strictObject({
+  runId: RunIdSchema,
+  gateId: z.string().min(1).max(GATE_ID_LIMIT).refine(noNul, { message: "must not contain NUL" }),
+  operationKey: OperationKeySummarySchema,
+  branchPath: z.string().max(BRANCH_PATH_LIMIT).regex(/^(?:[0-9]+\.[0-9]+(?:\/[0-9]+\.[0-9]+)*)?$/u),
+  ordinal: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  question: z
+    .string()
+    .min(1)
+    .max(GATE_QUESTION_LIMIT)
+    .refine(noNul, { message: "must not contain NUL" }),
+  choices: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(GATE_CHOICE_LIMIT)
+        .refine(noNul, { message: "must not contain NUL" }),
+    )
+    .min(1)
+    .max(GATE_CHOICES_LIMIT),
+  status: z.enum(["pending", "decided"]),
+  createdAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  decision: z
+    .string()
+    .min(1)
+    .max(GATE_CHOICE_LIMIT)
+    .refine(noNul, { message: "must not contain NUL" })
+    .optional(),
+  comment: z.string().min(1).max(FAILURE_MESSAGE_LIMIT).refine(noNul, { message: "must not contain NUL" }).optional(),
+  decidedBy: z.string().min(1).max(128).refine(noNul, { message: "must not contain NUL" }).optional(),
+  decidedVia: z.string().min(1).max(128).refine(noNul, { message: "must not contain NUL" }).optional(),
+  decidedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+});
+export type GateSummary = z.infer<typeof GateSummarySchema>;
 
 /** One durable worker attempt's bounded public metadata. */
 export const RunAttemptSummarySchema = z.strictObject({
@@ -327,6 +370,7 @@ export const RunDetailSchema = z.strictObject({
   attempts: z.array(RunAttemptSummarySchema).max(2000).optional(),
   budgets: RunBudgetSummarySchema.optional(),
   unresolvedWorkers: z.array(RunUnresolvedWorkerSummarySchema).max(1000).optional(),
+  gates: z.array(GateSummarySchema).max(1000).optional(),
 });
 export type RunDetail = z.infer<typeof RunDetailSchema>;
 
@@ -379,6 +423,79 @@ export const RunWaitResultSchema = z
     }
   });
 export type RunWaitResult = z.infer<typeof RunWaitResultSchema>;
+
+export const GateListParamsSchema = z.strictObject({ runId: RunIdSchema.optional() });
+export type GateListParams = z.infer<typeof GateListParamsSchema>;
+
+export const GateListResultSchema = z.strictObject({
+  gates: z.array(GateSummarySchema).max(V2_LIMITS.maxOperations * 100),
+});
+export type GateListResult = z.infer<typeof GateListResultSchema>;
+
+export const GateDecideParamsSchema = z.strictObject({
+  runId: RunIdSchema,
+  gateId: z.string().min(1).max(GATE_ID_LIMIT).refine(noNul, { message: "must not contain NUL" }),
+  decision: z
+    .string()
+    .min(1)
+    .max(GATE_CHOICE_LIMIT)
+    .refine(noNul, { message: "must not contain NUL" }),
+  comment: z
+    .string()
+    .min(1)
+    .max(FAILURE_MESSAGE_LIMIT)
+    .refine(noNul, { message: "must not contain NUL" })
+    .optional(),
+  decidedBy: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(noNul, { message: "must not contain NUL" })
+    .optional(),
+  decidedVia: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(noNul, { message: "must not contain NUL" })
+    .optional(),
+  clientRequestId: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(noNul, { message: "must not contain NUL" })
+    .optional(),
+});
+export type GateDecideParams = z.infer<typeof GateDecideParamsSchema>;
+
+export const GateDecideResultSchema = z.strictObject({
+  runId: RunIdSchema,
+  gateId: z.string().min(1).max(GATE_ID_LIMIT).refine(noNul, { message: "must not contain NUL" }),
+  decision: z
+    .string()
+    .min(1)
+    .max(GATE_CHOICE_LIMIT)
+    .refine(noNul, { message: "must not contain NUL" }),
+  decidedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  comment: z
+    .string()
+    .min(1)
+    .max(FAILURE_MESSAGE_LIMIT)
+    .refine(noNul, { message: "must not contain NUL" })
+    .optional(),
+  decidedBy: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(noNul, { message: "must not contain NUL" })
+    .optional(),
+  decidedVia: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(noNul, { message: "must not contain NUL" })
+    .optional(),
+});
+export type GateDecideResult = z.infer<typeof GateDecideResultSchema>;
 
 export function isV2ErrorCodeName(value: unknown): value is V2ErrorCode {
   return ErrorCodeSchema.safeParse(value).success;

@@ -512,7 +512,7 @@ describe("v2 Phase 12 E2E parallel execution", () => {
   );
 
   it(
-    "refuses mutable captures and gate/sleep admission before any artifact, run or worker",
+    "refuses mutable captures before any artifact and runs an empty parallel then direct gate without workers",
     async () => {
       const fixture = makeFixture();
       const fake = createFakeHcPort({ outcomes: [], successText: frame({ tag: "ok" }) });
@@ -521,14 +521,33 @@ describe("v2 Phase 12 E2E parallel execution", () => {
         host.admit(admitRequest(fixture, "p12-mutable", MUTABLE_CAPTURE_SOURCE, { items: ["a", "b"] })),
         "shared_mutation",
       );
-      await expectReject(
-        host.admit(admitRequest(fixture, "p12-gate", PARALLEL_THEN_GATE_SOURCE, {})),
-        "policy_violation",
-      );
       expect(fake.launches).toHaveLength(0);
       const counts = await host.inspectCounts();
       expect(counts.tasks.total).toBe(0);
       expect(counts.documents).toMatchObject({ runs: 0, artifacts: 0, receipts: 0 });
+
+      const admitted = await host.admit(
+        admitRequest(fixture, "p13-gate", PARALLEL_THEN_GATE_SOURCE, {}),
+      );
+      let gateId: string | undefined;
+      await waitUntil(async () => {
+        const gates = await host.listGates(admitted.runId);
+        gateId = gates[0]?.gateId;
+        return gateId !== undefined && (await host.getRunState(admitted.runId))?.status === "waiting";
+      }, "pending gate after empty parallel");
+      expect(fake.launches).toHaveLength(0);
+      await host.decideGate(admitted.runId, gateId as string, "accept", {
+        clientRequestId: "p13-parallel-empty-gate",
+      });
+      const terminal = await waitForTerminal(host, admitted.runId);
+      expect(terminal.status).toBe("completed");
+      expect(terminal.result?.value).toEqual({ results: [], decision: "accept" });
+      expect(fake.launches).toHaveLength(0);
+      expect((await host.getHistory(admitted.runId))?.entries.map((entry) => entry.kind)).toEqual([
+        "parallel",
+        "gate",
+      ]);
+      expect((await host.inspectCounts()).tasks).toMatchObject({ total: 2, root: 1 });
       await closeHost(host);
     },
     90_000,

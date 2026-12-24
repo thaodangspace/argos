@@ -65,6 +65,9 @@ export const IDENTIFIER_LIMIT = 128;
 export const BRANCH_PATH_LIMIT = 1_024;
 export const OPERATION_KEY_LIMIT = 2_048;
 export const GATE_ID_LIMIT = 256;
+export const GATE_QUESTION_LIMIT = 500;
+export const GATE_CHOICE_LIMIT = 64;
+export const GATE_CHOICES_LIMIT = 16;
 export const VERSION_LABEL_LIMIT = 64;
 
 const noNul = (value: string): boolean => !value.includes("\0");
@@ -333,9 +336,26 @@ const AgentArgsSchema = z.strictObject({
   prompt: z.string(),
 });
 
+const GateQuestionSchema = z
+  .string()
+  .min(1)
+  .max(GATE_QUESTION_LIMIT)
+  .refine(noNul, { message: "must not contain NUL" });
+const GateChoiceSchema = z
+  .string()
+  .min(1)
+  .max(GATE_CHOICE_LIMIT)
+  .refine(noNul, { message: "must not contain NUL" });
+
 const GateArgsSchema = z.strictObject({
-  question: z.string().min(1),
-  choices: z.array(z.string().min(1)).min(1),
+  question: GateQuestionSchema,
+  choices: z
+    .array(GateChoiceSchema)
+    .min(1)
+    .max(GATE_CHOICES_LIMIT)
+    .refine((choices) => new Set(choices).size === choices.length, {
+      message: "choices must be unique",
+    }),
 });
 
 const SleepArgsSchema = z.strictObject({

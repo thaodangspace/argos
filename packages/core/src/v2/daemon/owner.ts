@@ -13,7 +13,8 @@ import { randomBytes } from "node:crypto";
 
 import { ArgosV2Error, type V2ErrorCode } from "../errors.js";
 import type { RunStateEnvelope } from "../contracts.js";
-import type { V2HistoryDocumentValue } from "../durable/documents.js";
+import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
+import type { GateDecisionRecord, GateDecisionRequestOptions } from "../durable/gates.js";
 import { createHcClient } from "../../hc/client.js";
 import { normalizeHcRoutingEnv } from "../routing.js";
 import { HC_PROTOCOL_GENERATION } from "../../hc/port.js";
@@ -88,6 +89,20 @@ export interface V2DaemonHost {
   /** Durable run state for status/wait/public summary projections. */
   getRunState?(runId: string): Promise<RunStateEnvelope | undefined>;
   getHistory?(runId: string): Promise<V2HistoryDocumentValue | undefined>;
+  listGates?(runId?: string): Promise<GateDocumentValue[]>;
+  listRunGates?(runId: string): Promise<GateDocumentValue[]>;
+  inspectRun?(runId: string): Promise<{
+    readonly run: V2DaemonRun | undefined;
+    readonly history: V2HistoryDocumentValue | undefined;
+    readonly state: RunStateEnvelope | undefined;
+    readonly gates: GateDocumentValue[];
+  }>;
+  decideGate?(
+    runId: string,
+    gateId: string,
+    decision: string,
+    options?: GateDecisionRequestOptions,
+  ): Promise<GateDecisionRecord>;
   cancel?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
   resume?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
   subscribeWork?(listener: () => void): () => void;

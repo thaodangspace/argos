@@ -3,7 +3,7 @@
  * Argos v2 development CLI entry (not wired to the public v1 `argos` bin until Phase 18).
  *
  * Invoke with `node packages/cli/dist/v2/index.js validate <file|-> [--json]`, `run`,
- * `ls`, `status`, `cancel`, `resume`, `wait`, or `daemon start|status|stop [--json]`.
+ * `ls`, `status`, `cancel`, `resume`, `wait`, `gates`, `decide`, or `daemon start|status|stop [--json]`.
  *
  * `validate` is offline: it never opens SQLite, starts a daemon or launches workers. The daemon
  * command is loaded dynamically so validation keeps the durable/daemon modules out of its graph.
@@ -31,6 +31,8 @@ const USAGE = [
   "  argos cancel <runId> [--home <dir>] [--json]",
   "  argos resume <runId> [--home <dir>] [--json]",
   "  argos wait <runId> --timeout <duration> [--home <dir>] [--json]",
+  "  argos gates [--home <dir>] [--json]",
+  "  argos decide <runId> <gateId> <decision> [--comment <text>] [--request-id <id>] [--home <dir>] [--json]",
   "  argos daemon start|status|stop [--home <dir>] [--json]",
   "",
 ].join("\n");
@@ -72,6 +74,14 @@ export async function runV2Cli(
   if (command === "wait") {
     const { runWaitCommand } = await import("./wait.js");
     return await runWaitCommand(argv.slice(1), io, commandOptions);
+  }
+  if (command === "gates") {
+    const { runGatesCommand } = await import("./gates.js");
+    return await runGatesCommand(argv.slice(1), io, commandOptions);
+  }
+  if (command === "decide") {
+    const { runDecideCommand } = await import("./gates.js");
+    return await runDecideCommand(argv.slice(1), io, commandOptions);
   }
   if (command === "daemon") {
     const { runDaemonCommand } = await import("./daemon.js");

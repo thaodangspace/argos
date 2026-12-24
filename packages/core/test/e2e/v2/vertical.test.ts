@@ -693,7 +693,7 @@ describe("v2 Phase 11 vertical CLI slice", () => {
   );
 
   it(
-    "rejects unsupported SDK operations and ambiguous access before any artifact, run or worker is created, without false positives in strings/comments",
+    "permits direct gate/sleep programs, rejects ambiguous context access before any artifact/run/worker, and ignores mentions in strings/comments",
     async () => {
       const fixture = makeFixture();
       const owner = await startBootstrap(fixture, "none");
@@ -705,32 +705,6 @@ describe("v2 Phase 11 vertical CLI slice", () => {
         "  input: z.object({ goal: z.string() }),",
       ];
       const cases: Array<{ readonly name: string; readonly source: string }> = [
-        {
-          name: "direct gate after earlier agent",
-          source: [
-            ...header,
-            "  async run(ctx, { goal }) {",
-            firstAgent,
-            "    const decision = await ctx.gate({ question: 'Accept?', choices: ['accept', 'reject'] });",
-            "    return { first, decision };",
-            "  },",
-            "});",
-            "",
-          ].join("\n"),
-        },
-        {
-          name: "renamed context parameter",
-          source: [
-            ...header,
-            "  async run(context, { goal }) {",
-            "    const first = await context.agent({ role: 'worker', prompt: `Call one for ${goal}`, output: z.object({ step: z.number(), ok: z.boolean() }) });",
-            "    const decision = await context.gate({ question: 'Accept?', choices: ['accept', 'reject'] });",
-            "    return { first, decision };",
-            "  },",
-            "});",
-            "",
-          ].join("\n"),
-        },
         {
           name: "aliased context",
           source: [
@@ -785,24 +759,11 @@ describe("v2 Phase 11 vertical CLI slice", () => {
             "",
           ].join("\n"),
         },
-        {
-          name: "code inside template interpolation",
-          source: [
-            ...header,
-            "  async run(ctx, { goal }) {",
-            firstAgent,
-            "    const text = `unsupported ${await ctx.sleep(1)}`;",
-            "    return { first, text };",
-            "  },",
-            "});",
-            "",
-          ].join("\n"),
-        },
       ];
       let index = 0;
       for (const testCase of cases) {
         index += 1;
-        const file = join(fixture.project, `unsupported-${String(index)}.ts`);
+        const file = join(fixture.project, `ambiguous-${String(index)}.ts`);
         writeFileSync(file, testCase.source, { mode: 0o600 });
         const submitted = await runCli(fixture, [
           "run",
@@ -810,7 +771,7 @@ describe("v2 Phase 11 vertical CLI slice", () => {
           "--input-json",
           '{"goal":"unsupported"}',
           "--request-id",
-          `vert-unsupported-${String(index)}`,
+          `vert-ambiguous-${String(index)}`,
           "--json",
         ]);
         expect(submitted.code, `${testCase.name}: ${submitted.stderr}`).toBe(2);
@@ -822,6 +783,62 @@ describe("v2 Phase 11 vertical CLI slice", () => {
       const list = await runCli(fixture, ["ls", "--json"]);
       expect(list.code, list.stderr).toBe(0);
       expect((JSON.parse(list.stdout) as { readonly runs: unknown[] }).runs).toEqual([]);
+
+      // Direct gate and sleep programs and a renamed context parameter are now supported and
+      // validate offline before any worker is launched.
+      const supported: Array<{ readonly name: string; readonly source: string }> = [
+        {
+          name: "direct gate after earlier agent",
+          source: [
+            ...header,
+            "  async run(ctx, { goal }) {",
+            firstAgent,
+            "    const decision = await ctx.gate({ question: 'Accept?', choices: ['accept', 'reject'] });",
+            "    return { first, decision };",
+            "  },",
+            "});",
+            "",
+          ].join("\n"),
+        },
+        {
+          name: "renamed context parameter",
+          source: [
+            ...header,
+            "  async run(context, { goal }) {",
+            "    const first = await context.agent({ role: 'worker', prompt: `Call one for ${goal}`, output: z.object({ step: z.number(), ok: z.boolean() }) });",
+            "    const decision = await context.gate({ question: 'Accept?', choices: ['accept', 'reject'] });",
+            "    return { first, decision };",
+            "  },",
+            "});",
+            "",
+          ].join("\n"),
+        },
+        {
+          name: "sleep inside template interpolation",
+          source: [
+            ...header,
+            "  async run(ctx, { goal }) {",
+            firstAgent,
+            "    const text = `slept ${await ctx.sleep(1)}`;",
+            "    return { first, text };",
+            "  },",
+            "});",
+            "",
+          ].join("\n"),
+        },
+      ];
+      for (let supportedIndex = 0; supportedIndex < supported.length; supportedIndex += 1) {
+        const testCase = supported[supportedIndex] as { readonly name: string; readonly source: string };
+        const file = join(fixture.project, `supported-${String(supportedIndex + 1)}.ts`);
+        writeFileSync(file, testCase.source, { mode: 0o600 });
+        const validated = await runCli(fixture, ["validate", file, "--json"]);
+        expect(validated.code, `${testCase.name}: ${validated.stdout}${validated.stderr}`).toBe(0);
+        expect((JSON.parse(validated.stdout) as Record<string, unknown>)["valid"]).toBe(true);
+      }
+      expect(ledgerRecords(fixture)).toHaveLength(0);
+      const stillEmpty = await runCli(fixture, ["ls", "--json"]);
+      expect(stillEmpty.code, stillEmpty.stderr).toBe(0);
+      expect((JSON.parse(stillEmpty.stdout) as { readonly runs: unknown[] }).runs).toEqual([]);
 
       // Mentions in ordinary strings, comments and template text are not code and must not refuse
       // a valid program; the interpreter still rejects any dynamic unsupported operation.

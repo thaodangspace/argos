@@ -29,6 +29,22 @@ export function isTerminalStatus(status: string): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
+/**
+ * Non-terminal run status derived from the pending operations: `running` while any agent branch
+ * is runnable/active, `waiting` only when the only pending work is external gates or sleeps.
+ */
+export function deriveActiveRunStatus(history: V2HistoryDocumentValue): "running" | "waiting" {
+  const hasRunnableAgent = history.entries.some(
+    (entry) => entry.status === "pending" && entry.kind === "agent",
+  );
+  if (hasRunnableAgent) return "running";
+  const hasPendingWait = history.entries.some(
+    (entry) =>
+      entry.status === "pending" && (entry.kind === "gate" || entry.kind === "sleep"),
+  );
+  return hasPendingWait ? "waiting" : "running";
+}
+
 export function appendRunEvent(
   history: V2HistoryDocumentValue,
   events: EventsDocumentValue,
