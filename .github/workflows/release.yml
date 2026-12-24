@@ -132,6 +132,9 @@ jobs:
       - name: Package smoke test
         run: npm run test:package
 
+      - name: Installed-tarball release checks
+        run: npm run test:v2:release
+
       - name: End-to-end crash/restart suite
         run: npm run test:e2e
 
@@ -251,26 +254,10 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          for name in @thaodangspace/argos-sdk @thaodangspace/argos-core @thaodangspace/argos; do
-            found=false
-            # Registry propagation can lag, and --prefer-online keeps npm from answering from the
-            # packument cached earlier in this job. The window is 10 minutes per package because npm
-            # once made a release readable only six minutes after the publish.
-            for attempt in $(seq 1 40); do
-              published=$(npm view "${name}@${VERSION}" version --prefer-online 2>/dev/null || true)
-              if [ "$published" = "$VERSION" ]; then
-                echo "::notice::${name}@${VERSION} is live on npm (attempt ${attempt})"
-                echo "- published: \`${name}@${VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
-                found=true
-                break
-              fi
-              sleep 15
-            done
-            if [ "$found" != "true" ]; then
-              echo "::error::${name}@${VERSION} is not readable from npm after publishing"
-              exit 1
-            fi
-          done
+          # Registry propagation can lag, and --prefer-online keeps npm from answering from the
+          # packument cached earlier in this job. The resolver retries each package for 10 minutes
+          # (40 x 15 s); a not-yet-readable version is never treated as a successful publish.
+          node scripts/release-resolve.mjs --verify-published
 
       - name: Create tag and GitHub release
         if: always() && needs.resolve.outputs.dry_run != 'true' && needs.resolve.outputs.version != ''

@@ -197,7 +197,7 @@ function privateEnv(workspace) {
   chmodSync(home, 0o700);
   chmodSync(tmp, 0o700);
   const env = {
-    PATH: process.env["PATH"] ?? "/usr/bin:/bin",
+    PATH: `${dirname(process.execPath)}:${process.env["PATH"] ?? "/usr/bin:/bin"}`,
     HOME: home,
     TMPDIR: tmp,
     LANG: "C",
@@ -516,6 +516,12 @@ try {
   check(help.includes("argos validate"), "`argos --help` did not print the v2 usage");
   check(help.includes("argos daemon start|status|stop"), "`argos --help` is missing the v2 daemon commands");
   check(!/argos serve|paseo|rex|schedule/u.test(help), "`argos --help` still advertises retired v1 commands");
+  // Run the installed CLI through the npm bin shim directly (executable bit + shebang + PATH).
+  const installedBinHelp = run(installedBin, ["--help"], {
+    cwd: fixture,
+    env: privatePaths.env,
+  });
+  check(installedBinHelp === help, "the installed node_modules/.bin/argos entry differs from the package entry");
 
   const validate = run(process.execPath, [entrypoint, "validate", "review.ts", "--json"], {
     cwd: fixture,

@@ -332,6 +332,12 @@ describe("v2 npm package manifests", () => {
     // The user's local restart script is left untouched even though its npm hook is gone.
     expect(existsSync(join(repoRoot, "scripts/local-restart.sh"))).toBe(true);
     expect(statSync(join(repoRoot, "scripts/local-restart.sh")).isFile()).toBe(true);
+    expect(root.scripts?.["test:v2:release"]).toBe(
+      "npm run build && vitest run --config vitest.v2-release.config.ts",
+    );
+    expect(root.scripts?.["test:v2:hc"]).toBe(
+      "npm run build && vitest run --config vitest.v2-real.config.ts packages/core/test/e2e/v2/hc.real.ts",
+    );
   });
 
   it("packs only the v2 files and ships README/LICENSE with each package", () => {
@@ -407,7 +413,7 @@ describe("v2 npm package manifests", () => {
 });
 
 describe("v2 CI workflows", () => {
-  it("removes UI build steps from test and release workflows", () => {
+  it("removes UI build steps and requires both supported platforms, Node floor/current CI line and release checks", () => {
     for (const file of ["test.yml", "release.yml"]) {
       const workflow = readFileSync(join(repoRoot, ".github", "workflows", file), "utf8");
       expect(workflow, file).not.toContain("build:ui");
@@ -415,9 +421,16 @@ describe("v2 CI workflows", () => {
       expect(workflow, file).not.toContain("argos-web");
       expect(workflow, file).toMatch(/check-version\.mjs|npm run version:check/u);
       expect(workflow, file).toContain("npm run test:package");
+      expect(workflow, file).toContain("npm run test:v2:release");
       expect(workflow, file).toContain("npm run test:e2e");
       expect(workflow, file).toContain("npm audit --audit-level=high");
     }
+    const testWorkflow = readFileSync(join(repoRoot, ".github", "workflows", "test.yml"), "utf8");
+    expect(testWorkflow).toContain("os: [ubuntu-latest, macos-latest]");
+    expect(testWorkflow).toContain('node-version: ["22.19.0", "22"]');
+    expect(testWorkflow).toContain("runs-on: ${{ matrix.os }}");
+    expect(testWorkflow).toContain("node-version: ${{ matrix.node-version }}");
+    expect(testWorkflow).toContain("node -v");
   });
 
   it("fails closed on the old v1 version before probing or publishing", () => {
@@ -471,13 +484,16 @@ describe("v2 CI workflows", () => {
       workflow.indexOf("Verify the published versions"),
       workflow.indexOf("Create tag and GitHub release"),
     );
-    expect(verify).toContain("for attempt in $(seq 1 40)");
+    expect(verify).toContain("node scripts/release-resolve.mjs --verify-published");
+    expect(resolver).toContain("VERIFY_PUBLISHED_ATTEMPTS = 40");
+    expect(resolver).toContain("VERIFY_PUBLISHED_INTERVAL_MS = 15_000");
+    expect(resolver).toContain("waitForPublishedVersion");
     for (const name of [
       "@thaodangspace/argos-sdk",
       "@thaodangspace/argos-core",
       "@thaodangspace/argos",
     ]) {
-      expect(verify).toContain(name);
+      expect(workflow).toContain(name);
     }
     const release = workflow.slice(workflow.indexOf("Create tag and GitHub release"));
     expect(release).toContain("readable()");

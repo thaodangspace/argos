@@ -123,6 +123,45 @@ export function probePackagePublished(name, version, options = {}) {
   return classifyNpmViewResult(result, { name, version }) === "present";
 }
 
+export const VERIFY_PUBLISHED_ATTEMPTS = 40;
+export const VERIFY_PUBLISHED_INTERVAL_MS = 15_000;
+
+function defaultSleep(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Wait for one just-published package to become readable from npm. A registry read can lag
+ * behind a publish, so a not-yet-readable version (or a transient registry error) is retried a
+ * bounded number of times with --prefer-online; only readable with the exact version succeeds.
+ */
+export function waitForPublishedVersion(name, version, options = {}) {
+  const attempts = options.attempts ?? VERIFY_PUBLISHED_ATTEMPTS;
+  const intervalMs = options.intervalMs ?? VERIFY_PUBLISHED_INTERVAL_MS;
+  const probe = options.probe ?? ((probeName, probeVersion) => probePackagePublished(probeName, probeVersion, options));
+  const sleep = options.sleep ?? defaultSleep;
+  if (!Number.isInteger(attempts) || attempts <= 0) {
+    throw new ReleaseResolveError("verify-published attempts must be a positive integer");
+  }
+  if (!Number.isFinite(intervalMs) || intervalMs < 0) {
+    throw new ReleaseResolveError("verify-published interval must be a non-negative number");
+  }
+  let lastDetail = "version not readable yet";
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      if (probe(name, version)) return { verified: true, attempts: attempt };
+      lastDetail = "version not readable yet";
+    } catch (error) {
+      lastDetail = error instanceof Error ? error.message : String(error);
+    }
+    if (attempt < attempts) sleep(intervalMs);
+  }
+  throw new ReleaseResolveError(
+    `${name}@${version} is not readable from npm after ${String(attempts)} attempt(s); last check: ${lastDetail}`,
+  );
+}
+
 export function probeReleaseMissing(tag, options = {}) {
   const runGh = options.runGh ?? ((args) => runGhRelease(args));
   const result = runGh(["release", "view", tag]);
@@ -263,6 +302,50 @@ function appendOrPrint(envName, text) {
   process.stdout.write(text);
 }
 
+function parseVerifyOptions(argv) {
+  let attempts = VERIFY_PUBLISHED_ATTEMPTS;
+  let intervalMs = VERIFY_PUBLISHED_INTERVAL_MS;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--verify-published") continue;
+    if (arg === "--attempts" || arg === "--interval-ms") {
+      const value = argv[index + 1];
+      if (value === undefined || !/^\d+$/u.test(value)) {
+        throw new ReleaseResolveError(`${arg} requires a non-negative integer value`);
+      }
+      if (arg === "--attempts") attempts = Number(value);
+      else intervalMs = Number(value);
+      index += 1;
+      continue;
+    }
+    throw new ReleaseResolveError(`unknown verify-published option: ${arg}`);
+  }
+  return { attempts, intervalMs };
+}
+
+function mainVerifyPublished() {
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    const version = manifest?.version;
+    if (typeof version !== "string" || version.length === 0) {
+      throw new ReleaseResolveError("package.json version is missing");
+    }
+    const options = parseVerifyOptions(process.argv.slice(2));
+    for (const name of [SDK, CORE, CLI]) {
+      const verified = waitForPublishedVersion(name, version, options);
+      process.stdout.write(
+        `::notice::${name}@${version} is live on npm (attempt ${String(verified.attempts)})\n`,
+      );
+      appendOrPrint("GITHUB_STEP_SUMMARY", `- published: \`${name}@${version}\`\n`);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`release-resolve: ${message}\n`);
+    process.exit(1);
+  }
+}
+
 function main() {
   const root = dirname(dirname(fileURLToPath(import.meta.url)));
   try {
@@ -308,5 +391,6 @@ function isEntrypoint() {
 }
 
 if (isEntrypoint()) {
-  main();
+  if (process.argv.includes("--verify-published")) mainVerifyPublished();
+  else main();
 }

@@ -451,6 +451,13 @@ function darwinBaseGrants(compiler: CompilerConfinementAsset | null): DarwinBase
       }
     }
   }
+  // Official Node builds on macOS (including the supported 22.19 floor) load the system
+  // OpenSSL configuration at its compiled-in /System/Library/OpenSSL path during startup.
+  // Grant that one read-only file explicitly; this does not widen reads to /System broadly.
+  const systemOpenSSLConfig = "/System/Library/OpenSSL/openssl.cnf";
+  if (existsSync(systemOpenSSLConfig) && statSync(systemOpenSSLConfig).isFile()) {
+    readLiterals.add(systemOpenSSLConfig);
+  }
   if (compiler !== null) {
     readSubpaths.add(compiler.libDir);
     readLiterals.add(compiler.binary);

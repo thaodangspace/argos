@@ -26,6 +26,7 @@
     "test": "npm run build && vitest run",
     "test:e2e": "npm run build && vitest run --config vitest.e2e.config.ts",
     "test:v2:hc": "npm run build && vitest run --config vitest.v2-real.config.ts packages/core/test/e2e/v2/hc.real.ts",
+    "test:v2:release": "npm run build && vitest run --config vitest.v2-release.config.ts",
     "test:package": "node packages/cli/scripts/package-smoke.mjs",
     "typecheck": "tsc -b && npm run typecheck:tests --workspaces --if-present",
     "version:check": "node scripts/check-version.mjs",

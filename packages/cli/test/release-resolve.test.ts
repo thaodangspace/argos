@@ -4,10 +4,22 @@
  * absent, partial, repair and dry-run states without any registry or GitHub network call.
  */
 
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const resolverUrl = pathToFileURL(join(repoRoot, "scripts", "release-resolve.mjs")).href;
@@ -39,6 +51,18 @@ interface ResolverModule {
     tag: string,
     options?: { readonly runGh?: (args: string[]) => NpmResult },
   ) => boolean;
+  readonly VERIFY_PUBLISHED_ATTEMPTS: number;
+  readonly VERIFY_PUBLISHED_INTERVAL_MS: number;
+  readonly waitForPublishedVersion: (
+    name: string,
+    version: string,
+    options?: {
+      readonly attempts?: number;
+      readonly intervalMs?: number;
+      readonly probe?: (name: string, version: string) => boolean;
+      readonly sleep?: (ms: number) => void;
+    },
+  ) => { readonly verified: boolean; readonly attempts: number };
   readonly resolveRelease: (input: {
     readonly version: string;
     readonly refType?: string;
@@ -338,5 +362,145 @@ describe("release resolver state transitions", () => {
         probeRelease: () => false,
       }),
     ).toThrow(/EAI_AGAIN|registry lookup/u);
+  });
+});
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function verifyFixture(): { readonly root: string; readonly stubBin: string; readonly countsPath: string } {
+  const root = mkdtempSync(join(tmpdir(), "argos-release-verify-"));
+  tempDirs.push(root);
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  copyFileSync(
+    join(repoRoot, "scripts", "release-resolve.mjs"),
+    join(root, "scripts", "release-resolve.mjs"),
+  );
+  writeFileSync(
+    join(root, "package.json"),
+    `${JSON.stringify({ name: "argos", version: "2.0.0" }, null, 2)}\n`,
+  );
+  const stubBin = join(root, "stub-bin");
+  mkdirSync(stubBin, { recursive: true });
+  const countsPath = join(root, "npm-counts.json");
+  const npmPath = join(stubBin, "npm");
+  writeFileSync(
+    npmPath,
+    [
+      "#!/usr/bin/env node",
+      "import { existsSync, readFileSync, writeFileSync } from 'node:fs';",
+      "const args = process.argv.slice(2);",
+      "const spec = args[1] ?? '';",
+      "const match = /^(@[^/]+\\/[^@]+|[^@]+)@(.+)$/.exec(spec);",
+      "const name = match ? match[1] : spec;",
+      "const version = match ? match[2] : '';",
+      "const counts = existsSync(process.env.STUB_COUNTS) ? JSON.parse(readFileSync(process.env.STUB_COUNTS, 'utf8')) : {};",
+      "counts[name] = (counts[name] ?? 0) + 1;",
+      "writeFileSync(process.env.STUB_COUNTS, JSON.stringify(counts));",
+      "const delay = Number(process.env.STUB_DELAY ?? '0');",
+      "if (counts[name] <= delay) {",
+      "  process.stderr.write('npm error code E404\\nnpm error 404 ' + spec + ' is not in this registry.\\n');",
+      "  process.exit(1);",
+      "}",
+      "process.stdout.write(JSON.stringify(version));",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  chmodSync(npmPath, 0o755);
+  return { root, stubBin, countsPath };
+}
+
+function runVerifyScript(
+  fixture: ReturnType<typeof verifyFixture>,
+  delay: number,
+  args: readonly string[],
+): { readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly counts: Record<string, number> } {
+  const result = spawnSync(
+    process.execPath,
+    [join(fixture.root, "scripts", "release-resolve.mjs"), "--verify-published", ...args],
+    {
+      cwd: fixture.root,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${fixture.stubBin}:${dirname(process.execPath)}:${process.env["PATH"] ?? ""}`,
+        STUB_COUNTS: fixture.countsPath,
+        STUB_DELAY: String(delay),
+      },
+    },
+  );
+  const counts = existsSync(fixture.countsPath)
+    ? (JSON.parse(readFileSync(fixture.countsPath, "utf8")) as Record<string, number>)
+    : {};
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", counts };
+}
+
+describe("release resolver delayed registry reads", () => {
+  it("retries a delayed published-version read with bounded attempts and sleeps", async () => {
+    const resolver = await loadResolver();
+    expect(resolver.VERIFY_PUBLISHED_ATTEMPTS).toBe(40);
+    expect(resolver.VERIFY_PUBLISHED_INTERVAL_MS).toBe(15_000);
+    const sleeps: number[] = [];
+    let calls = 0;
+    const delayed = resolver.waitForPublishedVersion(resolver.CORE, "2.0.0", {
+      attempts: 4,
+      intervalMs: 7,
+      sleep: (ms) => sleeps.push(ms),
+      probe: () => {
+        calls += 1;
+        return calls >= 3;
+      },
+    });
+    expect(delayed).toEqual({ verified: true, attempts: 3 });
+    expect(calls).toBe(3);
+    expect(sleeps).toEqual([7, 7]);
+
+    let transientCalls = 0;
+    const transient = resolver.waitForPublishedVersion(resolver.SDK, "2.0.0", {
+      attempts: 3,
+      intervalMs: 0,
+      sleep: () => undefined,
+      probe: () => {
+        transientCalls += 1;
+        if (transientCalls === 1) throw new resolver.ReleaseResolveError("E404 not readable yet");
+        return true;
+      },
+    });
+    expect(transient).toEqual({ verified: true, attempts: 2 });
+
+    expect(() =>
+      resolver.waitForPublishedVersion(resolver.CLI, "2.0.0", {
+        attempts: 2,
+        intervalMs: 0,
+        sleep: () => undefined,
+        probe: () => false,
+      }),
+    ).toThrow(/not readable from npm after 2 attempt\(s\)/u);
+  });
+
+  it("runs --verify-published offline with a stub npm, retries delayed reads for all three packages and fails closed when unreadable", () => {
+    const fixture = verifyFixture();
+    const delayed = runVerifyScript(fixture, 2, ["--attempts", "4", "--interval-ms", "0"]);
+    expect(delayed.stderr).toBe("");
+    expect(delayed.status).toBe(0);
+    expect(delayed.counts).toEqual({
+      "@thaodangspace/argos-sdk": 3,
+      "@thaodangspace/argos-core": 3,
+      "@thaodangspace/argos": 3,
+    });
+    expect(delayed.stdout).toContain("@thaodangspace/argos-sdk@2.0.0 is live on npm (attempt 3)");
+    expect(delayed.stdout).toContain("@thaodangspace/argos-core@2.0.0 is live on npm (attempt 3)");
+    expect(delayed.stdout).toContain("@thaodangspace/argos@2.0.0 is live on npm (attempt 3)");
+
+    const failing = verifyFixture();
+    const unreadable = runVerifyScript(failing, 99, ["--attempts", "2", "--interval-ms", "0"]);
+    expect(unreadable.status).toBe(1);
+    expect(unreadable.stderr).toContain("release-resolve:");
+    expect(unreadable.stderr).toContain("@thaodangspace/argos-sdk@2.0.0 is not readable from npm after 2 attempt(s)");
+    expect(unreadable.counts).toEqual({ "@thaodangspace/argos-sdk": 2 });
   });
 });
