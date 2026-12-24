@@ -829,7 +829,11 @@ export class V2Host {
           queueHistories.set(runId, { history, checkoutKey: runCheckout?.key ?? runRaw.projectRoot });
           active += history.reservations.activeWorkers;
           for (const attempt of history.workerAttempts) {
-            if (attempt.checkoutHeld && (attempt.cleanup === "done" || attempt.phase === "abandoned")) {
+            if (
+              attempt.checkoutHeld &&
+              (attempt.cleanup === "done" || attempt.phase === "abandoned") &&
+              attempt.inspectionHold !== true
+            ) {
               throw new ArgosV2Error(
                 "invalid_run_state",
                 "home capacity rebuild found a stopped attempt still claiming its checkout",
@@ -1852,10 +1856,12 @@ export class V2Host {
     const resultFailed = (
       fail: Failure,
       retryEligible?: boolean,
+      outcomeValid?: boolean,
     ): V2OperationExecutionResult => ({
       kind: "result",
       envelope: validateResultEnvelope({ ...base, status: "failed", failure: fail }),
       ...(retryEligible === undefined ? {} : { retryEligible }),
+      ...(outcomeValid === undefined ? {} : { outcomeValid }),
     });
     const suspend = (reason: string, code: V2ErrorCode): V2OperationExecutionResult => ({
       kind: "suspend",
@@ -2107,6 +2113,7 @@ export class V2Host {
     };
     let result: unknown;
     let attemptRetryEligible: boolean | undefined;
+    let driverOutcomeValid: boolean | undefined;
     if (!isWorkerAttemptAdapter(port) && !isWorkerExecutePort(port)) {
       return fatal(silentFailure("invalid_run_state", "executor adapter has no usable execution contract"));
     }
@@ -2181,6 +2188,7 @@ export class V2Host {
         return fatal(driverResult.failure);
       }
       result = driverResult.result;
+      driverOutcomeValid = driverResult.outcomeValid;
       attemptRetryEligible =
         driverResult.result.status === "failed"
           ? driverResult.result.confirmed === true &&
@@ -2197,11 +2205,11 @@ export class V2Host {
               ? error.message
               : "worker operation failed";
           if (isRecoverableOperationFailure(error.code)) {
-            return resultFailed({ code: error.code, message });
+            return resultFailed({ code: error.code, message }, undefined, false);
           }
           return fatal(silentFailure(error.code, "operation failed"));
         }
-        return resultFailed({ code: "operation_failed", message: "worker operation failed" });
+        return resultFailed({ code: "operation_failed", message: "worker operation failed" }, undefined, false);
       }
     } else {
       return fatal(silentFailure("invalid_run_state", "executor adapter has no usable execution contract"));
@@ -2220,7 +2228,11 @@ export class V2Host {
       } catch (error) {
         const code = isArgosV2Error(error) && isV2ErrorCode(error.code) ? error.code : "invalid_output";
         if (isRecoverableOperationFailure(code)) {
-          return resultFailed({ code, message: "worker result exceeded the frozen result bound" }, false);
+          return resultFailed(
+            { code, message: "worker result exceeded the frozen result bound" },
+            false,
+            false,
+          );
         }
         return fatal(silentFailure(code, "worker result violated the frozen output bounds"));
       }
@@ -2231,12 +2243,14 @@ export class V2Host {
             message: "worker result does not match the frozen schema",
           },
           false,
+          false,
         );
       }
       return {
         kind: "result",
         envelope: validateResultEnvelope({ ...base, status: "settled", value }),
         retryEligible: false,
+        outcomeValid: true,
       };
     }
     if (resultRecord["status"] === "failed") {
@@ -2263,7 +2277,11 @@ export class V2Host {
         message,
       };
       if (isRecoverableOperationFailure(fail.code)) {
-        return resultFailed(fail, attemptRetryEligible === true);
+        return resultFailed(
+          fail,
+          attemptRetryEligible === true,
+          driverOutcomeValid ?? true,
+        );
       }
       return fatal(fail);
     }

@@ -484,7 +484,7 @@ describe("v2 Phase 10 fenced worker attempts", () => {
     }
   });
 
-  it("adopts a unique lost-reply match without a replacement launch and relaunches after proved zero-match absence", async () => {
+  it("adopts a unique lost-reply match without a replacement launch and retains an empty scan as unresolved", async () => {
     {
       const fixture = makeFixture();
       const fake = createFakeHcPort({
@@ -520,17 +520,26 @@ describe("v2 Phase 10 fenced worker attempts", () => {
       const adapter = createHcWorkerAdapter({ port, templates: templates() });
       const host = await openHost(fixture, { adapter: { hc: adapter } });
       const admitted = await host.admit(request(fixture, "req-lost-zero"));
-      const state = await waitForState(host, admitted.runId, (value) =>
-        value.status === "completed" || value.status === "failed",
+      const suspended = await waitForState(host, admitted.runId, (value) =>
+        value.status === "suspended",
       );
-      expect(state.status).toBe("completed");
-      expect(invocations).toBe(2);
-      expect(fake.launches).toHaveLength(1);
+      expect(suspended.suspensionReason).toContain("launch_uncertain");
+      expect(invocations).toBe(1);
+      expect(fake.launches).toHaveLength(0);
       const history = await host.getHistory(admitted.runId);
       expect(history?.entries[0]?.launchIds).toEqual([`${admitted.runId}::0#1`]);
       expect(attemptsOf(history)).toHaveLength(1);
-      expect(attemptsOf(history)[0]).toMatchObject({ phase: "settled", cleanup: "done" });
-      expect(fake.removes).toHaveLength(1);
+      expect(attemptsOf(history)[0]).toMatchObject({
+        phase: "suspended",
+        cleanup: "unresolved",
+        crossed: true,
+        handle: null,
+        checkoutHeld: true,
+        stopVerified: false,
+      });
+      expect(history?.unresolvedWorkers).toHaveLength(1);
+      expect(history?.reservations.activeWorkers).toBe(1);
+      expect(fake.removes).toHaveLength(0);
       await closeHost(host);
     }
   });

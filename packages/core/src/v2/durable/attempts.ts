@@ -22,6 +22,7 @@ import type {
   V2HistoryDocumentValue,
   V2HistoryEntryValue,
   V2UnresolvedWorker,
+  V2WorkerAttemptOutcomeRecord,
   V2WorkerAttemptState,
   V2WorkerCleanupState,
 } from "./documents.js";
@@ -37,6 +38,26 @@ export function copyWorkerHandle(handle: WorkerHandle): WorkerHandle {
     target: handle.target,
     projectRoot: handle.projectRoot,
   };
+}
+
+/** Whether a worker may exist/launch for this attempt; confirmed pre-creation refusal is impossible. */
+export function attemptHasPossibleWorker(
+  attempt: Pick<V2WorkerAttemptState, "crossed" | "handle" | "launchProvenImpossible">,
+): boolean {
+  if (attempt.launchProvenImpossible === true) return false;
+  return attempt.crossed || attempt.handle !== null;
+}
+
+/** Whether durable state verifies the matching worker stopped/absent (never from a result frame alone). */
+export function attemptStopVerified(attempt: V2WorkerAttemptState): boolean {
+  if (!attemptHasPossibleWorker(attempt)) return attempt.cleanup !== "unresolved";
+  if (attempt.stopVerified === true) return true;
+  return attempt.stopVerified === undefined && attempt.cleanup === "done";
+}
+
+/** Whether a possible writer launch stopped without a valid outcome and holds its checkout. */
+export function attemptInspectionHeld(attempt: V2WorkerAttemptState | undefined): boolean {
+  return attempt !== undefined && attempt.inspectionHold === true;
 }
 
 export function findWorkerAttempt(
@@ -128,6 +149,10 @@ export function recordWorkerAttemptIntent(
     phase: "intended",
     crossed: false,
     routingDigest: admission?.routingDigest ?? null,
+    launchProvenImpossible: false,
+    durableOutcome: null,
+    stopVerified: false,
+    inspectionHold: false,
     handle: null,
     failure: null,
     retryEligible: false,
@@ -151,6 +176,7 @@ export function markWorkerAttemptIssued(
   }
   attempt.crossed = true;
   attempt.phase = "issued";
+  attempt.stopVerified = false;
   attempt.updatedAt = now;
   return attempt;
 }
@@ -168,9 +194,11 @@ export function markWorkerAttemptUnissued(
   attempt.crossed = false;
   attempt.phase = "intended";
   attempt.routingDigest = null;
+  attempt.launchProvenImpossible = false;
   attempt.handle = null;
   attempt.cleanup = "none";
   attempt.cleanupReason = null;
+  if (attempt.stopVerified !== true) attempt.stopVerified = false;
   attempt.updatedAt = now;
   return attempt;
 }
@@ -193,6 +221,19 @@ export function markWorkerAttemptAdopted(
   return attempt;
 }
 
+/** Persist a confirmed pre-creation launch refusal; no worker exists and no stop is needed. */
+export function markWorkerAttemptLaunchImpossible(
+  history: V2HistoryDocumentValue,
+  launchId: string,
+  now: number,
+): V2WorkerAttemptState | undefined {
+  const attempt = findWorkerAttempt(history, launchId);
+  if (attempt === undefined) return undefined;
+  attempt.launchProvenImpossible = true;
+  attempt.updatedAt = Math.max(attempt.updatedAt, now);
+  return attempt;
+}
+
 export interface WorkerAttemptOutcomeUpdate {
   readonly phase: "settled" | "failed" | "suspended";
   readonly failure?: V2WorkerAttemptState["failure"];
@@ -200,6 +241,10 @@ export interface WorkerAttemptOutcomeUpdate {
   readonly cleanup?: V2WorkerCleanupState;
   readonly cleanupReason?: string | null;
   readonly handle?: WorkerHandle | null;
+  readonly durableOutcome?: V2WorkerAttemptOutcomeRecord | null;
+  readonly stopVerified?: boolean;
+  readonly inspectionHold?: boolean;
+  readonly launchProvenImpossible?: boolean;
 }
 
 export function markWorkerAttemptOutcome(
@@ -218,6 +263,17 @@ export function markWorkerAttemptOutcome(
   }
   if (update.cleanup !== undefined) attempt.cleanup = update.cleanup;
   if (update.cleanupReason !== undefined) attempt.cleanupReason = update.cleanupReason;
+  if (update.durableOutcome !== undefined) {
+    attempt.durableOutcome =
+      update.durableOutcome === null
+        ? null
+        : JSON.parse(JSON.stringify(update.durableOutcome)) as V2WorkerAttemptOutcomeRecord;
+  }
+  if (update.stopVerified !== undefined) attempt.stopVerified = update.stopVerified;
+  if (update.inspectionHold !== undefined) attempt.inspectionHold = update.inspectionHold;
+  if (update.launchProvenImpossible !== undefined) {
+    attempt.launchProvenImpossible = update.launchProvenImpossible;
+  }
   attempt.updatedAt = now;
   return attempt;
 }

@@ -191,7 +191,10 @@ export function buildRunDetail(
       cleanupReason: attempt.cleanupReason,
       failureCode: attempt.failure === null ? null : attempt.failure.code,
       timing: { startedAt: attempt.startedAt, updatedAt: attempt.updatedAt },
-      workerWriteMode: attempt.workerWriteMode as "read-only" | "isolated-worktree",
+      workerWriteMode: attempt.workerWriteMode as
+        | "read-only"
+        | "shared-checkout"
+        | "isolated-worktree",
     }),
   );
 

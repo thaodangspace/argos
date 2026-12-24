@@ -19,6 +19,7 @@ import { ArgosV2Error } from "../errors.js";
 import type { JsonValue } from "../json.js";
 import type { V2PolicyLimits } from "../limits.js";
 import { retainEvent } from "./events.js";
+import { attemptHasPossibleWorker } from "./attempts.js";
 import type {
   EventsDocumentValue,
   RunDocumentValue,
@@ -103,6 +104,37 @@ function assertNotTerminal(history: V2HistoryDocumentValue): void {
   }
 }
 
+/**
+ * Persist a cleanup obligation on terminal runs for every attempt that may still own a worker.
+ * A failed/cancelled writer that may have launched without a durable valid outcome keeps its
+ * checkout under an inspection hold for Phase 6 acknowledgement instead of releasing it.
+ */
+function markPendingCleanupObligations(
+  history: V2HistoryDocumentValue,
+  at: number,
+  options: { readonly writerHold?: boolean } = {},
+): void {
+  for (const attempt of history.workerAttempts) {
+    if (!attemptHasPossibleWorker(attempt)) continue;
+    if (attempt.cleanup === "none") {
+      attempt.cleanup = "pending";
+      attempt.cleanupReason = null;
+      attempt.updatedAt = Math.max(attempt.updatedAt, at);
+    }
+    if (
+      options.writerHold === true &&
+      attempt.workerWriteMode !== "read-only" &&
+      attempt.checkoutHeld &&
+      attempt.handle !== null &&
+      (attempt.durableOutcome === undefined || attempt.durableOutcome === null)
+    ) {
+      attempt.inspectionHold = true;
+      attempt.retryEligible = false;
+      attempt.updatedAt = Math.max(attempt.updatedAt, at);
+    }
+  }
+}
+
 export function markRunCompleted(
   history: V2HistoryDocumentValue,
   run: RunDocumentValue,
@@ -117,6 +149,7 @@ export function markRunCompleted(
   history.failure = null;
   history.suspension = null;
   history.updatedAt = at;
+  markPendingCleanupObligations(history, at);
   projectHistoryOntoRun(history, run);
   appendRunEvent(history, events, { kind: "run_completed" }, at, limits, { terminalFailure: true });
   run.cursor = history.cursor;
@@ -157,6 +190,7 @@ export function markRunCancelled(
   history.suspension = null;
   history.fence = { cancelled: true, at };
   history.updatedAt = at;
+  markPendingCleanupObligations(history, at, { writerHold: true });
   projectHistoryOntoRun(history, run);
   appendRunEvent(history, events, { kind: "run_cancelled" }, at, limits, { terminalFailure: true });
   run.cursor = history.cursor;

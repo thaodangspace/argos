@@ -39,10 +39,12 @@ import type {
 } from "../adapters/port.js";
 import { isRecoverableOperationFailure } from "../adapters/port.js";
 import {
+  attemptHasPossibleWorker,
   clearUnresolvedWorker,
   copyWorkerHandle,
   findWorkerAttempt,
   markWorkerAttemptIssued,
+  markWorkerAttemptLaunchImpossible,
   markWorkerAttemptUnissued,
   recordUnresolvedWorker,
   recordWorkerAttemptIntent,
@@ -96,7 +98,7 @@ export type WorkerLaunchRecheck =
   | { readonly kind: "aborted" };
 
 export type WorkerAttemptDriverResult =
-  | { readonly kind: "result"; readonly result: WorkerPortResult }
+  | { readonly kind: "result"; readonly result: WorkerPortResult; readonly outcomeValid: boolean }
   | { readonly kind: "suspend"; readonly suspension: WorkerAttemptSuspension }
   | { readonly kind: "fatal"; readonly failure: Failure }
   | { readonly kind: "aborted" };
@@ -379,6 +381,13 @@ export async function commitWorkerAttemptCrossed(
       };
       return;
     }
+    if (attempt.inspectionHold === true) {
+      outcome = {
+        kind: "fatal",
+        failure: failure("invalid_run_state", "worker attempt is held for checkout inspection"),
+      };
+      return;
+    }
     if (attempt.crossed || attempt.phase !== "intended") {
       outcome = {
         kind: "fatal",
@@ -528,7 +537,12 @@ export async function commitWorkerAttemptUnissued(
       return;
     }
     const attempt = findWorkerAttempt(history, launchId);
-    if (attempt === undefined || attempt.handle !== null) {
+    if (
+      attempt === undefined ||
+      attempt.handle !== null ||
+      attempt.inspectionHold === true ||
+      attemptHasPossibleWorker(attempt)
+    ) {
       outcome = { kind: "aborted" };
       return;
     }
@@ -545,6 +559,17 @@ export async function commitWorkerAttemptUnissued(
     outcome = { kind: "ok", state: cloneAttemptState(attempt) };
   }, environment.context);
   return outcome ?? { kind: "aborted" };
+}
+
+export async function commitWorkerAttemptLaunchImpossible(
+  environment: WorkerAttemptEnvironment,
+  runId: string,
+  launchId: string,
+): Promise<void> {
+  await environment.harness.commit(async (tx: Tx) => {
+    const { history } = await loadRunHistory(tx, runId);
+    markWorkerAttemptLaunchImpossible(history, launchId, environment.now());
+  }, environment.context);
 }
 
 export async function commitWorkerAttemptAdopted(
@@ -578,6 +603,16 @@ export async function commitWorkerAttemptAdopted(
     if (handleWasMissing) {
       attempt.cleanup = "none";
       attempt.cleanupReason = null;
+    }
+    const terminalFailure = history.status === "cancelled" || history.status === "failed";
+    if (
+      attempt.workerWriteMode !== "read-only" &&
+      attempt.checkoutHeld &&
+      (attempt.durableOutcome === undefined || attempt.durableOutcome === null) &&
+      (terminalFailure || attempt.failure !== null || attempt.phase === "failed")
+    ) {
+      attempt.inspectionHold = true;
+      attempt.retryEligible = false;
     }
     attempt.updatedAt = environment.now();
     const limits = limitsOfRun(run);
@@ -633,6 +668,7 @@ export async function reconcileWorkerCleanup(
       if (state === undefined) return;
       state.cleanup = "unresolved";
       state.cleanupReason = cleanReason;
+      if (state.stopVerified !== true) state.stopVerified = false;
       state.updatedAt = environment.now();
       recordUnresolvedWorker(history, state, cleanReason, environment.now());
     }, environment.context);
@@ -662,9 +698,9 @@ export async function reconcileWorkerCleanup(
     return attempt.cleanup === "pending" || attempt.phase === "failed" || attempt.phase === "settled";
   });
   for (const attempt of attempts) {
-    if (attempt.handle === null && attempt.crossed === false) {
-      // The launch call was never issued, so no remote worker can exist and no adoption scan
-      // (which might itself await an unreachable core) is needed.
+    if (attempt.handle === null && !attemptHasPossibleWorker(attempt)) {
+      // The launch call was proven impossible (never issued or confirmed pre-creation refusal),
+      // so no remote worker can exist and no adoption scan is needed.
       const handled = await input.withLaunchFence(runId, async () => {
         await environment.harness.commit(async (tx: Tx) => {
           const { run, history } = await loadRunHistory(tx, runId);
@@ -723,56 +759,65 @@ export async function reconcileWorkerCleanup(
             return "skipped" as const;
           }
         } else if (adoption.status === "absent") {
-          if (input.isLaunchInFlight?.(attempt.launchId) === true) {
-            const reason = "launch call is still in flight at cleanup scan";
-            await environment.harness.commit(async (tx: Tx) => {
-              const { history } = await loadRunHistory(tx, runId);
-              const state = findWorkerAttempt(history, attempt.launchId);
-              if (state === undefined) return;
-              state.cleanup = "unresolved";
-              state.cleanupReason = reason;
-              state.updatedAt = environment.now();
-              recordUnresolvedWorker(history, state, reason, environment.now());
-            }, environment.context);
-            return "unresolved" as const;
-          }
-          // A completed label scan with zero matches proves no remote worker exists.
+          const reason =
+            input.isLaunchInFlight?.(attempt.launchId) === true
+              ? "launch call is still in flight at cleanup scan"
+              : "label scan found no matching terminal; absence does not prove the worker stopped";
           await environment.harness.commit(async (tx: Tx) => {
-            const { run, history } = await loadRunHistory(tx, runId);
+            const { history } = await loadRunHistory(tx, runId);
             const state = findWorkerAttempt(history, attempt.launchId);
             if (state === undefined) return;
-            state.cleanup = "done";
-            state.cleanupReason = null;
+            state.cleanup = "unresolved";
+            state.cleanupReason = reason;
+            if (state.stopVerified !== true) state.stopVerified = false;
             state.updatedAt = environment.now();
-            clearUnresolvedWorker(history, attempt.launchId);
-            await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
-            const limits = limitsOfRun(run);
-            if (limits !== null && checkCapacity(history, limits, true) !== null) return;
+            recordUnresolvedWorker(history, state, reason, environment.now());
           }, environment.context);
-          return "cleaned" as const;
+          return "unresolved" as const;
         } else {
-          const reason =
-            adoption.status === "mismatch"
-              ? adoption.reason
-              : adoption.reason;
+          const reason = adoption.reason;
           await environment.harness.commit(async (tx: Tx) => {
             const { history } = await loadRunHistory(tx, runId);
             const state = findWorkerAttempt(history, attempt.launchId);
             if (state === undefined) return;
             state.cleanup = "unresolved";
             state.cleanupReason = boundedReason(reason, "launch_uncertain");
+            if (state.stopVerified !== true) state.stopVerified = false;
+            state.updatedAt = environment.now();
             recordUnresolvedWorker(history, state, reason, environment.now());
           }, environment.context);
           return "unresolved" as const;
         }
       }
       if (handle === null) return "skipped" as const;
+      const cleanupContext = {
+        stopVerified: attempt.stopVerified === true,
+        recordStopVerified: async (): Promise<void> => {
+          await environment.harness.commit(async (tx: Tx) => {
+            const { run, history } = await loadRunHistory(tx, runId);
+            const state = findWorkerAttempt(history, attempt.launchId);
+            if (state === undefined || state.handle?.address !== handle.address) {
+              throw new ArgosV2Error(
+                "invalid_run_state",
+                "worker attempt evidence is missing while recording verified stop",
+              );
+            }
+            state.stopVerified = true;
+            state.updatedAt = environment.now();
+            const limits = limitsOfRun(run);
+            if (limits !== null && checkCapacity(history, limits, true) !== null) {
+              throw new ArgosV2Error("invalid_run_state", "verified stop exceeds replay capacity");
+            }
+          }, environment.context);
+        },
+      };
       let cleanup: WorkerCleanupResult;
       try {
-        cleanup = await adapter.cleanup(request, handle);
+        cleanup = await adapter.cleanup(request, handle, cleanupContext);
       } catch {
         cleanup = { status: "unresolved", reason: "worker cleanup threw before confirming removal" };
       }
+      const cleanupOutcome: { status: "cleaned" | "unresolved" } = { status: "unresolved" };
       await environment.harness.commit(async (tx: Tx) => {
         const { run, history } = await loadRunHistory(tx, runId);
         const state = findWorkerAttempt(history, attempt.launchId);
@@ -781,23 +826,37 @@ export async function reconcileWorkerCleanup(
         if (cleanup.status === "cleaned") {
           state.cleanup = "done";
           state.cleanupReason = null;
+          state.stopVerified = true;
           state.phase = state.phase === "adopted" ? "abandoned" : state.phase;
           clearUnresolvedWorker(history, attempt.launchId);
           await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
-        } else if (cleanup.status === "absent") {
+          cleanupOutcome.status = "cleaned";
+        } else if (cleanup.status === "absent" && state.stopVerified === true) {
+          // Only an earlier positive stop proof lets an absent adapter record finish cleanup.
           state.cleanup = "done";
           state.cleanupReason = null;
+          state.phase = state.phase === "adopted" ? "abandoned" : state.phase;
           clearUnresolvedWorker(history, attempt.launchId);
           await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
-        } else {
+          cleanupOutcome.status = "cleaned";
+        } else if (cleanup.status === "absent") {
+          const reason = "adapter reported absence without positive stop evidence";
           state.cleanup = "unresolved";
-          state.cleanupReason = boundedReason(cleanup.reason, "worker cleanup is unresolved");
-          recordUnresolvedWorker(history, state, cleanup.reason, environment.now());
+          state.cleanupReason = reason;
+          recordUnresolvedWorker(history, state, reason, environment.now());
+          cleanupOutcome.status = "unresolved";
+        } else {
+          const reason = boundedReason(cleanup.reason, "worker cleanup is unresolved");
+          state.cleanup = "unresolved";
+          state.cleanupReason = reason;
+          if (state.stopVerified !== true) state.stopVerified = false;
+          recordUnresolvedWorker(history, state, reason, environment.now());
+          cleanupOutcome.status = "unresolved";
         }
         const limits = limitsOfRun(run);
         if (limits !== null && checkCapacity(history, limits, true) !== null) return;
       }, environment.context);
-      return cleanup.status === "unresolved" ? ("unresolved" as const) : ("cleaned" as const);
+      return cleanupOutcome.status;
     });
     if (handled === "cleaned") result.cleaned += 1;
     else if (handled === "unresolved") result.unresolved += 1;
@@ -856,6 +915,7 @@ function resultFailureOf(
   fail: Failure,
   confirmed: boolean,
   retryable: boolean,
+  outcomeValid: boolean,
 ): WorkerAttemptDriverResult {
   if (fail.code === "version_incompatible" || fail.code === "policy_denied") {
     return suspensionOf(fail.message, fail.code);
@@ -864,6 +924,7 @@ function resultFailureOf(
     return {
       kind: "result",
       result: { status: "failed", failure: fail, confirmed: true, retryable: retryable === true },
+      outcomeValid,
     };
   }
   return { kind: "fatal", failure: fail };
@@ -878,6 +939,7 @@ function attemptTimeoutResult(message: string, confirmed: boolean): WorkerAttemp
       confirmed,
       retryable: false,
     },
+    outcomeValid: false,
   };
 }
 
@@ -940,10 +1002,10 @@ export async function driveWorkerAttempt(
       state = stored.state;
     } else if (adoption.status === "absent") {
       if (signal?.aborted === true) return { kind: "aborted" };
-      const unissued = await commitWorkerAttemptUnissued(environment, runId, request.launchId);
-      if (unissued.kind !== "ok") return { kind: "aborted" };
-      state = unissued.state;
-      handle = null;
+      return suspensionOf(
+        "label scan found no matching terminal; absence does not prove the worker stopped",
+        "launch_uncertain",
+      );
     } else {
       return suspensionOf(adoption.reason, "launch_uncertain");
     }
@@ -968,6 +1030,7 @@ export async function driveWorkerAttempt(
           status: "failed",
           failure: failure("operation_failed", "worker launch reply was lost and absence was proved repeatedly"),
         },
+        outcomeValid: false,
       };
     }
     if (adapter.prepare !== undefined) {
@@ -998,6 +1061,7 @@ export async function driveWorkerAttempt(
           prepared.value.failure,
           prepared.value.confirmed,
           prepared.value.retryable,
+          false,
         );
       }
       if (prepared.value.status === "uncertain") {
@@ -1156,10 +1220,12 @@ export async function driveWorkerAttempt(
     }
     if (launchResult.status === "failed") {
       if (launchResult.confirmed) {
+        await commitWorkerAttemptLaunchImpossible(environment, runId, request.launchId);
         return resultFailureOf(
           launchResult.failure,
           launchResult.confirmed,
           launchResult.retryable,
+          false,
         );
       }
       // Unconfirmed launch failure: treat exactly like a lost reply.
@@ -1174,15 +1240,14 @@ export async function driveWorkerAttempt(
         break;
       }
       if (adoption.status === "absent") {
-        const unissued = await commitWorkerAttemptUnissued(environment, runId, request.launchId);
-        if (unissued.kind !== "ok") return { kind: "aborted" };
-        state = unissued.state;
-        handle = null;
-        continue;
+        return suspensionOf(
+          "label scan found no matching terminal; absence does not prove the worker stopped",
+          "launch_uncertain",
+        );
       }
       return suspensionOf(adoption.reason, "launch_uncertain");
     }
-    // Uncertain launch reply: require a unique verified match or a proved absence.
+    // Uncertain launch reply: require a unique verified match; an empty scan is not absence proof.
     const routeIssue = routeRejection(adapter, state.routingDigest);
     if (routeIssue !== null) return suspensionOf(routeIssue, "launch_uncertain");
     const adoption = await safeAdopt();
@@ -1194,11 +1259,10 @@ export async function driveWorkerAttempt(
       break;
     }
     if (adoption.status === "absent") {
-      const unissued = await commitWorkerAttemptUnissued(environment, runId, request.launchId);
-      if (unissued.kind !== "ok") return { kind: "aborted" };
-      state = unissued.state;
-      handle = null;
-      continue;
+      return suspensionOf(
+        "label scan found no matching terminal; absence does not prove the worker stopped",
+        "launch_uncertain",
+      );
     }
     return suspensionOf(adoption.reason, "launch_uncertain");
   }
@@ -1283,6 +1347,7 @@ export async function driveWorkerAttempt(
           confirmed: true,
           retryable: true,
         },
+        outcomeValid: false,
       };
     }
     const resultRouteIssue = routeRejection(adapter, state.routingDigest);
@@ -1312,7 +1377,11 @@ export async function driveWorkerAttempt(
     }
     const outcome: WorkerAttemptOutcome = outcomeCall.value;
     if (outcome.status === "settled") {
-      return { kind: "result", result: { status: "settled", value: outcome.value } };
+      return {
+        kind: "result",
+        result: { status: "settled", value: outcome.value },
+        outcomeValid: true,
+      };
     }
     if (outcome.status !== "failed") {
       return suspensionOf("worker result returned an invalid outcome", "launch_uncertain");
@@ -1323,7 +1392,9 @@ export async function driveWorkerAttempt(
         "launch_uncertain",
       );
     }
-    return resultFailureOf(outcome.failure, outcome.confirmed, outcome.retryable);
+    const outcomeValid =
+      outcome.failure.code !== "invalid_output" && outcome.failure.code !== "attempt_timeout";
+    return resultFailureOf(outcome.failure, outcome.confirmed, outcome.retryable, outcomeValid);
   }
 }
 

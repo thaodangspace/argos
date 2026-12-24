@@ -271,10 +271,73 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
     const adapter4 = createHcWorkerAdapter({ port: fake4, templates: [{ name: "claude", description: "", command: "claude", error: null }] });
     const launched4 = await prepareAndLaunch(adapter4, request);
     if (launched4.status !== "launched") throw new Error("expected launch");
-    // inspect failure is simulated through a removed terminal before cleanup.
+    // A missing terminal record alone never proves the worker stopped.
     fake4.releaseTerminal(launched4.handle.address);
     const missingCleanup = await adapter4.cleanup(request, { ...launched4.handle, address: "t999999" });
-    expect(missingCleanup).toMatchObject({ status: "absent" });
+    expect(missingCleanup).toMatchObject({ status: "unresolved" });
+    expect(String((missingCleanup as { reason?: string }).reason)).toContain("missing");
+
+    // A successful kill reply alone never proves exit: the terminal must be re-verified as
+    // finished before destructive removal.
+    const fake5 = createFakeHcPort({ outcomes: ["running"] });
+    let killedOnce = false;
+    const killReplyOnly = {
+      ...fake5,
+      async killTerminal() {
+        killedOnce = true;
+        return { killed: (launched3.handle as { address: string }).address };
+      },
+    };
+    const adapter5 = createHcWorkerAdapter({
+      port: killReplyOnly,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const launched5 = await prepareAndLaunch(adapter5, request);
+    if (launched5.status !== "launched") throw new Error("expected launch");
+    const unconfirmed = await adapter5.cleanup(request, launched5.handle);
+    expect(unconfirmed).toMatchObject({ status: "unresolved" });
+    expect(String((unconfirmed as { reason?: string }).reason)).toContain("still live");
+    expect(killedOnce).toBe(true);
+    expect(fake5.removes).toHaveLength(0);
+    expect(fake5.terminals()).toHaveLength(1);
+
+    // A durable recorded stop survives a later missing record via the cleanup context.
+    const fake6 = createFakeHcPort({});
+    const adapter6 = createHcWorkerAdapter({
+      port: fake6,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const launched6 = await prepareAndLaunch(adapter6, request);
+    if (launched6.status !== "launched") throw new Error("expected launch");
+    const context6 = {
+      stopVerified: true,
+      recordStopVerified: async () => undefined,
+    };
+    const cleanedPrior = await adapter6.cleanup(
+      request,
+      { ...launched6.handle, address: "t999998" },
+      context6,
+    );
+    expect(cleanedPrior).toMatchObject({ status: "cleaned" });
+
+    // Destructive removal is skipped when durable stop evidence cannot be recorded.
+    const fake7 = createFakeHcPort({});
+    const adapter7 = createHcWorkerAdapter({
+      port: fake7,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const launched7 = await prepareAndLaunch(adapter7, request);
+    if (launched7.status !== "launched") throw new Error("expected launch");
+    const unrecorded = await adapter7.cleanup(request, launched7.handle, {
+      stopVerified: false,
+      recordStopVerified: async () => {
+        throw new Error("durable stop record failed");
+      },
+    });
+    expect(unrecorded).toMatchObject({ status: "unresolved" });
+    expect(String((unrecorded as { reason?: string }).reason)).toContain("recorded");
+    expect(fake7.removes).toHaveLength(0);
+    expect(fake7.terminals()).toHaveLength(1);
   });
 
   it("treats an unknown machine as unresolved for cleanup and launch instead of confirmed absence/failure", async () => {

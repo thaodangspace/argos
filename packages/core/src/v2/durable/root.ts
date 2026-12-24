@@ -94,6 +94,8 @@ import {
   removeCheckoutQueueRequest,
 } from "./parallel.js";
 import {
+  attemptHasPossibleWorker,
+  attemptStopVerified,
   findWorkerAttempt,
   markWorkerAttemptOutcome,
   recordUnresolvedWorker,
@@ -290,6 +292,8 @@ export type V2OperationExecutionResult =
       readonly envelope: ResultEnvelope;
       /** Explicit phase 10 retry eligibility; absent only for legacy deterministic ports. */
       readonly retryEligible?: boolean;
+      /** Whether a stopped worker produced a durable valid outcome (not invalid output/timeout). */
+      readonly outcomeValid?: boolean;
     }
   | { readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } }
   | { readonly kind: "fatal"; readonly failure: Failure }
@@ -2616,7 +2620,16 @@ export function createWorkflowRootTaskDefinition(
             };
           }
           const eventsNeeded = processed.length;
-          const processedAgents = processed.filter((update) => update.entry.kind === "agent").length;
+          const releasesReservation = (entry: V2HistoryEntryValue): boolean => {
+            if (entry.kind !== "agent") return true;
+            const launchId = entry.launchIds[entry.launchIds.length - 1];
+            const attempt =
+              launchId === undefined ? undefined : findWorkerAttempt(drafts.history, launchId);
+            return attempt === undefined || attemptStopVerified(attempt);
+          };
+          const processedAgents = processed.filter(
+            (update) => update.entry.kind === "agent" && releasesReservation(update.entry),
+          ).length;
           const tentativeReservations = { ...drafts.history.reservations };
           tentativeReservations.activeWorkers = Math.max(
             0,
@@ -2630,7 +2643,7 @@ export function createWorkflowRootTaskDefinition(
               status: update.status,
               result: update.result,
               failure: update.failure,
-              reservationReleased: true,
+              reservationReleased: releasesReservation(entry) ? true : entry.reservationReleased,
             };
           });
           const tentativeHistory: V2HistoryDocumentValue = {
@@ -3190,6 +3203,11 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   : fail;
               const attempt = findWorkerAttempt(historyDraft, input.launchId);
               if (attempt !== undefined) {
+                const possibleLaunch = attemptHasPossibleWorker(attempt);
+                const inspectionHold =
+                  possibleLaunch &&
+                  attempt.handle !== null &&
+                  attempt.workerWriteMode !== "read-only";
                 markWorkerAttemptOutcome(
                   historyDraft,
                   input.launchId,
@@ -3197,7 +3215,8 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                     phase: "failed",
                     failure: effectiveFail,
                     retryEligible: false,
-                    cleanup: attempt.handle === null ? "none" : "pending",
+                    cleanup: possibleLaunch ? "pending" : "none",
+                    ...(inspectionHold ? { inspectionHold: true } : {}),
                   },
                   commitNow,
                 );
@@ -3232,6 +3251,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
         const commitEnvelope = async (
           envelope: ResultEnvelope,
           attemptRetryEligible?: boolean,
+          outcomeValidParam?: boolean,
         ): Promise<void> => {
           let fenced = false;
           await operationRuntime.commit(
@@ -3258,6 +3278,11 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 const commitNow = services.now();
                 const deadlineAttempt = findWorkerAttempt(historyDraft, input.launchId);
                 if (deadlineAttempt !== undefined) {
+                  const possibleLaunch = attemptHasPossibleWorker(deadlineAttempt);
+                  const inspectionHold =
+                    possibleLaunch &&
+                    deadlineAttempt.handle !== null &&
+                    deadlineAttempt.workerWriteMode !== "read-only";
                   markWorkerAttemptOutcome(
                     historyDraft,
                     input.launchId,
@@ -3265,7 +3290,8 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                       phase: "failed",
                       failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
                       retryEligible: false,
-                      cleanup: deadlineAttempt.handle === null ? "none" : "pending",
+                      cleanup: possibleLaunch ? "pending" : "none",
+                      ...(inspectionHold ? { inspectionHold: true } : {}),
                     },
                     commitNow,
                   );
@@ -3301,6 +3327,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               }
               if (envelope.status === "settled") {
                 if (attempt !== undefined) {
+                  const possibleLaunch = attemptHasPossibleWorker(attempt);
                   markWorkerAttemptOutcome(
                     historyDraft,
                     input.launchId,
@@ -3308,8 +3335,9 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                       phase: "settled",
                       failure: null,
                       retryEligible: false,
-                      cleanup: attempt.handle === null ? "none" : "pending",
+                      cleanup: possibleLaunch ? "pending" : "none",
                       cleanupReason: null,
+                      durableOutcome: { status: "settled", value: envelope.value },
                     },
                     services.now(),
                   );
@@ -3323,16 +3351,35 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 };
               }
               if (attempt !== undefined) {
+                const possibleLaunch = attemptHasPossibleWorker(attempt);
+                const writerPossible = possibleLaunch && attempt.workerWriteMode !== "read-only";
+                // Any failed writer outcome may have edited the checkout: no automatic retry and,
+                // once a worker handle is known, an invalid/timeout outcome keeps an inspection
+                // hold for Phase 6 instead of releasing the checkout.
+                const retryEligible =
+                  writerPossible
+                    ? false
+                    : attemptRetryEligible === true &&
+                      isRecoverableOperationFailure(envelope.failure.code);
+                const inspectionHold =
+                  writerPossible && attempt.handle !== null && outcomeValidParam !== true;
                 markWorkerAttemptOutcome(
                   historyDraft,
                   input.launchId,
                   {
                     phase: "failed",
                     failure: envelope.failure,
-                    retryEligible:
-                      attemptRetryEligible === true &&
-                      isRecoverableOperationFailure(envelope.failure.code),
-                    cleanup: attempt.handle === null ? "none" : "pending",
+                    retryEligible,
+                    cleanup: possibleLaunch ? "pending" : "none",
+                    durableOutcome:
+                      outcomeValidParam === true
+                        ? {
+                            status: "failed",
+                            failure: envelope.failure,
+                            retryEligible,
+                          }
+                        : null,
+                    ...(inspectionHold ? { inspectionHold: true } : {}),
                   },
                   services.now(),
                 );
@@ -3767,6 +3814,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
             ? {
                 kind: "result",
                 envelope: failedResultEnvelope(docs.history.runId, entry, { code, message }),
+                outcomeValid: false,
               }
             : { kind: "fatal", failure: failure(code, "operation failed") };
         } else {
@@ -3795,7 +3843,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           await commitFatal(failure("invalid_result", "operation result envelope is invalid"));
           return;
         }
-        await commitEnvelope(envelope, execution.retryEligible);
+        await commitEnvelope(envelope, execution.retryEligible, execution.outcomeValid);
       },
     },
     abort: async (_task, runtime, context) => {

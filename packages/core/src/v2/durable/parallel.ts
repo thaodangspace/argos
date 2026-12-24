@@ -33,6 +33,7 @@ import {
   type V2WorkerAttemptState,
 } from "./documents.js";
 import { checkoutKeyOfAttempt } from "./checkout.js";
+import { attemptHasPossibleWorker, attemptInspectionHeld, attemptStopVerified } from "./attempts.js";
 
 const QUEUE_LIMIT = 512;
 const LEASE_LIMIT = 512;
@@ -1106,8 +1107,14 @@ export async function releaseSettledEntryResources(
     return;
   }
   const attempt = attemptForEntry(history, entry);
-  if (attempt !== undefined) await releaseAttemptCheckout(tx, attempt, now);
-  else await releaseEntryCheckout(tx, history, entry, now);
+  if (attempt !== undefined) {
+    // Ownership and the execution slot stay held until the matching worker stop is verified.
+    if (!attemptStopVerified(attempt)) return;
+    if (!attemptInspectionHeld(attempt)) await releaseAttemptCheckout(tx, attempt, now);
+    await releaseEntryReservation(tx, history, entry);
+    return;
+  }
+  await releaseEntryCheckout(tx, history, entry, now);
   await releaseEntryReservation(tx, history, entry);
 }
 
@@ -1125,10 +1132,11 @@ export async function releaseUnissuedEntryResources(
   if (entry.kind !== "agent") return false;
   const attempt = attemptForEntry(history, entry);
   if (attempt !== undefined) {
-    if (attempt.crossed || attempt.handle !== null || attempt.cleanup === "unresolved") return false;
+    if (attemptHasPossibleWorker(attempt) || attempt.cleanup === "unresolved") return false;
     await releaseAttemptCheckout(tx, attempt, now);
     attempt.cleanup = "done";
     attempt.cleanupReason = null;
+    attempt.stopVerified = true;
     if (attempt.phase === "suspended") attempt.phase = "intended";
     attempt.updatedAt = Math.max(attempt.updatedAt, now);
   } else {
@@ -1149,9 +1157,7 @@ function runIsTerminal(history: V2HistoryDocumentValue): boolean {
 
 function confirmedStopped(attempt: V2WorkerAttemptState | undefined): boolean {
   if (attempt === undefined) return true;
-  if (attempt.cleanup === "done") return true;
-  if (!attempt.crossed && attempt.handle === null && attempt.cleanup !== "unresolved") return true;
-  return false;
+  return attemptStopVerified(attempt);
 }
 
 /**
@@ -1169,9 +1175,9 @@ export async function releaseTerminalActiveWorkers(
     if (entry.kind !== "agent" || entry.reservationReleased) continue;
     const attempt = attemptForEntry(history, entry);
     if (!confirmedStopped(attempt)) continue;
-    if (attempt !== undefined && (attempt.cleanup === "done" || (!attempt.crossed && attempt.handle === null))) {
-      await releaseAttemptCheckout(tx, attempt, now);
-    } else if (attempt === undefined) {
+    if (attempt !== undefined) {
+      if (!attemptInspectionHeld(attempt)) await releaseAttemptCheckout(tx, attempt, now);
+    } else {
       await releaseEntryCheckout(tx, history, entry, now);
     }
     if (await releaseEntryReservation(tx, history, entry)) released += 1;
@@ -1194,11 +1200,12 @@ export async function releaseConfirmedAttemptResources(
 ): Promise<void> {
   const attempt = history.workerAttempts.find((candidate) => candidate.launchId === launchId);
   if (attempt === undefined) return;
-  if (attempt.cleanup !== "done") return;
-  await releaseAttemptCheckout(tx, attempt, now);
-  if (!runIsTerminal(history)) return;
+  if (attempt.cleanup !== "done" || !attemptStopVerified(attempt)) return;
+  if (!attemptInspectionHeld(attempt)) await releaseAttemptCheckout(tx, attempt, now);
   const entry = history.entries.find((candidate) => candidate.key === attempt.operationKey);
   if (entry === undefined || entry.kind !== "agent" || entry.reservationReleased) return;
   if (entry.launchIds[entry.launchIds.length - 1] !== launchId) return;
+  // A settled/failed entry frees its slot as soon as stop is verified even while other work runs.
+  if (entry.status === "pending" && !runIsTerminal(history)) return;
   await releaseEntryReservation(tx, history, entry);
 }

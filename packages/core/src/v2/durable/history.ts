@@ -49,6 +49,7 @@ import type {
   V2HistoryEntryValue,
   V2ReservationCounts,
   V2UnresolvedWorker,
+  V2WorkerAttemptOutcomeRecord,
   V2WorkerAttemptState,
   V2WorkerAttemptPhase,
   V2WorkerCleanupState,
@@ -542,6 +543,30 @@ function validateWorkerLabelsField(value: unknown, label: string): Record<string
   return labels;
 }
 
+function validateWorkerAttemptOutcome(value: unknown, label: string): V2WorkerAttemptOutcomeRecord {
+  if (!isRecord(value)) invalid(`${label} must be an object`);
+  const status = value["status"];
+  if (status === "settled") {
+    let settledValue: JsonValue;
+    try {
+      settledValue = validateJsonValue(value["value"] ?? null, {
+        maxDepth: JSON_MAX_DEPTH,
+        maxBytes: 65_536,
+      });
+    } catch {
+      invalid(`${label}.value is not finite bounded JSON`);
+    }
+    return { status: "settled", value: settledValue };
+  }
+  if (status === "failed") {
+    const failure = validateFailure(value["failure"], `${label}.failure`);
+    const retryEligible = value["retryEligible"] ?? false;
+    if (typeof retryEligible !== "boolean") invalid(`${label}.retryEligible must be a boolean`);
+    return { status: "failed", failure, retryEligible };
+  }
+  return invalid(`${label}.status is invalid`);
+}
+
 function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemptState {
   if (!isRecord(raw)) invalid(`workerAttempts[${String(index)}] must be an object`);
   const label = `workerAttempts[${String(index)}]`;
@@ -613,6 +638,34 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     }
     routingDigest = routingDigestRaw;
   }
+  const launchProvenImpossibleRaw = raw["launchProvenImpossible"];
+  let launchProvenImpossible: boolean | undefined;
+  if (launchProvenImpossibleRaw !== undefined) {
+    if (typeof launchProvenImpossibleRaw !== "boolean") {
+      invalid(`${label}.launchProvenImpossible must be a boolean`);
+    }
+    launchProvenImpossible = launchProvenImpossibleRaw;
+  }
+  let durableOutcome: V2WorkerAttemptOutcomeRecord | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(raw, "durableOutcome")) {
+    const outcomeRaw = raw["durableOutcome"];
+    durableOutcome =
+      outcomeRaw === null || outcomeRaw === undefined
+        ? null
+        : validateWorkerAttemptOutcome(outcomeRaw, `${label}.durableOutcome`);
+  }
+  const stopVerifiedRaw = raw["stopVerified"];
+  let stopVerified: boolean | undefined;
+  if (stopVerifiedRaw !== undefined) {
+    if (typeof stopVerifiedRaw !== "boolean") invalid(`${label}.stopVerified must be a boolean`);
+    stopVerified = stopVerifiedRaw;
+  }
+  const inspectionHoldRaw = raw["inspectionHold"];
+  let inspectionHold: boolean | undefined;
+  if (inspectionHoldRaw !== undefined) {
+    if (typeof inspectionHoldRaw !== "boolean") invalid(`${label}.inspectionHold must be a boolean`);
+    inspectionHold = inspectionHoldRaw;
+  }
   const handle = validateWorkerHandle(raw["handle"] ?? null, `${label}.handle`);
   const failureRaw = raw["failure"] ?? null;
   const failure = failureRaw === null ? null : validateFailure(failureRaw, `${label}.failure`);
@@ -650,6 +703,10 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     phase: phase as V2WorkerAttemptPhase,
     crossed,
     routingDigest,
+    ...(launchProvenImpossible === undefined ? {} : { launchProvenImpossible }),
+    ...(durableOutcome === undefined ? {} : { durableOutcome }),
+    ...(stopVerified === undefined ? {} : { stopVerified }),
+    ...(inspectionHold === undefined ? {} : { inspectionHold }),
     handle,
     failure,
     retryEligible,

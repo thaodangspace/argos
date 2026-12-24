@@ -382,7 +382,7 @@ export const RunAttemptSummarySchema = z.strictObject({
   cleanupReason: z.string().max(FAILURE_MESSAGE_LIMIT).nullable(),
   failureCode: ErrorCodeSchema.nullable(),
   timing: RunTimingSchema,
-  workerWriteMode: z.enum(["read-only", "isolated-worktree"]).optional(),
+  workerWriteMode: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
 });
 export type RunAttemptSummary = z.infer<typeof RunAttemptSummarySchema>;
 

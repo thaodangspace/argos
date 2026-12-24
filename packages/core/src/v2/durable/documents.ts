@@ -307,6 +307,11 @@ export type V2WorkerAttemptPhase =
 
 export type V2WorkerCleanupState = "none" | "pending" | "done" | "unresolved";
 
+/** Durable valid worker outcome persisted separately from stop verification/cleanup. */
+export type V2WorkerAttemptOutcomeRecord =
+  | { status: "settled"; value: JsonValue }
+  | { status: "failed"; failure: Failure; retryEligible: boolean };
+
 export type V2WorkerAttemptState = {
   launchId: string;
   operationKey: string;
@@ -335,6 +340,14 @@ export type V2WorkerAttemptState = {
   crossed: boolean;
   /** Nonsecret digest of the verified transport route bound when the launch crossed; null = legacy/unissued. */
   routingDigest: string | null;
+  /** True only when a possible launch was proved impossible (confirmed refusal before creation). */
+  launchProvenImpossible?: boolean;
+  /** Durable valid outcome recorded before stop verification; absent on legacy/unverified attempts. */
+  durableOutcome?: V2WorkerAttemptOutcomeRecord | null;
+  /** True once the worker (or proved absence) stopped/removed and its cleanup is verified. */
+  stopVerified?: boolean;
+  /** True when a possible writer launch stopped without a valid outcome and holds the checkout. */
+  inspectionHold?: boolean;
   handle: WorkerHandle | null;
   failure: Failure | null;
   retryEligible: boolean;
@@ -485,6 +498,26 @@ function cloneWorkerAttempt(attempt: V2WorkerAttemptState): V2WorkerAttemptState
     phase: attempt.phase,
     crossed: attempt.crossed,
     routingDigest: attempt.routingDigest ?? null,
+    ...(attempt.launchProvenImpossible === undefined
+      ? {}
+      : { launchProvenImpossible: attempt.launchProvenImpossible }),
+    ...(attempt.durableOutcome === undefined
+      ? {}
+      : {
+          durableOutcome:
+            attempt.durableOutcome === null
+              ? null
+              : {
+                  ...attempt.durableOutcome,
+                  ...(attempt.durableOutcome.status === "settled"
+                    ? {
+                        value: JSON.parse(JSON.stringify(attempt.durableOutcome.value)) as JsonValue,
+                      }
+                    : { failure: cloneFailure(attempt.durableOutcome.failure) as Failure }),
+                } as V2WorkerAttemptOutcomeRecord,
+        }),
+    ...(attempt.stopVerified === undefined ? {} : { stopVerified: attempt.stopVerified }),
+    ...(attempt.inspectionHold === undefined ? {} : { inspectionHold: attempt.inspectionHold }),
     handle: cloneWorkerHandle(attempt.handle),
     failure: cloneFailure(attempt.failure),
     retryEligible: attempt.retryEligible,
