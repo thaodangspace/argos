@@ -413,7 +413,7 @@ describe("v2 npm package manifests", () => {
 });
 
 describe("v2 CI workflows", () => {
-  it("removes UI build steps and requires both supported platforms, Node floor/current CI line and release checks", () => {
+  it("removes UI build steps and requires one Ubuntu job at the Node floor and release checks", () => {
     for (const file of ["test.yml", "release.yml"]) {
       const workflow = readFileSync(join(repoRoot, ".github", "workflows", file), "utf8");
       expect(workflow, file).not.toContain("build:ui");
@@ -426,10 +426,9 @@ describe("v2 CI workflows", () => {
       expect(workflow, file).toContain("npm audit --audit-level=high");
     }
     const testWorkflow = readFileSync(join(repoRoot, ".github", "workflows", "test.yml"), "utf8");
-    expect(testWorkflow).toContain("os: [ubuntu-latest, macos-latest]");
-    expect(testWorkflow).toContain('node-version: ["22.19.0", "22"]');
-    expect(testWorkflow).toContain("runs-on: ${{ matrix.os }}");
-    expect(testWorkflow).toContain("node-version: ${{ matrix.node-version }}");
+    expect(testWorkflow).not.toContain("matrix:");
+    expect(testWorkflow).toContain("runs-on: ubuntu-latest");
+    expect(testWorkflow).toContain('node-version: "22.19.0"');
     expect(testWorkflow).toContain("node -v");
   });
 

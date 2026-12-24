@@ -192,7 +192,7 @@ below stable 2.0.0 or prerelease; manifests and internal pins stay lockstep; pac
 installs one fixture, checks exact file allowlists/assets/executable bin/SDK typecheck and runs the
 installed CLI. Phase 19 adds `test:v2:release` (installed tarballs, default/custom/refused homes,
 20 cold clients across cold starts, and coexistence beside a disposable fake v1 sentinel home) and
-a CI matrix for Ubuntu/macOS on Node floor `22.19.0` and current CI Node. `scripts/release-resolve.mjs`
+one Ubuntu CI job on Node `22.19.0`. macOS release evidence must be collected separately. `scripts/release-resolve.mjs`
 resolves present/absent/partial/repair/dry-run and delayed published-version reads offline with
 stub commands; only an explicit npm not-found counts as absent, and no test publishes. Release
 evidence is recorded in `docs/v2-release-evidence.md`; publishing remains subject to version,

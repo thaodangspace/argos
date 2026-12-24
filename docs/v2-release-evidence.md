@@ -148,9 +148,8 @@ suite passed on macOS and Linux Orb for every Node tested (1 file / 1 test each;
 - `packages/cli/test/publish.test.ts` (35 tests, part of `npm run test:e2e`) verifies lockstep
   manifests/pins/Node floor, exact tarball allowlists and assets, no v1/UI packages, publish order
   SDK → core → CLI, version/provenance/human-approval (`npm-publish` environment) guards,
-  `--require-v2-release` before build/publish, partial/repair/dry-run handling, and the CI matrix:
-  `.github/workflows/test.yml` requires `os: [ubuntu-latest, macos-latest]` ×
-  `node-version: ["22.19.0", "22"]` and runs all gates including `test:package`, `test:e2e` and
+  `--require-v2-release` before build/publish, partial/repair/dry-run handling, and the CI configuration:
+  `.github/workflows/test.yml` now uses one `ubuntu-latest` job on Node `22.19.0` and runs all gates including `test:package`, `test:e2e` and
   `test:v2:release`; `release.yml` runs the installed release checks and offline resolver before
   any publish path. No test performs a real publication, tag or bump.
 

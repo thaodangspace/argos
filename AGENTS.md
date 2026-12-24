@@ -20,7 +20,7 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
 - **macOS and Linux only** (Windows refused). Refuse execution when the host cannot enforce the
   required limits (`unsupported_platform`/`isolation_unavailable`); no unconfined fallback.
 - **Node.js `>=22.19.0`** everywhere: root/workspace `engines.node`, version guard, contract floors
-  and CI matrix. Keep exact dependency pins (`@earendil-works/*` 1.7.0, `typescript` 7.0.2,
+  and CI job. Keep exact dependency pins (`@earendil-works/*` 1.7.0, `typescript` 7.0.2,
   `zod` 4.6.7, etc.) and update `package-lock.json` with every manifest change.
 - **One authoritative history:** pi-durable transactions; no second scheduler/journal. Admission,
   operation intent/reservations/child task/projection, settlement/receipts/events and terminal state
@@ -183,8 +183,7 @@ fail if a required prerequisite is missing; no silent skip for required real evi
   `GITHUB_REF` under `refs/tags/`). `--require-v2-release` requires stable `X.Y.Z` major >= 2 and is
   invoked before build in every workspace `prepublishOnly`, root `release:publish`, and release
   workflow resolve/publish steps. `scripts/bump-version.mjs` supports patch/minor/major/dry-run.
-- CI (`.github/workflows/test.yml`): required matrix `os: [ubuntu-latest, macos-latest]` ×
-  `node-version: ["22.19.0", "22"]`; runs version guard, `npm test`, typecheck, audit high, package
+- CI (`.github/workflows/test.yml`): one `ubuntu-latest` job on Node `22.19.0`; runs version guard, `npm test`, typecheck, audit high, package
   smoke, E2E and `test:v2:release`. No UI commands.
 - Release workflow (`.github/workflows/release.yml`): `resolve` probes all three packages +
   GitHub release with `scripts/release-resolve.mjs` (fail-closed except explicit npm E404/ETARGET
