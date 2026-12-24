@@ -266,6 +266,8 @@ export type V2HistoryEntryValue = {
   exclusiveCheckout: boolean;
   /** True once this operation's active-worker reservation has been durably released. */
   reservationReleased: boolean;
+  /** False while the operation is still waiting in the durable checkout queue; absent means admitted/legacy. */
+  workerReserved?: boolean;
   branchCount: number | null;
   concurrency: number | null;
   /** Stable voluntary-gate id for a gate entry; null for every other operation kind. */
@@ -319,6 +321,8 @@ export type V2WorkerAttemptState = {
   projectMatchedRoot: string;
   /** Versioned private checkout identity snapshot; absent only on legacy pre-Phase-3 attempts. */
   checkout?: CheckoutIdentitySnapshot;
+  /** Home-monotonic checkout-admission generation bound on admission; absent only on legacy attempts. */
+  generation?: number;
   workerWriteMode: string;
   /** Frozen access classification: unsafe/shared checkout workers run exclusively home-wide. */
   exclusiveCheckout: boolean;
@@ -394,6 +398,7 @@ function cloneHistoryEntry(entry: V2HistoryEntryValue): V2HistoryEntryValue {
     ...(entry.workerWriteMode === undefined ? {} : { workerWriteMode: entry.workerWriteMode }),
     exclusiveCheckout: entry.exclusiveCheckout,
     reservationReleased: entry.reservationReleased,
+    ...(entry.workerReserved === undefined ? {} : { workerReserved: entry.workerReserved }),
     branchCount: entry.branchCount,
     concurrency: entry.concurrency,
     gateId: entry.gateId,
@@ -471,6 +476,7 @@ function cloneWorkerAttempt(attempt: V2WorkerAttemptState): V2WorkerAttemptState
     projectRoot: attempt.projectRoot,
     projectMatchedRoot: attempt.projectMatchedRoot,
     ...(attempt.checkout === undefined ? {} : { checkout: { ...attempt.checkout } }),
+    ...(attempt.generation === undefined ? {} : { generation: attempt.generation }),
     workerWriteMode: attempt.workerWriteMode,
     exclusiveCheckout: attempt.exclusiveCheckout,
     checkoutHeld: attempt.checkoutHeld,
@@ -681,6 +687,53 @@ export type CapacityWriterBarrier = {
 
 export const CAPACITY_DOC_VERSION = 2 as const;
 
+export type V2CheckoutQueueEntry = {
+  /** Monotonic home queue ticket; smaller tickets are older. */
+  ticket: number;
+  /** Canonical private checkout key (Git worktree top or legacy non-Git root). */
+  checkoutKey: string;
+  /** Frozen resolved write mode requested by this logical operation. */
+  mode: WorkerWriteMode;
+  /** True when this request needs exclusive checkout access (writer or unsafe reader). */
+  exclusive: boolean;
+  runId: string;
+  operationKey: string;
+  branchPath: string;
+  ordinal: number;
+  attempt: number;
+  /** Frozen per-run active-worker allowance for this request. */
+  maxActive: number;
+  /** Whether admission charges a new worker-slot count; false for retry/resumed attempts. */
+  chargeWorker?: boolean;
+  /** Whether admission charges a new attempt count; true for retry attempts. */
+  chargeAttempt?: boolean;
+  /** Durable waiting state; consumed tickets leave the queue. */
+  waiting: "waiting";
+  createdAt: number;
+  deadlineAt: number;
+};
+
+export type V2CheckoutLease = {
+  checkoutKey: string;
+  runId: string;
+  operationKey: string;
+  branchPath: string;
+  ordinal: number;
+  attempt: number;
+  launchId: string;
+  /** Home-monotonic admission generation used to fence updates and releases. */
+  generation: number;
+  mode: WorkerWriteMode;
+  exclusive: boolean;
+  /** Frozen verified routing digest when known at admission. */
+  route: string | null;
+  /** Frozen bounded worker name (derived label) bound at admission. */
+  name: string;
+  labels: Record<string, string>;
+  /** Adopted terminal identity once known; null before launch/adoption. */
+  terminal: WorkerHandle | null;
+};
+
 export type CapacityDocumentValue = {
   version: typeof CAPACITY_DOC_VERSION;
   activeWorkers: number;
@@ -690,6 +743,12 @@ export type CapacityDocumentValue = {
   exclusiveCheckouts: Record<string, string>;
   /** Held launch ID to canonical checkout key, including conservatively mapped legacy owners. */
   checkoutOwners: Record<string, string>;
+  /** Fenced owner records keyed by launch ID; separate from the live worker slot counter. */
+  checkoutLeases: Record<string, V2CheckoutLease>;
+  /** Durable home checkout admission queue ordered by monotonic ticket. */
+  queue: V2CheckoutQueueEntry[];
+  nextTicket: number;
+  nextGeneration: number;
   /** Home-wide writer activation barrier while unmappable legacy owners remain. */
   writerBarrier: CapacityWriterBarrier | null;
 };
@@ -704,10 +763,13 @@ export const CapacityDoc = defineDoc<CapacityDocumentValue>({
     checkoutWorkers: {},
     exclusiveCheckouts: {},
     checkoutOwners: {},
+    checkoutLeases: {},
+    queue: [],
+    nextTicket: 1,
+    nextGeneration: 0,
     writerBarrier: null,
   }),
   migrate: (value, fromVersion) => {
-    if (fromVersion >= 2) return value as CapacityDocumentValue;
     const raw = value as unknown as Partial<CapacityDocumentValue>;
     const checkoutOwners: Record<string, string> = {};
     if (typeof raw.checkoutOwners === "object" && raw.checkoutOwners !== null && !Array.isArray(raw.checkoutOwners)) {
@@ -716,23 +778,51 @@ export const CapacityDoc = defineDoc<CapacityDocumentValue>({
         if (typeof entry === "string" && entry.length > 0) checkoutOwners[key] = entry;
       }
     }
+    const keep =
+      fromVersion >= 2
+        ? raw
+        : (raw as Record<string, unknown>);
     return {
       version: CAPACITY_DOC_VERSION,
-      activeWorkers: typeof raw.activeWorkers === "number" && Number.isInteger(raw.activeWorkers) && raw.activeWorkers >= 0 ? raw.activeWorkers : 0,
+      activeWorkers: typeof keep.activeWorkers === "number" && Number.isInteger(keep.activeWorkers) && keep.activeWorkers >= 0 ? keep.activeWorkers : 0,
       checkoutWorkers:
-        typeof raw.checkoutWorkers === "object" && raw.checkoutWorkers !== null && !Array.isArray(raw.checkoutWorkers)
-          ? { ...(raw.checkoutWorkers as Record<string, number>) }
+        typeof keep.checkoutWorkers === "object" && keep.checkoutWorkers !== null && !Array.isArray(keep.checkoutWorkers)
+          ? { ...(keep.checkoutWorkers as Record<string, number>) }
           : {},
       exclusiveCheckouts:
-        typeof raw.exclusiveCheckouts === "object" && raw.exclusiveCheckouts !== null && !Array.isArray(raw.exclusiveCheckouts)
-          ? { ...(raw.exclusiveCheckouts as Record<string, string>) }
+        typeof keep.exclusiveCheckouts === "object" && keep.exclusiveCheckouts !== null && !Array.isArray(keep.exclusiveCheckouts)
+          ? { ...(keep.exclusiveCheckouts as Record<string, string>) }
           : {},
       checkoutOwners,
-      writerBarrier: null,
+      checkoutLeases:
+        typeof keep.checkoutLeases === "object" && keep.checkoutLeases !== null && !Array.isArray(keep.checkoutLeases)
+          ? { ...(keep.checkoutLeases as Record<string, V2CheckoutLease>) }
+          : {},
+      queue: Array.isArray(keep.queue) ? [...(keep.queue as V2CheckoutQueueEntry[])] : [],
+      nextTicket:
+        typeof keep.nextTicket === "number" && Number.isInteger(keep.nextTicket) && keep.nextTicket >= 1
+          ? keep.nextTicket
+          : 1,
+      nextGeneration:
+        typeof keep.nextGeneration === "number" && Number.isInteger(keep.nextGeneration) && keep.nextGeneration >= 0
+          ? keep.nextGeneration
+          : 0,
+      writerBarrier: normalizeWriterBarrierOnMigrate(keep.writerBarrier),
     };
   },
   checkpointWhen: () => true,
 });
+
+function normalizeWriterBarrierOnMigrate(value: unknown): CapacityWriterBarrier | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record["version"] !== 1 || !Array.isArray(record["launches"])) return null;
+  const launches = record["launches"].filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+  if (launches.length === 0) return null;
+  const reason = typeof record["reason"] === "string" && record["reason"].length > 0 ? record["reason"] : "unverified legacy checkout owners remain";
+  return { version: 1, launches: launches.sort(), reason };
+}
 
 // ------------------------------------------------------------------ run index
 

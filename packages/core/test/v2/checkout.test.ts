@@ -934,10 +934,17 @@ describe("host checkout identity, aliases and dispatch revalidation", () => {
       const second = await host.admit(admitRequest(fixture, "req-ck-alias-sub", sub));
       const third = await host.admit(admitRequest(fixture, "req-ck-alias-link", alias));
       await waitUntil(
-        async () =>
-          (await host.getHistory(second.runId))?.workerAttempts.length === 1 &&
-          (await host.getHistory(third.runId))?.workerAttempts.length === 1,
-        "queued alias attempts",
+        async () => {
+          const secondHistory = await host.getHistory(second.runId);
+          const thirdHistory = await host.getHistory(third.runId);
+          return (
+            secondHistory?.entries.length === 1 &&
+            thirdHistory?.entries.length === 1 &&
+            secondHistory.workerAttempts.length === 0 &&
+            thirdHistory.workerAttempts.length === 0
+          );
+        },
+        "queued alias requests without attempts",
       );
       await sleep(20);
       expect(controlled.launches).toHaveLength(1);
@@ -1145,8 +1152,11 @@ describe("legacy reopen upgrade safety", () => {
         input: {},
       });
       await waitUntil(
-        async () => (await reopened.getHistory(blocked.runId))?.workerAttempts.length === 1,
-        "mapped legacy owner blocks shared worktree run",
+        async () => {
+          const blockedHistory = await reopened.getHistory(blocked.runId);
+          return blockedHistory?.entries.length === 1 && blockedHistory.workerAttempts.length === 0;
+        },
+        "mapped legacy owner blocks shared worktree run without an attempt",
       );
       await sleep(25);
       expect(reopenAdapter.launches).toHaveLength(launchesBefore);

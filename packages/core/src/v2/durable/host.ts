@@ -34,6 +34,7 @@ import {
   GATE_ID_LIMIT,
   TERMINAL_FAILURE_RESERVE_BYTES,
   agentWriteModeOfArgs,
+  isAgentWriteMode,
   operationKey,
   schemaDigest,
   validateEventSequence,
@@ -84,6 +85,7 @@ import {
   isRecoverableOperationFailure,
   isWorkerAttemptAdapter,
   isWorkerExecutePort,
+  type WorkerAdapterPort,
   type WorkerAttemptAdapter,
   type WorkerAttemptIdentity,
   type WorkerLaunchRequest,
@@ -106,12 +108,17 @@ import {
   type WorkerAttemptEnvironment,
   type WorkerLaunchRecheck,
 } from "./worker.js";
-import { workerAttemptRequestFromHistory } from "./attempts.js";
+import { recordWorkerAttemptIntent, workerAttemptRequestFromHistory } from "./attempts.js";
 import { reconcileCancelledRun, RunLaunchFence } from "./cancel.js";
 import {
+  admitCheckoutRequest,
   capacityWriterBarrierActive,
+  enqueueCheckoutRequest,
+  reconcileHomeCheckoutQueue,
   releaseTerminalActiveWorkers,
   setHomeCapacityState,
+  updateCheckoutLeaseTerminal,
+  type ReconcileQueueHistory,
 } from "./parallel.js";
 import {
   checkoutIdentityError,
@@ -215,7 +222,10 @@ import {
   type GateReceiptDocumentValue,
   type ReceiptDocumentValue,
   type RunDocumentValue,
+  type CapacityDocumentValue,
+  type V2CheckoutLease,
   type V2HistoryDocumentValue,
+  type V2HistoryEntryValue,
 } from "./documents.js";
 import {
   assertReceiptPayload,
@@ -741,6 +751,8 @@ export class V2Host {
         const checkoutWorkers: Record<string, number> = {};
         const exclusiveCheckouts: Record<string, string> = {};
         const checkoutOwners: Record<string, string> = {};
+        const checkoutLeases: Record<string, V2CheckoutLease> = {};
+        const queueHistories = new Map<string, ReconcileQueueHistory>();
         const barrierLaunches = new Set<string>();
         const addOwner = (key: string, launchId: string, exclusive: boolean): void => {
           if (Object.prototype.hasOwnProperty.call(checkoutOwners, launchId)) {
@@ -769,6 +781,34 @@ export class V2Host {
           checkoutWorkers[key] = workers + 1;
           checkoutOwners[launchId] = key;
         };
+        const addLeaseOwner = (key: string, history: V2HistoryDocumentValue, attempt: import("./documents.js").V2WorkerAttemptState): void => {
+          addOwner(key, attempt.launchId, attempt.exclusiveCheckout);
+          const mode = isAgentWriteMode(attempt.workerWriteMode) ? attempt.workerWriteMode : "read-only";
+          checkoutLeases[attempt.launchId] = {
+            checkoutKey: key,
+            runId: history.runId,
+            operationKey: attempt.operationKey,
+            branchPath: attempt.branchPath,
+            ordinal: attempt.ordinal,
+            attempt: attempt.attempt,
+            launchId: attempt.launchId,
+            generation: attempt.generation !== undefined && attempt.generation >= 1 ? attempt.generation : 0,
+            mode,
+            exclusive: attempt.exclusiveCheckout,
+            route: attempt.routingDigest,
+            name: attempt.name,
+            labels: { ...attempt.labels },
+            terminal:
+              attempt.handle === null
+                ? null
+                : {
+                    address: attempt.handle.address,
+                    name: attempt.handle.name,
+                    target: attempt.handle.target,
+                    projectRoot: attempt.handle.projectRoot,
+                  },
+          };
+        };
         for (const runId of ids) {
           const raw = await tx.doc(HistoryDocumentFamily, runId, emptyHistoryDocSeed(runId));
           let history;
@@ -781,6 +821,12 @@ export class V2Host {
               { cause: error },
             );
           }
+          const runRaw = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+          const runCheckout =
+            runRaw.checkout === undefined
+              ? undefined
+              : requireCheckoutIdentity(runRaw.checkout, "run checkout identity");
+          queueHistories.set(runId, { history, checkoutKey: runCheckout?.key ?? runRaw.projectRoot });
           active += history.reservations.activeWorkers;
           for (const attempt of history.workerAttempts) {
             if (attempt.checkoutHeld && (attempt.cleanup === "done" || attempt.phase === "abandoned")) {
@@ -791,7 +837,7 @@ export class V2Host {
             }
             if (attempt.checkout !== undefined) {
               if (!attempt.checkoutHeld) continue;
-              addOwner(attempt.checkout.key, attempt.launchId, attempt.exclusiveCheckout);
+              addLeaseOwner(attempt.checkout.key, history, attempt);
               continue;
             }
             if (!legacyAttemptPossiblyLive(attempt)) continue;
@@ -801,10 +847,10 @@ export class V2Host {
             }
             const mapping = mapLegacyCheckoutOwner(attempt, this.#checkoutResolver);
             if (mapping.kind === "verified") {
-              addOwner(mapping.key, attempt.launchId, attempt.exclusiveCheckout);
+              addLeaseOwner(mapping.key, history, attempt);
             } else {
               barrierLaunches.add(attempt.launchId);
-              addOwner(mapping.fallbackKey, attempt.launchId, attempt.exclusiveCheckout);
+              addLeaseOwner(mapping.fallbackKey, history, attempt);
             }
           }
         }
@@ -821,8 +867,10 @@ export class V2Host {
           checkoutWorkers,
           exclusiveCheckouts,
           checkoutOwners,
+          checkoutLeases,
           writerBarrier,
         });
+        await reconcileHomeCheckoutQueue(tx, queueHistories, this.#clock.now());
         nextBarrierActive = writerBarrier !== null;
       }, this.#context);
       this.#writerBarrierActive = nextBarrierActive;
@@ -1513,8 +1561,6 @@ export class V2Host {
       }
       return null;
     };
-    let sharedCap = effectiveLimits.maxConcurrentWorkersPerRun;
-    let anyExclusive = false;
     for (const entry of history.entries) {
       if (entry.status !== "pending" || entry.kind !== "agent" || entry.executor === null) continue;
       let entryCallMode: unknown;
@@ -1547,8 +1593,6 @@ export class V2Host {
       }
       const entryWriterRefusal = writerRefusal(entryAccess.workerWriteMode);
       if (entryWriterRefusal !== null) return entryWriterRefusal;
-      sharedCap = Math.min(sharedCap, entryAccess.maxConcurrentWorkers);
-      if (entryAccess.exclusiveCheckout || entry.exclusiveCheckout) anyExclusive = true;
     }
     const draftAuthorizations: Array<
       Omit<V2DispatchAuthorizationEntry, "maxConcurrentWorkers"> & {
@@ -1759,9 +1803,12 @@ export class V2Host {
           };
         }
       }
-      sharedCap = Math.min(sharedCap, access.maxConcurrentWorkers);
-      const exclusiveCheckout = access.exclusiveCheckout;
-      if (exclusiveCheckout) anyExclusive = true;
+      const attemptCapable = isWorkerAttemptAdapter(port);
+      const routingIdentity = attemptCapable ? port.routingIdentity : undefined;
+      const routingDigest =
+        typeof routingIdentity === "string" && /^[0-9a-f]{64}$/u.test(routingIdentity)
+          ? routingIdentity
+          : null;
       draftAuthorizations.push({
         role,
         executor,
@@ -1769,15 +1816,12 @@ export class V2Host {
         limits: effectiveLimits,
         workerWriteMode,
         maxConcurrentWorkers: access.maxConcurrentWorkers,
-        exclusiveCheckout,
+        exclusiveCheckout: access.exclusiveCheckout,
+        attemptCapable,
+        routingDigest,
       });
     }
-    const finalCap = anyExclusive ? 1 : sharedCap;
-    const authorizations: V2DispatchAuthorizationEntry[] = draftAuthorizations.map((entry) => ({
-      ...entry,
-      maxConcurrentWorkers: entry.executor === "" ? entry.maxConcurrentWorkers : finalCap,
-    }));
-    return { ok: true, authorizations };
+    return { ok: true, authorizations: draftAuthorizations };
   }
 
   /**
@@ -1937,7 +1981,7 @@ export class V2Host {
         "policy_denied",
       );
     }
-    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    let effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
     const executor = entry.executor as PolicyExecutorId;
     const port = resolveWorkerAdapter(this.#adapters, executor);
     if (port === undefined) {
@@ -2036,7 +2080,7 @@ export class V2Host {
         );
       }
     }
-    const launchRequest: WorkerLaunchRequest & { readonly checkout: CheckoutIdentitySnapshot } = {
+    let launchRequest: WorkerLaunchRequest & { readonly checkout: CheckoutIdentitySnapshot } = {
       runId: history.runId,
       operationKey: entry.key,
       invocationId: entry.invocationId,
@@ -2063,8 +2107,11 @@ export class V2Host {
     };
     let result: unknown;
     let attemptRetryEligible: boolean | undefined;
+    if (!isWorkerAttemptAdapter(port) && !isWorkerExecutePort(port)) {
+      return fatal(silentFailure("invalid_run_state", "executor adapter has no usable execution contract"));
+    }
+    let identity: WorkerAttemptIdentity | null = null;
     if (isWorkerAttemptAdapter(port)) {
-      let identity: WorkerAttemptIdentity;
       try {
         identity = freezeWorkerAttemptIdentity(launchRequest, {
           requireCostCap: requireCostCapOf(run),
@@ -2079,6 +2126,31 @@ export class V2Host {
         }
         return fatal(silentFailure("invalid_run_state", "worker attempt identity or capability check failed"));
       }
+    }
+    const queued = await this.#ensureOperationCheckoutAdmitted(
+      params,
+      launchRequest,
+      identity,
+      port,
+      effectiveLimits,
+      frozenRunCheckout,
+    );
+    if (queued.kind === "aborted") return { kind: "aborted" };
+    if (queued.kind === "fatal") return fatal(queued.failure);
+    if (queued.kind === "suspend") {
+      return suspend(queued.suspension.reason, queued.suspension.code as V2ErrorCode);
+    }
+    if (queued.limits !== effectiveLimits) {
+      effectiveLimits = queued.limits;
+      launchRequest = { ...launchRequest, limits: effectiveLimits };
+      if (identity !== null) {
+        identity = freezeWorkerAttemptIdentity(launchRequest, {
+          requireCostCap: requireCostCapOf(run),
+          allowedExecutors: this.#policyExecutors,
+        });
+      }
+    }
+    if (isWorkerAttemptAdapter(port) && identity !== null) {
       const environment: WorkerAttemptEnvironment = {
         harness: this.#harness,
         context: this.#context,
@@ -2252,6 +2324,389 @@ export class V2Host {
     if (record.fence?.cancelled === true || record.status === "cancelled") return "cancelled";
     if (record.fence?.fatal !== undefined || isTerminalStatus(record.status)) return "terminal";
     return "active";
+  }
+
+  #adapterRoutingDigest(port: WorkerAdapterPort): string | null {
+    if (!isWorkerAttemptAdapter(port)) return null;
+    const value = port.routingIdentity;
+    return typeof value === "string" && /^[0-9a-f]{64}$/u.test(value) ? value : null;
+  }
+
+  #recheckQueuedAuthorization(
+    entry: V2HistoryEntryValue,
+    run: RunDocumentValue,
+    port: WorkerAdapterPort,
+    expectedMode: WorkerWriteMode,
+  ):
+    | { readonly ok: true; readonly effectiveLimits: V2PolicyLimits }
+    | { readonly ok: false; readonly kind: "fatal"; readonly failure: Failure }
+    | { readonly ok: false; readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } } {
+    const failure = (code: V2ErrorCode, message: string): { readonly ok: false; readonly kind: "fatal"; readonly failure: Failure } => ({
+      ok: false,
+      kind: "fatal",
+      failure: { code, message: message.replaceAll("\0", " ").slice(0, 500) || code },
+    });
+    const suspend = (reason: string, code: string): { readonly ok: false; readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } } => ({
+      ok: false,
+      kind: "suspend",
+      suspension: { reason: reason.replaceAll("\0", " ").slice(0, 500), code },
+    });
+    const args = entry.args;
+    if (typeof args !== "object" || args === null || Array.isArray(args)) {
+      return failure("invalid_run_state", "agent operation arguments are invalid");
+    }
+    const rawRole = (args as Record<string, unknown>)["role"];
+    if (typeof rawRole !== "string" || rawRole.length === 0 || rawRole.length > 64) {
+      return failure("invalid_run_state", "agent operation arguments are invalid");
+    }
+    const role = rawRole;
+    const snapshot = run.policy as PolicySnapshotValue;
+    let frozenLimits: V2PolicyLimits;
+    try {
+      frozenLimits = validatePolicyLimits(snapshot.limits);
+    } catch {
+      return failure("invalid_run_state", "the frozen policy snapshot is invalid");
+    }
+    if (snapshot.workers?.trust !== "trusted") {
+      return suspend("policy_denied: frozen worker trust is not trusted", "policy_denied");
+    }
+    let frozenGrant: RoleGrantValue;
+    try {
+      frozenGrant = requireFrozenRoleGrant(snapshot, role, {
+        allowedExecutors: this.#policyExecutors,
+      });
+    } catch {
+      return failure("policy_denied", "the workflow requested a role that was not frozen at admission");
+    }
+    if (frozenGrant.executor !== entry.executor || frozenGrant.target !== entry.target) {
+      return failure("invalid_run_state", "operation intent does not match the frozen role grant");
+    }
+    let currentPolicy: V2PolicyValue;
+    try {
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+      authorizeFrozenProject(currentPolicy, run.projectRoot);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
+      return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
+    }
+    let currentGrant: RoleGrantValue;
+    try {
+      currentGrant = requireRoleGrant(currentPolicy, role, {
+        allowedExecutors: this.#policyExecutors,
+      });
+    } catch {
+      return suspend(
+        `policy_denied: role ${role} is not granted by the current operator policy`,
+        "policy_denied",
+      );
+    }
+    if (
+      currentGrant.executor !== frozenGrant.executor ||
+      currentGrant.target !== frozenGrant.target ||
+      currentGrant.executor !== entry.executor ||
+      currentGrant.target !== entry.target
+    ) {
+      return suspend(
+        `policy_denied: role ${role} grant no longer matches the frozen grant`,
+        "policy_denied",
+      );
+    }
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    let callWriteMode: unknown;
+    try {
+      callWriteMode = agentWriteModeOfArgs(entry.args);
+    } catch {
+      return failure("invalid_run_state", "agent operation write intent is invalid");
+    }
+    const access = resolveWorkerAccess({
+      callWriteMode,
+      frozenWorkerWriteGrant: snapshot.workers?.write,
+      currentWorkerWriteGrant: currentPolicy.workers.write,
+      ...(isWorkerAttemptAdapter(port) ? { capabilities: port.capabilities } : {}),
+      branchConcurrent: entry.branchPath !== "",
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+    });
+    if (!access.ok) {
+      if (
+        access.stage === "policy" &&
+        (access.code === "invalid_command" ||
+          (access.code === "policy_denied" && access.deniedBy === "frozen"))
+      ) {
+        return failure(access.code, access.message);
+      }
+      return suspend(`${access.code}: ${access.message}`, access.code);
+    }
+    if (access.workerWriteMode !== expectedMode) {
+      return suspend("policy_denied: the frozen operation write mode is no longer authorized", "policy_denied");
+    }
+    return { ok: true, effectiveLimits };
+  }
+
+  async #commitAdmittedOperationCheckout(
+    params: V2OperationTaskParams,
+    launchRequest: WorkerLaunchRequest,
+    identity: WorkerAttemptIdentity | null,
+    port: WorkerAdapterPort,
+    checkoutIdentity: CheckoutIdentitySnapshot,
+    checkoutKey: string,
+    limits: V2PolicyLimits,
+  ): Promise<
+    | { readonly kind: "admitted"; readonly already: boolean }
+    | { readonly kind: "waiting" }
+    | { readonly kind: "aborted" }
+    | { readonly kind: "fatal"; readonly failure: Failure }
+  > {
+    const runId = params.history.runId;
+    let outcome:
+      | { readonly kind: "admitted"; readonly already: boolean }
+      | { readonly kind: "waiting" }
+      | { readonly kind: "aborted" }
+      | { readonly kind: "fatal"; readonly failure: Failure }
+      | undefined;
+    await this.#harness.commit(async (tx: Tx) => {
+      const runDraft = (await tx.doc(
+        RunDocumentFamily,
+        runId,
+        emptyRunDocSeed(),
+      )) as unknown as RunDocumentValue;
+      const historyDraft = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(runId),
+      )) as unknown as V2HistoryDocumentValue;
+      validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, runId);
+      if (
+        isTerminalStatus(historyDraft.status) ||
+        historyDraft.fence.cancelled ||
+        historyDraft.fence.fatal !== undefined
+      ) {
+        outcome = { kind: "aborted" };
+        return;
+      }
+      const now = this.#clock.now();
+      if (now >= historyDraft.deadlineAt) {
+        outcome = {
+          kind: "fatal",
+          failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+        };
+        return;
+      }
+      const draftEntry = historyDraft.entries.find((candidate) => candidate.key === params.entry.key);
+      if (
+        draftEntry === undefined ||
+        draftEntry.kind !== "agent" ||
+        draftEntry.status !== "pending" ||
+        draftEntry.attempt !== launchRequest.attempt ||
+        draftEntry.launchIds[draftEntry.launchIds.length - 1] !== launchRequest.launchId ||
+        draftEntry.executor !== launchRequest.executor ||
+        draftEntry.target !== launchRequest.target ||
+        (draftEntry.workerWriteMode !== undefined &&
+          draftEntry.workerWriteMode !== launchRequest.workerWriteMode)
+      ) {
+        outcome = {
+          kind: "fatal",
+          failure: {
+            code: "invalid_run_state",
+            message: "checkout admission does not match its pending operation intent",
+          },
+        };
+        return;
+      }
+      const labels =
+        identity !== null
+          ? identity.labels
+          : deriveWorkerLabels({
+              runId,
+              operationKey: draftEntry.key,
+              attempt: draftEntry.attempt,
+              launchId: launchRequest.launchId,
+              executor: launchRequest.executor,
+              target: launchRequest.target,
+              projectRoot: launchRequest.projectRoot,
+              workerWriteMode: launchRequest.workerWriteMode,
+            });
+      const name = identity !== null ? identity.name : deriveWorkerName(launchRequest.launchId);
+      const route = this.#adapterRoutingDigest(port);
+      const result = await admitCheckoutRequest(tx, {
+        runId,
+        operationKey: draftEntry.key,
+        branchPath: draftEntry.branchPath,
+        ordinal: draftEntry.ordinal,
+        attempt: draftEntry.attempt,
+        launchId: launchRequest.launchId,
+        checkoutKey,
+        mode: launchRequest.workerWriteMode,
+        exclusive: launchRequest.exclusiveCheckout === true,
+        maxActive: limits.maxConcurrentWorkersPerRun,
+        limits,
+        now,
+        deadlineAt: historyDraft.deadlineAt,
+        name,
+        labels,
+        route,
+        chargeWorker: false,
+        chargeAttempt: false,
+        history: historyDraft,
+        entry: draftEntry,
+        allowEnqueue: true,
+      });
+      if (result.kind === "waiting") {
+        outcome = { kind: "waiting" };
+        return;
+      }
+      if (result.kind === "fatal") {
+        outcome = { kind: "fatal", failure: result.failure };
+        return;
+      }
+      if (identity !== null) {
+        recordWorkerAttemptIntent(historyDraft, identity, now, {
+          generation: result.generation,
+          routingDigest: route,
+          exclusiveCheckout: launchRequest.exclusiveCheckout === true,
+          checkoutHeld: true,
+        });
+      }
+      historyDraft.updatedAt = now;
+      runDraft.updatedAt = now;
+      runDraft.cursor = historyDraft.cursor;
+      outcome = { kind: "admitted", already: result.already };
+    }, this.#context);
+    return outcome ?? { kind: "aborted" };
+  }
+
+  async #ensureOperationCheckoutAdmitted(
+    params: V2OperationTaskParams,
+    initialLaunchRequest: WorkerLaunchRequest & { readonly checkout: CheckoutIdentitySnapshot },
+    identity: WorkerAttemptIdentity | null,
+    port: WorkerAdapterPort,
+    initialLimits: V2PolicyLimits,
+    frozenRunCheckout: CheckoutIdentitySnapshot | undefined,
+  ): Promise<
+    | { readonly kind: "ok"; readonly limits: V2PolicyLimits }
+    | { readonly kind: "aborted" }
+    | { readonly kind: "fatal"; readonly failure: Failure }
+    | { readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } }
+  > {
+    let launchRequest = initialLaunchRequest;
+    let limits = initialLimits;
+    for (;;) {
+      if (params.signal?.aborted === true) return { kind: "aborted" };
+      const status = await this.#checkRunStatus(params.history.runId);
+      if (status !== "active") return { kind: "aborted" };
+      const now = this.#clock.now();
+      if (now >= params.history.deadlineAt) {
+        return {
+          kind: "fatal",
+          failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+        };
+      }
+      const capacityRaw = (await this.#harness.snapshot(CapacityDoc, this.#context)) as unknown as
+        | Partial<CapacityDocumentValue>
+        | undefined;
+      const existingLease = capacityRaw?.checkoutLeases?.[launchRequest.launchId];
+      let checkoutIdentity: CheckoutIdentitySnapshot = launchRequest.checkout;
+      if (existingLease === undefined) {
+        const auth = this.#recheckQueuedAuthorization(
+          params.entry,
+          params.run,
+          port,
+          launchRequest.workerWriteMode,
+        );
+        if (!auth.ok) {
+          if (auth.kind === "fatal") return { kind: "fatal", failure: auth.failure };
+          return { kind: "suspend", suspension: auth.suspension };
+        }
+        limits = auth.effectiveLimits;
+        const resolved = this.#checkoutForProject(params.run.projectRoot);
+        if (!resolved.ok) {
+          return {
+            kind: "suspend",
+            suspension: {
+              reason: `project_not_allowed: the project checkout identity could not be verified (${resolved.code})`,
+              code: "project_not_allowed",
+            },
+          };
+        }
+        if (frozenRunCheckout !== undefined && !sameCheckoutIdentity(frozenRunCheckout, resolved.identity)) {
+          return {
+            kind: "suspend",
+            suspension: {
+              reason: "project_not_allowed: the checkout identity changed before launch",
+              code: "project_not_allowed",
+            },
+          };
+        }
+        if (!sameCheckoutIdentity(checkoutIdentity, resolved.identity)) {
+          return {
+            kind: "suspend",
+            suspension: {
+              reason: "project_not_allowed: the checkout identity changed before launch",
+              code: "project_not_allowed",
+            },
+          };
+        }
+        if (launchRequest.workerWriteMode !== "read-only") {
+          if (resolved.identity.kind !== "git-worktree") {
+            return {
+              kind: "suspend",
+              suspension: {
+                reason:
+                  "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+                code: "write_mode_unsupported",
+              },
+            };
+          }
+          if (await this.#homeWriterBarrier()) {
+            return {
+              kind: "suspend",
+              suspension: {
+                reason:
+                  "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+                code: "write_mode_unsupported",
+              },
+            };
+          }
+        }
+        checkoutIdentity = resolved.identity;
+        launchRequest = {
+          ...launchRequest,
+          checkout: copyCheckoutIdentity(resolved.identity),
+          limits,
+        };
+      }
+      const checkoutKey = frozenRunCheckout?.key ?? params.run.projectRoot;
+      const admissionIdentity =
+        existingLease === undefined && identity !== null
+          ? freezeWorkerAttemptIdentity(launchRequest, {
+              requireCostCap: requireCostCapOf(params.run),
+              allowedExecutors: this.#policyExecutors,
+            })
+          : null;
+      const outcome = await this.#commitAdmittedOperationCheckout(
+        params,
+        launchRequest,
+        admissionIdentity,
+        port,
+        checkoutIdentity,
+        checkoutKey,
+        limits,
+      );
+      if (outcome.kind === "admitted") {
+        return { kind: "ok", limits };
+      }
+      if (outcome.kind === "fatal") return { kind: "fatal", failure: outcome.failure };
+      if (outcome.kind === "aborted") return { kind: "aborted" };
+      const waitMs = Math.max(
+        1,
+        Math.min(this.#workerPollMs, Math.max(1, params.history.deadlineAt - this.#clock.now())),
+      );
+      try {
+        await this.#sleep(waitMs, params.signal);
+      } catch {
+        if (params.signal !== undefined && params.signal.aborted) return { kind: "aborted" };
+      }
+    }
   }
 
   async #recheckWorkerAttempt(

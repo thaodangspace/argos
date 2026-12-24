@@ -55,10 +55,18 @@ export function latestAttemptForEntry(
   return findWorkerAttempt(history, launchId);
 }
 
+export interface WorkerAttemptAdmission {
+  readonly generation: number;
+  readonly routingDigest?: string | null;
+  readonly exclusiveCheckout?: boolean;
+  readonly checkoutHeld?: boolean;
+}
+
 export function recordWorkerAttemptIntent(
   history: V2HistoryDocumentValue,
   request: WorkerAttemptIdentity,
   now: number,
+  admission?: WorkerAttemptAdmission,
 ): V2WorkerAttemptState {
   if (!isAgentWriteMode(request.workerWriteMode)) {
     throw new ArgosV2Error(
@@ -67,7 +75,22 @@ export function recordWorkerAttemptIntent(
     );
   }
   const existing = findWorkerAttempt(history, request.launchId);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    if (admission !== undefined) {
+      existing.generation = admission.generation;
+      if (admission.routingDigest !== undefined && admission.routingDigest !== null) {
+        existing.routingDigest = admission.routingDigest;
+      }
+      existing.checkoutHeld = admission.checkoutHeld === true;
+      existing.exclusiveCheckout = admission.exclusiveCheckout === true;
+      if (existing.cleanup === "done" && existing.phase === "intended") {
+        existing.cleanup = "none";
+        existing.cleanupReason = null;
+      }
+      existing.updatedAt = now;
+    }
+    return existing;
+  }
   const checkout = requestCheckoutIdentity(request);
   if (checkout === undefined) {
     throw new ArgosV2Error(
@@ -93,16 +116,18 @@ export function recordWorkerAttemptIntent(
     projectRoot: request.projectRoot,
     projectMatchedRoot: request.projectMatchedRoot,
     checkout: copyCheckoutIdentity(checkout),
+    ...(admission === undefined ? {} : { generation: admission.generation }),
     workerWriteMode: request.workerWriteMode,
     exclusiveCheckout:
+      admission?.exclusiveCheckout === true ||
       request.exclusiveCheckout === true ||
       (request.exclusiveCheckout === undefined && request.workerWriteMode !== "read-only"),
-    checkoutHeld: false,
+    checkoutHeld: admission?.checkoutHeld === true,
     name: request.name,
     labels,
     phase: "intended",
     crossed: false,
-    routingDigest: null,
+    routingDigest: admission?.routingDigest ?? null,
     handle: null,
     failure: null,
     retryEligible: false,

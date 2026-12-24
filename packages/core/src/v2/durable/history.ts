@@ -292,6 +292,17 @@ export function validateHistoryEntry(
   if (typeof reservationReleasedRaw !== "boolean") {
     invalid(`entries[${String(index)}].reservationReleased must be a boolean`);
   }
+  const workerReservedRaw = entry["workerReserved"];
+  let workerReserved: boolean | undefined;
+  if (workerReservedRaw !== undefined) {
+    if (typeof workerReservedRaw !== "boolean") {
+      invalid(`entries[${String(index)}].workerReserved must be a boolean`);
+    }
+    if (kind !== "agent") {
+      invalid(`entries[${String(index)}] non-agent entry must not carry a workerReserved flag`);
+    }
+    workerReserved = workerReservedRaw;
+  }
   const branchCountRaw = entry["branchCount"] ?? null;
   const concurrencyRaw = entry["concurrency"] ?? null;
   if (branchCountRaw !== null) requireNumber(branchCountRaw, `entries[${String(index)}].branchCount`, 0);
@@ -458,6 +469,7 @@ export function validateHistoryEntry(
     ...(workerWriteMode === undefined ? {} : { workerWriteMode }),
     exclusiveCheckout: exclusiveCheckoutRaw,
     reservationReleased: reservationReleasedRaw,
+    ...(workerReserved === undefined ? {} : { workerReserved }),
     branchCount: branchCountRaw as number | null,
     concurrency: concurrencyRaw as number | null,
     gateId,
@@ -567,6 +579,11 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     }
     checkout = identity;
   }
+  const generationRaw = raw["generation"];
+  let generation: number | undefined;
+  if (generationRaw !== undefined) {
+    generation = requireNumber(generationRaw, `${label}.generation`, 1);
+  }
   const workerWriteMode = raw["workerWriteMode"];
   if (!isAgentWriteMode(workerWriteMode)) {
     invalid(`${label}.workerWriteMode is invalid`);
@@ -624,6 +641,7 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     projectRoot,
     projectMatchedRoot,
     ...(checkout === undefined ? {} : { checkout }),
+    ...(generation === undefined ? {} : { generation }),
     workerWriteMode,
     exclusiveCheckout: exclusiveCheckoutRaw,
     checkoutHeld: checkoutHeldRaw,

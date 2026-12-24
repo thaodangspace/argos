@@ -1,0 +1,1330 @@
+/**
+ * Phase 4 durable checkout queue tests (process-free).
+ *
+ * Exercises W02, W05, W06 and W07 with an independent in-process launch/stop ledger and named
+ * wait barriers: queued revocation, alias exclusivity, reader batches before queued writers and
+ * late readers, distinct checkout overlap, restart ticket order, queue-head cancellation, run
+ * deadline expiry and capacity saturation. Waiting requests must consume neither attempts nor
+ * worker slots. No real process, Git, socket, network, home or external executor is used.
+ */
+
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+
+import { V2_PROPOSED_LIMITS } from "../../src/v2/limits.js";
+import { PINNED_COMPILER_VERSION, PINNED_SDK_VERSION } from "../../src/v2/evaluator/compiler.js";
+import { createArtifactEnvelope } from "../../src/v2/evaluator/artifact.js";
+import { V2Host, type V2Clock, type V2HostOptions } from "../../src/v2/durable/host.js";
+import type {
+  V2EvaluateRequest,
+  V2EvaluateResult,
+  V2WorkflowEvaluator,
+} from "../../src/v2/durable/root.js";
+import type {
+  ReplayConsumedEntry,
+  ReplayOutcome,
+} from "../../src/v2/evaluator/bridge.js";
+import {
+  CHECKOUT_IDENTITY_VERSION,
+  type CheckoutIdentitySnapshot,
+  type CheckoutResolver,
+} from "../../src/v2/platform/checkout.js";
+import { checkoutLeaseMatchesAttempt } from "../../src/v2/durable/parallel.js";
+import type {
+  WorkerAttemptAdapter,
+  WorkerAttemptIdentity,
+  WorkerAttemptOutcome,
+  WorkerHandle,
+} from "../../src/v2/adapters/port.js";
+import type { WorkerWriteMode } from "../../src/v2/policy.js";
+import type {
+  V2CheckoutLease,
+  V2HistoryDocumentValue,
+  V2WorkerAttemptState,
+} from "../../src/v2/durable/documents.js";
+
+const NOW = 1_700_000_000_000;
+const SOURCE = "export default {};\n";
+const INPUT_SCHEMA = { kind: "object" as const, shape: { mode: { kind: "string" as const } } };
+const OUTPUT_SCHEMA = { kind: "string" as const };
+const BRANCH_SCHEMA = { kind: "string" as const };
+const VERSIONS = {
+  sdk: PINNED_SDK_VERSION,
+  compiler: PINNED_COMPILER_VERSION,
+  runtime: process.version,
+};
+
+const tempDirs: string[] = [];
+const openHosts = new Set<V2Host>();
+
+afterEach(async () => {
+  for (const host of [...openHosts]) {
+    openHosts.delete(host);
+    try {
+      await host.close();
+    } catch {
+      // Best effort cleanup after a failed assertion.
+    }
+  }
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempBase(): string {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "argos-v2-queue-")));
+  tempDirs.push(base);
+  chmodSync(base, 0o700);
+  return base;
+}
+
+function makeDir(path: string): string {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  chmodSync(path, 0o700);
+  return path;
+}
+
+function gitIdentity(projectRoot: string, key: string): CheckoutIdentitySnapshot {
+  return {
+    version: CHECKOUT_IDENTITY_VERSION,
+    kind: "git-worktree",
+    key,
+    projectId: `1:${String(projectRoot.length)}`,
+    rootId: "2:2",
+    gitDir: `${key}/.git`,
+    gitDirId: "3:3",
+  };
+}
+
+function resolverFor(map: ReadonlyMap<string, string>): CheckoutResolver {
+  return (projectRoot) => {
+    const key = map.get(projectRoot);
+    if (key !== undefined) return { ok: true, identity: gitIdentity(projectRoot, key) };
+    return { ok: true, identity: gitIdentity(projectRoot, projectRoot) };
+  };
+}
+
+interface Fixture {
+  readonly base: string;
+  readonly home: string;
+  readonly projectA: string;
+  readonly projectB: string;
+  readonly projectC: string;
+}
+
+function makeFixture(
+  write: WorkerWriteMode = "shared-checkout",
+  limits: Partial<typeof V2_PROPOSED_LIMITS> = {},
+): Fixture {
+  const base = makeTempBase();
+  const home = makeDir(join(base, "home"));
+  const projectA = makeDir(join(base, "project-a"));
+  const projectB = makeDir(join(base, "project-b"));
+  const projectC = makeDir(join(base, "project-c"));
+  const fixture: Fixture = { base, home, projectA, projectB, projectC };
+  writePolicy(fixture, write, limits);
+  return fixture;
+}
+
+function writePolicy(
+  fixture: Fixture,
+  write: WorkerWriteMode = "shared-checkout",
+  limits: Partial<typeof V2_PROPOSED_LIMITS> = {},
+): void {
+  const policy = {
+    version: 1,
+    allowedProjectRoots: [fixture.base],
+    roles: { worker: { executor: "hc", target: "hc/claude" } },
+    workers: { trust: "trusted", write },
+    approvals: { mode: "voluntary" },
+    limits: { ...V2_PROPOSED_LIMITS, ...limits },
+  };
+  const path = join(fixture.home, "policy.json");
+  writeFileSync(path, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+function artifactProvider() {
+  return async () =>
+    createArtifactEnvelope({
+      source: SOURCE,
+      compiled: '"use strict";exports.default={};',
+      inputSchema: INPUT_SCHEMA,
+      versions: VERSIONS,
+    });
+}
+
+function traceOf(entry: V2EvaluateRequest["history"][number]): ReplayConsumedEntry {
+  return {
+    key: entry.key,
+    branchPath: entry.branchPath,
+    ordinal: entry.ordinal,
+    kind: entry.kind,
+    args: JSON.parse(entry.argCanonical) as ReplayConsumedEntry["args"],
+    schema:
+      entry.schemaCanonical === null
+        ? null
+        : (JSON.parse(entry.schemaCanonical) as ReplayConsumedEntry["schema"]),
+  };
+}
+
+function evaluateResult(request: V2EvaluateRequest, outcome: ReplayOutcome): V2EvaluateResult {
+  return {
+    ok: true,
+    invocationId: request.invocationId,
+    runId: request.runId,
+    runtimeVersion: VERSIONS.runtime,
+    outcome,
+  };
+}
+
+interface BranchSpec {
+  readonly prompt: string;
+  readonly write?: WorkerWriteMode;
+}
+
+function parallelBranchEvaluator(specs: readonly BranchSpec[]): V2WorkflowEvaluator {
+  return async (request) => {
+    const container = request.history.find((entry) => entry.kind === "parallel");
+    if (container === undefined) {
+      return evaluateResult(request, {
+        kind: "blocked",
+        consumed: [],
+        pendingKeys: [],
+        commands: [
+          {
+            kind: "parallel",
+            branchPath: "",
+            ordinal: 0,
+            args: {
+              items: specs.map((spec) => spec.prompt),
+              concurrency: Math.min(specs.length, 3),
+            } as never,
+            schema: null,
+          },
+        ],
+      });
+    }
+    const traces = request.history.map(traceOf);
+    const branches = specs.map((_, index) =>
+      request.history.find(
+        (entry) => entry.branchPath === `0.${String(index)}` && entry.ordinal === 0,
+      ),
+    );
+    const pendingKeys = request.history
+      .filter((entry) => entry.kind === "agent" && entry.status === "pending")
+      .map((entry) => entry.key);
+    const commands: Extract<ReplayOutcome, { kind: "blocked" }>["commands"] = [];
+    for (let index = 0; index < specs.length; index += 1) {
+      if (branches[index] !== undefined) continue;
+      const spec = specs[index] as BranchSpec;
+      commands.push({
+        kind: "agent",
+        branchPath: `0.${String(index)}`,
+        ordinal: 0,
+        args: {
+          role: "worker",
+          prompt: spec.prompt,
+          ...(spec.write === undefined ? {} : { write: spec.write }),
+        } as never,
+        schema: BRANCH_SCHEMA as never,
+      });
+    }
+    const allPresent = branches.every((entry) => entry !== undefined);
+    if (!allPresent || pendingKeys.length > 0) {
+      return evaluateResult(request, {
+        kind: "blocked",
+        consumed: traces,
+        pendingKeys,
+        commands,
+      });
+    }
+    return evaluateResult(request, {
+      kind: "complete",
+      consumed: traces,
+      result: { rows: branches.map((entry) => entry?.result ?? null) },
+    });
+  };
+}
+
+/** Evaluation driven by the frozen run input `mode`: reader, writer or two-branch writers. */
+function queueEvaluator(): V2WorkflowEvaluator {
+  const branches = parallelBranchEvaluator([
+    { prompt: "Write 0", write: "shared-checkout" },
+    { prompt: "Write 1", write: "shared-checkout" },
+  ]);
+  const readerBranches = parallelBranchEvaluator([
+    { prompt: "Read 0", write: "read-only" },
+    { prompt: "Read 1", write: "read-only" },
+  ]);
+  return async (request) => {
+    const raw = request.input as { readonly mode?: unknown };
+    const mode = typeof raw?.mode === "string" ? raw.mode : "read-only";
+    if (mode === "branch-writers") return await branches(request);
+    if (mode === "branch-readers") return await readerBranches(request);
+    const writeShared = mode === "shared-checkout";
+    const entry = request.history.find(
+      (candidate) => candidate.kind === "agent" && candidate.branchPath === "" && candidate.ordinal === 0,
+    );
+    if (entry === undefined) {
+      return evaluateResult(request, {
+        kind: "blocked",
+        consumed: [],
+        pendingKeys: [],
+        commands: [
+          {
+            kind: "agent",
+            branchPath: "",
+            ordinal: 0,
+            args: {
+              role: "worker",
+              prompt: writeShared ? "Write" : "Read",
+              ...(writeShared ? { write: "shared-checkout" } : {}),
+            } as never,
+            schema: OUTPUT_SCHEMA as never,
+          },
+        ],
+      });
+    }
+    const trace = traceOf(entry);
+    if (entry.status === "pending") {
+      return evaluateResult(request, {
+        kind: "blocked",
+        consumed: [trace],
+        pendingKeys: [entry.key],
+        commands: [],
+      });
+    }
+    if (entry.status === "failed") {
+      return evaluateResult(request, {
+        kind: "operation_failure",
+        consumed: [trace],
+        failure: entry.failure ?? { code: "operation_failed", message: "failed" },
+      });
+    }
+    return evaluateResult(request, { kind: "complete", consumed: [trace], result: entry.result });
+  };
+}
+
+/**
+ * Independent in-process launch/stop ledger. A launch records one identity and stays running
+ * until the test explicitly finishes that launch id; terminal result/cleanup only occur after.
+ */
+function createLedgerAdapter(options: {
+  readonly enforcesReadOnly: boolean;
+  readonly accessModes?: readonly WorkerWriteMode[];
+  readonly resultFor?: (request: WorkerAttemptIdentity) => WorkerAttemptOutcome;
+}) {
+  const launches: WorkerAttemptIdentity[] = [];
+  const handles = new Map<string, string>();
+  const running = new Map<string, string>();
+  const events: Array<{ readonly kind: "launch" | "stop"; readonly launchId: string; readonly address: string }> = [];
+  let sequence = 0;
+  let maxActive = 0;
+  const accessModes = options.accessModes ?? ["read-only", "shared-checkout"];
+  const stop = (launchId: string): void => {
+    const address = running.get(launchId);
+    if (address === undefined) return;
+    running.delete(launchId);
+    events.push({ kind: "stop", launchId, address });
+  };
+  const adapter: WorkerAttemptAdapter = {
+    executor: "hc",
+    routingIdentity: "b".repeat(64),
+    capabilities: {
+      executor: "hc",
+      identity: "labels",
+      adoption: "verified-unique",
+      status: "poll",
+      result: "structured-json",
+      cleanup: "kill-then-remove",
+      metering: "none",
+      accessModes,
+      enforcesReadOnly: options.enforcesReadOnly,
+      enforcesWorktreeIsolation: false,
+    },
+    async adopt() {
+      return { status: "absent" };
+    },
+    async launch(request) {
+      launches.push(request);
+      sequence += 1;
+      const address = `queue-term-${String(sequence)}`;
+      handles.set(request.launchId, address);
+      running.set(request.launchId, address);
+      events.push({ kind: "launch", launchId: request.launchId, address });
+      if (running.size > maxActive) maxActive = running.size;
+      const handle: WorkerHandle = {
+        address,
+        name: request.name,
+        target: request.target,
+        projectRoot: request.projectRoot,
+      };
+      return { status: "launched", handle };
+    },
+    async status(_request, handle) {
+      if ([...running.values()].includes(handle.address)) return { status: "running" };
+      return {
+        status: "terminal",
+        exitCode: 0,
+        signal: null,
+        reason: null,
+        protocolState: null,
+        ok: true,
+      };
+    },
+    async result(request) {
+      return options.resultFor?.(request) ?? { status: "settled", value: "ok" };
+    },
+    async cleanup(_request, handle) {
+      for (const [launchId, address] of [...running]) {
+        if (address === handle.address) stop(launchId);
+      }
+      return { status: "cleaned" };
+    },
+  };
+  return {
+    adapter,
+    launches,
+    events,
+    handles,
+    running,
+    launchIds: () => launches.map((launch) => launch.launchId),
+    activeCount: () => running.size,
+    maxActive: () => maxActive,
+    finish: stop,
+  };
+}
+
+function openFixtureHost(
+  fixture: Fixture,
+  options: {
+    readonly adapter: WorkerAttemptAdapter;
+    readonly resolver: CheckoutResolver;
+    readonly clock?: V2Clock;
+    readonly evaluator?: V2WorkflowEvaluator;
+    readonly storage?: V2HostOptions["storage"];
+  },
+): Promise<V2Host> {
+  return V2Host.open({
+    home: fixture.home,
+    clock: options.clock ?? { now: () => NOW },
+    authenticate: () => undefined,
+    artifactProvider: artifactProvider(),
+    adapters: { hc: options.adapter },
+    workflowEvaluator: options.evaluator ?? queueEvaluator(),
+    workerPollMs: 1,
+    checkoutResolver: options.resolver,
+    ...(options.storage === undefined ? {} : { storage: options.storage }),
+  }).then((host) => {
+    openHosts.add(host);
+    return host;
+  });
+}
+
+interface StoredDocView {
+  readonly kind: string;
+  readonly key?: string;
+  readonly value: Record<string, unknown>;
+}
+
+async function legacyHistoryStorage(
+  fixture: Fixture,
+  tamper: (doc: StoredDocView) => Record<string, unknown> | undefined,
+): Promise<V2HostOptions["storage"]> {
+  const base = await openNodeSqliteStorage(join(fixture.home, "argos.sqlite"));
+  return new Proxy(base, {
+    get(target, property) {
+      if (property === "document") {
+        return async (id: unknown, at: unknown, context: unknown) => {
+          const stored = await (target.document as (...args: unknown[]) => Promise<any>)(
+            id,
+            at,
+            context,
+          );
+          if (stored === undefined) return undefined;
+          const record = stored.record as { readonly kind: string; readonly key?: string };
+          const value = JSON.parse(JSON.stringify(stored.value)) as Record<string, unknown>;
+          const changed = tamper({
+            kind: record.kind,
+            ...(record.key === undefined ? {} : { key: record.key }),
+            value,
+          });
+          return changed === undefined ? stored : { ...stored, value: changed };
+        };
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === "function"
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  }) as unknown as V2HostOptions["storage"];
+}
+
+async function closeFixtureHost(host: V2Host): Promise<void> {
+  if (!openHosts.delete(host)) return;
+  await host.close();
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  label: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await sleep(2);
+  }
+}
+
+async function waitTerminal(host: V2Host, runId: string) {
+  let found: NonNullable<Awaited<ReturnType<V2Host["getRunState"]>>> | undefined;
+  await waitFor(async () => {
+    const state = await host.getRunState(runId);
+    if (
+      state !== undefined &&
+      (state.status === "completed" ||
+        state.status === "failed" ||
+        state.status === "suspended" ||
+        state.status === "cancelled")
+    ) {
+      found = state;
+      return true;
+    }
+    return false;
+  }, "terminal run state");
+  return found as NonNullable<typeof found>;
+}
+
+function admitRequest(
+  fixture: Fixture,
+  requestId: string,
+  cwd: string,
+  mode: "read-only" | "shared-checkout" | "branch-writers" | "branch-readers" = "read-only",
+) {
+  return { requestId, source: SOURCE, cwd, input: { mode } };
+}
+
+async function waitingHistory(host: V2Host, runId: string): Promise<V2HistoryDocumentValue> {
+  const history = await host.getHistory(runId);
+  if (history === undefined) throw new Error("history missing");
+  return history;
+}
+
+function expectWaitingWithoutCapacity(history: V2HistoryDocumentValue): void {
+  expect(history.entries).toHaveLength(1);
+  expect(history.entries[0]?.kind).toBe("agent");
+  expect(history.entries[0]?.status).toBe("pending");
+  expect(history.entries[0]?.workerReserved).toBe(false);
+  expect(history.workerAttempts).toHaveLength(0);
+  expect(history.reservations.attempts).toBe(0);
+  expect(history.reservations.workers).toBe(0);
+  expect(history.reservations.activeWorkers).toBe(0);
+}
+
+function retryableReaderAdapterResult(projectRoot: string) {
+  return (request: WorkerAttemptIdentity): WorkerAttemptOutcome => {
+    if (
+      request.workerWriteMode === "read-only" &&
+      request.attempt === 1 &&
+      request.projectRoot === projectRoot
+    ) {
+      return {
+        status: "failed",
+        failure: { code: "operation_failed", message: "retryable reader failure" },
+        confirmed: true,
+        retryable: true,
+      };
+    }
+    return { status: "settled", value: "ok" };
+  };
+}
+
+async function startRetryBehindWriter() {
+  const fixture = makeFixture("shared-checkout", { maxWorkersPerHome: 2 });
+  const resolver = resolverFor(new Map());
+  const ledger = createLedgerAdapter({
+    enforcesReadOnly: true,
+    resultFor: retryableReaderAdapterResult(fixture.projectA),
+  });
+  const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+  const reader = await host.admit(
+    admitRequest(fixture, "retry-reader", fixture.projectA, "read-only"),
+  );
+  await waitFor(() => ledger.launches.length === 1, "retryable reader first launch");
+  expect(ledger.launches[0]?.workerWriteMode).toBe("read-only");
+  const writer = await host.admit(
+    admitRequest(fixture, "retry-writer", fixture.projectA, "shared-checkout"),
+  );
+  await waitFor(
+    async () => (await host.getHistory(writer.runId))?.entries.length === 1,
+    "older writer queued",
+  );
+  expectWaitingWithoutCapacity(await waitingHistory(host, writer.runId));
+  return { fixture, resolver, ledger, host, reader, writer };
+}
+
+async function failReaderAndWaitRetry(host: V2Host, ledger: ReturnType<typeof createLedgerAdapter>, readerRunId: string): Promise<V2HistoryDocumentValue> {
+  ledger.finish(ledger.launches[0]?.launchId as string);
+  await waitFor(async () => {
+    const history = await host.getHistory(readerRunId);
+    return (
+      history?.entries[0]?.attempt === 2 &&
+      history.workerAttempts.length === 1 &&
+      history.reservations.activeWorkers === 0
+    );
+  }, "retry queued without slot or attempt charge");
+  const waiting = await waitForRetryWaitingState(host, readerRunId);
+  return waiting;
+}
+
+async function waitForRetryWaitingState(host: V2Host, readerRunId: string): Promise<V2HistoryDocumentValue> {
+  const waiting = await waitingHistory(host, readerRunId);
+  expect(waiting.entries).toHaveLength(1);
+  expect(waiting.entries[0]).toMatchObject({
+    status: "pending",
+    attempt: 2,
+    attempts: 2,
+    workerReserved: false,
+    reservationReleased: true,
+  });
+  expect(waiting.entries[0]?.attemptFailures).toHaveLength(1);
+  expect(waiting.workerAttempts).toHaveLength(1);
+  expect(waiting.workerAttempts[0]).toMatchObject({
+    attempt: 1,
+    phase: "failed",
+    cleanup: "done",
+    retryEligible: true,
+  });
+  expect(waiting.reservations).toEqual({
+    operations: 1,
+    workers: 1,
+    attempts: 1,
+    activeWorkers: 0,
+  });
+  return waiting;
+}
+
+async function startCapacityBlocker(
+  fixture: Fixture,
+  host: V2Host,
+  ledger: ReturnType<typeof createLedgerAdapter>,
+) {
+  const blocker = await host.admit(
+    admitRequest(fixture, "retry-capacity-blocker", fixture.projectB, "read-only"),
+  );
+  await waitFor(() => ledger.launches.length === 3, "capacity blocker launch");
+  expect(ledger.launches[2]?.runId).toBe(blocker.runId);
+  expect(ledger.activeCount()).toBe(2);
+  return blocker;
+}
+
+describe("Phase 4 durable checkout queue", () => {
+  it("W02 denies a queued writer after revocation before launch and removes its waiting request", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const ledger = createLedgerAdapter({ enforcesReadOnly: false });
+    const resolver = resolverFor(new Map());
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      const first = await host.admit(admitRequest(fixture, "w02-first", fixture.projectA, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 1, "first writer launch");
+      const second = await host.admit(admitRequest(fixture, "w02-second", fixture.projectA, "shared-checkout"));
+      await waitFor(async () => {
+        const history = await host.getHistory(second.runId);
+        return history?.entries.length === 1;
+      }, "second writer waiting request");
+      expectWaitingWithoutCapacity(await waitingHistory(host, second.runId));
+      expect(ledger.launches).toHaveLength(1);
+
+      writePolicy(fixture, "read-only");
+      const suspended = await waitTerminal(host, second.runId);
+      expect(suspended.status).toBe("suspended");
+      expect(suspended.suspensionReason).toContain("policy_denied");
+      expect(ledger.launches).toHaveLength(1);
+      expect((await waitingHistory(host, second.runId)).workerAttempts).toHaveLength(0);
+
+      ledger.finish(ledger.launches[0]?.launchId as string);
+      expect((await waitTerminal(host, first.runId)).status).toBe("completed");
+      const reader = await host.admit(admitRequest(fixture, "w02-reader", fixture.projectA, "read-only"));
+      await waitFor(() => ledger.launches.length === 2, "reader launch after revoked ticket removal");
+      expect(ledger.launches[1]?.workerWriteMode).toBe("read-only");
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      expect((await waitTerminal(host, reader.runId)).status).toBe("completed");
+    } finally {
+      await closeFixtureHost(host);
+    }
+
+    // Requesting a writer under a read-only policy is denied before any queue/attempt/launch.
+    const readOnlyFixture = makeFixture("read-only");
+    const readOnlyLedger = createLedgerAdapter({ enforcesReadOnly: false });
+    const readOnlyHost = await openFixtureHost(readOnlyFixture, {
+      adapter: readOnlyLedger.adapter,
+      resolver: resolverFor(new Map()),
+    });
+    try {
+      const admitted = await readOnlyHost.admit(
+        admitRequest(readOnlyFixture, "w02-denied", readOnlyFixture.projectA, "shared-checkout"),
+      );
+      const failed = await waitTerminal(readOnlyHost, admitted.runId);
+      expect(failed.status).toBe("failed");
+      expect(failed.failure?.code).toBe("policy_denied");
+      expect(readOnlyLedger.launches).toEqual([]);
+      expect((await readOnlyHost.getHistory(admitted.runId))?.entries).toEqual([]);
+    } finally {
+      await closeFixtureHost(readOnlyHost);
+    }
+  });
+
+  it("W05 serializes writers through root, subdirectory and symlink aliases with one active owner", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const repo = makeDir(join(fixture.base, "repo"));
+    const sub = makeDir(join(repo, "sub"));
+    const alias = join(fixture.base, "alias");
+    symlinkSync(repo, alias, "dir");
+    const resolver = resolverFor(new Map([[repo, repo], [sub, repo], [alias, repo]]));
+    const ledger = createLedgerAdapter({ enforcesReadOnly: false });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      const rootRun = await host.admit(admitRequest(fixture, "w05-root", repo, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 1, "alias root writer launch");
+      const subRun = await host.admit(admitRequest(fixture, "w05-sub", sub, "shared-checkout"));
+      const aliasRun = await host.admit(admitRequest(fixture, "w05-alias", alias, "shared-checkout"));
+      await waitFor(async () => {
+        const subHistory = await host.getHistory(subRun.runId);
+        const aliasHistory = await host.getHistory(aliasRun.runId);
+        return subHistory?.entries.length === 1 && aliasHistory?.entries.length === 1;
+      }, "alias queued requests");
+      expectWaitingWithoutCapacity(await waitingHistory(host, subRun.runId));
+      expectWaitingWithoutCapacity(await waitingHistory(host, aliasRun.runId));
+      expect(ledger.launches).toHaveLength(1);
+      expect(ledger.maxActive()).toBe(1);
+
+      const runs = [rootRun, subRun, aliasRun];
+      for (let index = 0; index < runs.length; index += 1) {
+        const launchId = ledger.launches[index]?.launchId as string;
+        ledger.finish(launchId);
+        if (index < runs.length - 1) {
+          await waitFor(() => ledger.launches.length === index + 2, `alias writer ${String(index + 2)} launch`);
+        } else {
+          expect((await waitTerminal(host, runs[index]!.runId)).status).toBe("completed");
+        }
+      }
+      expect(ledger.launches).toHaveLength(3);
+      expect(ledger.maxActive()).toBe(1);
+      for (const run of runs) {
+        expect((await waitTerminal(host, run.runId)).status).toBe("completed");
+        expect((await waitingHistory(host, run.runId)).workerAttempts[0]?.checkout?.key).toBe(repo);
+      }
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("W06 runs readers together, then the queued writer before the late reader across runs", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const resolver = resolverFor(new Map());
+    const ledger = createLedgerAdapter({ enforcesReadOnly: true });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      const readerA = await host.admit(admitRequest(fixture, "w06-reader-a", fixture.projectA, "read-only"));
+      const readerB = await host.admit(admitRequest(fixture, "w06-reader-b", fixture.projectA, "read-only"));
+      await waitFor(() => ledger.launches.length === 2, "two overlapping reader launches");
+      expect(ledger.activeCount()).toBe(2);
+      expect(ledger.maxActive()).toBe(2);
+
+      const writer = await host.admit(admitRequest(fixture, "w06-writer", fixture.projectA, "shared-checkout"));
+      await waitFor(async () => (await host.getHistory(writer.runId))?.entries.length === 1, "queued writer request");
+      expectWaitingWithoutCapacity(await waitingHistory(host, writer.runId));
+      const lateReader = await host.admit(admitRequest(fixture, "w06-late-reader", fixture.projectA, "read-only"));
+      await waitFor(async () => (await host.getHistory(lateReader.runId))?.entries.length === 1, "late reader request");
+      expectWaitingWithoutCapacity(await waitingHistory(host, lateReader.runId));
+      expect(ledger.launches).toHaveLength(2);
+      expect(ledger.activeCount()).toBe(2);
+
+      ledger.finish(ledger.launches[0]?.launchId as string);
+      await waitFor(() => ledger.activeCount() === 1, "first reader stop");
+      await sleep(20);
+      expect(ledger.launches).toHaveLength(2);
+      expect(await host.getRunState(writer.runId)).toMatchObject({ status: "running" });
+      expect(await host.getRunState(lateReader.runId)).toMatchObject({ status: "running" });
+
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 3, "writer launch after reader batch");
+      expect(ledger.launches[2]?.workerWriteMode).toBe("shared-checkout");
+      expect(ledger.launches[2]?.runId).toBe(writer.runId);
+      expect(ledger.activeCount()).toBe(1);
+      await sleep(20);
+      expect(ledger.launches).toHaveLength(3);
+
+      ledger.finish(ledger.launches[2]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 4, "late reader launch after writer");
+      expect(ledger.launches[3]?.workerWriteMode).toBe("read-only");
+      expect(ledger.launches[3]?.runId).toBe(lateReader.runId);
+      ledger.finish(ledger.launches[3]?.launchId as string);
+      for (const run of [readerA, readerB, writer, lateReader]) {
+        expect((await waitTerminal(host, run.runId)).status).toBe("completed");
+      }
+      expect(ledger.maxActive()).toBe(2);
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("W06 executes a reader batch, queued writer and late reader in branch order", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const resolver = resolverFor(new Map());
+    const ledger = createLedgerAdapter({ enforcesReadOnly: true });
+    const host = await openFixtureHost(fixture, {
+      evaluator: parallelBranchEvaluator([
+        { prompt: "Read 0", write: "read-only" },
+        { prompt: "Read 1", write: "read-only" },
+        { prompt: "Write 2", write: "shared-checkout" },
+        { prompt: "Read 3", write: "read-only" },
+      ]),
+      adapter: ledger.adapter,
+      resolver,
+    });
+    try {
+      const admitted = await host.admit(admitRequest(fixture, "w06-branches", fixture.projectA, "read-only"));
+      await waitFor(() => ledger.launches.length === 2, "two overlapping branch readers");
+      expect(ledger.activeCount()).toBe(2);
+      expect(ledger.maxActive()).toBe(2);
+      const readerLaunchIds = ledger.launchIds();
+      ledger.finish(readerLaunchIds[0] as string);
+      ledger.finish(readerLaunchIds[1] as string);
+      await waitFor(() => ledger.launches.length === 3, "writer branch launch");
+      expect(ledger.launches[2]?.workerWriteMode).toBe("shared-checkout");
+      expect(ledger.activeCount()).toBe(1);
+      ledger.finish(ledger.launches[2]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 4, "late reader branch launch");
+      expect(ledger.launches[3]?.workerWriteMode).toBe("read-only");
+      ledger.finish(ledger.launches[3]?.launchId as string);
+      expect((await waitTerminal(host, admitted.runId)).status).toBe("completed");
+      expect(ledger.maxActive()).toBe(2);
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("W07 overlaps writers on distinct checkouts without blocking each other", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const linkedA = makeDir(join(fixture.base, "linked-a"));
+    const linkedB = makeDir(join(fixture.base, "linked-b"));
+    const resolver = resolverFor(new Map([[linkedA, linkedA], [linkedB, linkedB]]));
+    const ledger = createLedgerAdapter({ enforcesReadOnly: false });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      const runA = await host.admit(admitRequest(fixture, "w07-a", linkedA, "shared-checkout"));
+      const runB = await host.admit(admitRequest(fixture, "w07-b", linkedB, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 2, "distinct checkout writer overlap");
+      expect(ledger.activeCount()).toBe(2);
+      expect(new Set(ledger.launches.map((launch) => launch.projectRoot))).toEqual(
+        new Set([linkedA, linkedB]),
+      );
+      expect(
+        new Set(
+          ledger.launches.map((launch) =>
+            (launch as WorkerAttemptIdentity & { readonly checkout?: CheckoutIdentitySnapshot }).checkout?.key,
+          ),
+        ),
+      ).toEqual(
+        new Set([linkedA, linkedB]),
+      );
+      for (const launch of [...ledger.launches]) ledger.finish(launch.launchId);
+      expect((await waitTerminal(host, runA.runId)).status).toBe("completed");
+      expect((await waitTerminal(host, runB.runId)).status).toBe("completed");
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("preserves ticket order across restart so the queued writer precedes a late reader", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const resolver = resolverFor(new Map());
+    const ledger = createLedgerAdapter({ enforcesReadOnly: true });
+    const firstHost = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    const holder = await firstHost.admit(
+      admitRequest(fixture, "restart-holder", fixture.projectA, "shared-checkout"),
+    );
+    await waitFor(() => ledger.launches.length === 1, "restart holder launch");
+    const writer = await firstHost.admit(
+      admitRequest(fixture, "restart-writer", fixture.projectA, "shared-checkout"),
+    );
+    await waitFor(async () => (await firstHost.getHistory(writer.runId))?.entries.length === 1, "queued writer");
+    expectWaitingWithoutCapacity(await waitingHistory(firstHost, writer.runId));
+    const lateReader = await firstHost.admit(
+      admitRequest(fixture, "restart-late-reader", fixture.projectA, "read-only"),
+    );
+    await waitFor(async () => (await firstHost.getHistory(lateReader.runId))?.entries.length === 1, "late reader");
+    expectWaitingWithoutCapacity(await waitingHistory(firstHost, lateReader.runId));
+    await closeFixtureHost(firstHost);
+
+    const reopened = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      await waitFor(async () => (await reopened.getRunState(holder.runId))?.status === "running", "recovered holder running");
+      expectWaitingWithoutCapacity(await waitingHistory(reopened, writer.runId));
+      expectWaitingWithoutCapacity(await waitingHistory(reopened, lateReader.runId));
+      expect(ledger.launches).toHaveLength(1);
+      ledger.finish(ledger.launches[0]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 2, "writer launch after restart release");
+      expect(ledger.launches[1]?.runId).toBe(writer.runId);
+      expect(ledger.launches[1]?.workerWriteMode).toBe("shared-checkout");
+      await sleep(20);
+      expect(ledger.launches).toHaveLength(2);
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 3, "late reader launch after restart writer");
+      expect(ledger.launches[2]?.runId).toBe(lateReader.runId);
+      ledger.finish(ledger.launches[2]?.launchId as string);
+      for (const run of [holder, writer, lateReader]) {
+        expect((await waitTerminal(reopened, run.runId)).status).toBe("completed");
+      }
+    } finally {
+      await closeFixtureHost(reopened);
+    }
+  });
+
+  it("atomically removes a cancelled queue head and cancelled queued branches", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const resolver = resolverFor(new Map());
+    const ledger = createLedgerAdapter({ enforcesReadOnly: true });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      const holder = await host.admit(admitRequest(fixture, "cancel-holder", fixture.projectA, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 1, "cancellation holder launch");
+      const cancelled = await host.admit(admitRequest(fixture, "cancel-head", fixture.projectA, "shared-checkout"));
+      await waitFor(async () => (await host.getHistory(cancelled.runId))?.entries.length === 1, "cancel queue head request");
+      const successor = await host.admit(admitRequest(fixture, "cancel-successor", fixture.projectA, "shared-checkout"));
+      await waitFor(async () => (await host.getHistory(successor.runId))?.entries.length === 1, "successor request");
+      expectWaitingWithoutCapacity(await waitingHistory(host, cancelled.runId));
+      expectWaitingWithoutCapacity(await waitingHistory(host, successor.runId));
+
+      const cancelledResult = await host.cancel(cancelled.runId);
+      expect(cancelledResult.status).toBe("cancelled");
+      const cancelledHistory = await waitingHistory(host, cancelled.runId);
+      expect(cancelledHistory.workerAttempts).toHaveLength(0);
+      expect(cancelledHistory.entries[0]?.workerReserved).toBe(false);
+      ledger.finish(ledger.launches[0]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 2, "successor launch after cancelled head");
+      expect(ledger.launches[1]?.runId).toBe(successor.runId);
+      expect((await waitTerminal(host, holder.runId)).status).toBe("completed");
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      expect((await waitTerminal(host, successor.runId)).status).toBe("completed");
+      expect(ledger.launches).toHaveLength(2);
+
+      // Cancelling a run with two queued writer branches removes both tickets atomically.
+      const holder2 = await host.admit(admitRequest(fixture, "cancel-branch-holder", fixture.projectA, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 3, "second cancellation holder launch");
+      const branchRun = await host.admit(
+        admitRequest(fixture, "cancel-branches", fixture.projectA, "branch-readers"),
+      );
+      await waitFor(async () => {
+        const history = await host.getHistory(branchRun.runId);
+        return history?.entries.filter((entry) => entry.kind === "agent").length === 2;
+      }, "two queued branch requests");
+      const branchHistory = await waitingHistory(host, branchRun.runId);
+      expect(branchHistory.workerAttempts).toHaveLength(0);
+      expect(branchHistory.reservations.activeWorkers).toBe(0);
+      const branchCancel = await host.cancel(branchRun.runId);
+      expect(branchCancel.status).toBe("cancelled");
+      expect((await waitingHistory(host, branchRun.runId)).workerAttempts).toHaveLength(0);
+      const next = await host.admit(admitRequest(fixture, "cancel-next", fixture.projectA, "shared-checkout"));
+      await waitFor(async () => (await host.getHistory(next.runId))?.entries.length === 1, "next queued writer");
+      ledger.finish(ledger.launches[2]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 4, "next writer launch after cancelled branches");
+      expect(ledger.launches[3]?.runId).toBe(next.runId);
+      expect(ledger.launches.some((launch) => launch.runId === branchRun.runId)).toBe(false);
+      ledger.finish(ledger.launches[3]?.launchId as string);
+      expect((await waitTerminal(host, holder2.runId)).status).toBe("completed");
+      expect((await waitTerminal(host, next.runId)).status).toBe("completed");
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("removes an expired queued waiter and wakes later work without launching it", async () => {
+    const fixture = makeFixture("shared-checkout", { runDeadlineMs: 60_000 });
+    let now = NOW;
+    const clock: V2Clock = { now: () => now };
+    const resolver = resolverFor(new Map());
+    const ledger = createLedgerAdapter({ enforcesReadOnly: false });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver, clock });
+    try {
+      const holder = await host.admit(admitRequest(fixture, "deadline-holder", fixture.projectA, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 1, "deadline holder launch");
+      writePolicy(fixture, "shared-checkout", { runDeadlineMs: 100 });
+      const expired = await host.admit(admitRequest(fixture, "deadline-expired", fixture.projectA, "shared-checkout"));
+      await waitFor(async () => (await host.getHistory(expired.runId))?.entries.length === 1, "expired queued request");
+      expectWaitingWithoutCapacity(await waitingHistory(host, expired.runId));
+      now += 200;
+      const failed = await waitTerminal(host, expired.runId);
+      expect(failed.status).toBe("failed");
+      expect(failed.failure?.code).toBe("run_deadline_exceeded");
+      expect(ledger.launches).toHaveLength(1);
+      expect((await waitingHistory(host, expired.runId)).workerAttempts).toHaveLength(0);
+      ledger.finish(ledger.launches[0]?.launchId as string);
+      expect((await waitTerminal(host, holder.runId)).status).toBe("completed");
+      writePolicy(fixture, "shared-checkout", { runDeadlineMs: 60_000 });
+      const next = await host.admit(admitRequest(fixture, "deadline-next", fixture.projectA, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 2, "next launch after expired waiter");
+      expect(ledger.launches[1]?.runId).toBe(next.runId);
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      expect((await waitTerminal(host, next.runId)).status).toBe("completed");
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("saturates home capacity without charging waiting slots and wakes the oldest request", async () => {
+    const fixture = makeFixture("shared-checkout", { maxWorkersPerHome: 2 });
+    const resolver = resolverFor(new Map());
+    const ledger = createLedgerAdapter({ enforcesReadOnly: false });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      const holderA = await host.admit(admitRequest(fixture, "cap-holder-a", fixture.projectA, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 1, "capacity holder A launch");
+      const queuedA = await host.admit(admitRequest(fixture, "cap-queued-a", fixture.projectA, "shared-checkout"));
+      await waitFor(async () => (await host.getHistory(queuedA.runId))?.entries.length === 1, "queued A request");
+      expectWaitingWithoutCapacity(await waitingHistory(host, queuedA.runId));
+      const activeB = await host.admit(admitRequest(fixture, "cap-active-b", fixture.projectB, "shared-checkout"));
+      await waitFor(() => ledger.launches.length === 2, "second checkout active launch");
+      expect(ledger.activeCount()).toBe(2);
+
+      const over = await host.admit(admitRequest(fixture, "cap-over-c", fixture.projectC, "shared-checkout"));
+      const failed = await waitTerminal(host, over.runId);
+      expect(failed.status).toBe("failed");
+      expect(failed.failure?.code).toBe("home_worker_limit");
+      expect(ledger.launches).toHaveLength(2);
+      expect((await waitingHistory(host, over.runId)).workerAttempts).toHaveLength(0);
+      expectWaitingWithoutCapacity(await waitingHistory(host, queuedA.runId));
+
+      ledger.finish(ledger.launches[0]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 3, "queued request wake on released capacity");
+      expect(ledger.launches[2]?.runId).toBe(queuedA.runId);
+      expect(ledger.activeCount()).toBe(2);
+      for (const launch of [...ledger.launches.slice(1)]) ledger.finish(launch.launchId);
+      expect((await waitTerminal(host, holderA.runId)).status).toBe("completed");
+      expect((await waitTerminal(host, queuedA.runId)).status).toBe("completed");
+      expect((await waitTerminal(host, activeB.runId)).status).toBe("completed");
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("regression: retry waits with no slot or extra attempt behind an older writer under saturated capacity", async () => {
+    const { fixture, ledger, host, reader, writer } = await startRetryBehindWriter();
+    try {
+      const waiting = await failReaderAndWaitRetry(host, ledger, reader.runId);
+      expect(waiting).toEqual(await waitForRetryWaitingState(host, reader.runId));
+      await waitFor(() => ledger.launches.length === 2, "older writer proceeds");
+      expect(ledger.launches[1]?.runId).toBe(writer.runId);
+      expect(ledger.launches[1]?.workerWriteMode).toBe("shared-checkout");
+      const blocker = await startCapacityBlocker(fixture, host, ledger);
+      await sleep(20);
+      expect(ledger.launches).toHaveLength(3);
+      expect((await waitForRetryWaitingState(host, reader.runId)).reservations.activeWorkers).toBe(0);
+
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      expect((await waitTerminal(host, writer.runId)).status).toBe("completed");
+      await waitFor(() => ledger.launches.length === 4, "retry admits after writer release");
+      expect(ledger.launches[3]?.runId).toBe(reader.runId);
+      expect(ledger.launches[3]?.attempt).toBe(2);
+      expect(ledger.launches[3]?.workerWriteMode).toBe("read-only");
+      expect(ledger.activeCount()).toBe(2);
+      await sleep(20);
+      expect(ledger.launches.filter((launch) => launch.runId === reader.runId)).toHaveLength(2);
+      const admitted = await waitingHistory(host, reader.runId);
+      expect(admitted.workerAttempts.map((attempt) => attempt.attempt)).toEqual([1, 2]);
+      expect(admitted.workerAttempts[1]?.generation).toBeGreaterThan(
+        admitted.workerAttempts[0]?.generation ?? 0,
+      );
+      expect(admitted.reservations).toEqual({
+        operations: 1,
+        workers: 1,
+        attempts: 2,
+        activeWorkers: 1,
+      });
+      ledger.finish(ledger.launches[3]?.launchId as string);
+      ledger.finish(ledger.launches[2]?.launchId as string);
+      expect((await waitTerminal(host, reader.runId)).status).toBe("completed");
+      expect((await waitTerminal(host, blocker.runId)).status).toBe("completed");
+      const finalHistory = await waitingHistory(host, reader.runId);
+      expect(finalHistory.reservations).toEqual({
+        operations: 1,
+        workers: 1,
+        attempts: 2,
+        activeWorkers: 0,
+      });
+      expect(finalHistory.workerAttempts.map((attempt) => attempt.attempt)).toEqual([1, 2]);
+      expect(
+        ledger.launches.filter((launch) => launch.runId === reader.runId),
+      ).toHaveLength(2);
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("regression: retry waiting state survives restart and still admits the retry exactly once", async () => {
+    const { fixture, resolver, ledger, host, reader, writer } = await startRetryBehindWriter();
+    try {
+      await failReaderAndWaitRetry(host, ledger, reader.runId);
+      await waitFor(() => ledger.launches.length === 2, "older writer active before restart");
+      expect(ledger.launches[1]?.runId).toBe(writer.runId);
+      const blocker = await startCapacityBlocker(fixture, host, ledger);
+      await waitForRetryWaitingState(host, reader.runId);
+      await closeFixtureHost(host);
+
+      const reopened = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+      try {
+        await waitFor(
+          async () => (await reopened.getRunState(writer.runId))?.status === "running",
+          "writer running after restart",
+        );
+        await waitForRetryWaitingState(reopened, reader.runId);
+        expect(ledger.launches).toHaveLength(3);
+        expect(ledger.activeCount()).toBe(2);
+
+        ledger.finish(ledger.launches[1]?.launchId as string);
+        await waitFor(() => ledger.launches.length === 4, "retry launch after restart release");
+        expect(ledger.launches[3]?.runId).toBe(reader.runId);
+        expect(ledger.launches[3]?.attempt).toBe(2);
+        await sleep(20);
+        expect(ledger.launches.filter((launch) => launch.runId === reader.runId)).toHaveLength(2);
+        ledger.finish(ledger.launches[3]?.launchId as string);
+        ledger.finish(ledger.launches[2]?.launchId as string);
+        expect((await waitTerminal(reopened, reader.runId)).status).toBe("completed");
+        expect((await waitTerminal(reopened, blocker.runId)).status).toBe("completed");
+        const finalHistory = await waitingHistory(reopened, reader.runId);
+        expect(finalHistory.workerAttempts.map((attempt) => attempt.attempt)).toEqual([1, 2]);
+        expect(finalHistory.reservations).toEqual({
+          operations: 1,
+          workers: 1,
+          attempts: 2,
+          activeWorkers: 0,
+        });
+      } finally {
+        await closeFixtureHost(reopened);
+      }
+    } finally {
+      await closeFixtureHost(host).catch(() => undefined);
+    }
+  });
+
+  it("regression: cancelling a waiting retry removes its ticket without charging a second attempt", async () => {
+    const { fixture, ledger, host, reader, writer } = await startRetryBehindWriter();
+    try {
+      await failReaderAndWaitRetry(host, ledger, reader.runId);
+      await waitFor(() => ledger.launches.length === 2, "older writer active before cancellation");
+      expect(ledger.launches[1]?.runId).toBe(writer.runId);
+      await startCapacityBlocker(fixture, host, ledger);
+      await waitForRetryWaitingState(host, reader.runId);
+
+      const cancelled = await host.cancel(reader.runId);
+      expect(cancelled.status).toBe("cancelled");
+      const cancelledHistory = await waitingHistory(host, reader.runId);
+      expect(cancelledHistory.status).toBe("cancelled");
+      expect(cancelledHistory.workerAttempts).toHaveLength(1);
+      expect(cancelledHistory.workerAttempts[0]?.attempt).toBe(1);
+      expect(cancelledHistory.reservations).toEqual({
+        operations: 1,
+        workers: 1,
+        attempts: 1,
+        activeWorkers: 0,
+      });
+      expect(ledger.launches.filter((launch) => launch.runId === reader.runId)).toHaveLength(1);
+
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      expect((await waitTerminal(host, writer.runId)).status).toBe("completed");
+      const successor = await host.admit(
+        admitRequest(fixture, "retry-cancel-successor", fixture.projectC, "shared-checkout"),
+      );
+      await waitFor(() => ledger.launches.length === 4, "successor launch after cancelled retry");
+      expect(ledger.launches[3]?.runId).toBe(successor.runId);
+      expect(ledger.launches.some((launch) => launch.runId === reader.runId && launch.attempt === 2)).toBe(
+        false,
+      );
+      ledger.finish(ledger.launches[3]?.launchId as string);
+      ledger.finish(ledger.launches[2]?.launchId as string);
+      expect((await waitTerminal(host, successor.runId)).status).toBe("completed");
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+  it("regression: legacy history without a frozen entry write mode retries as a reader", async () => {
+    const { fixture, resolver, ledger, host, reader, writer } = await startRetryBehindWriter();
+    try {
+      await failReaderAndWaitRetry(host, ledger, reader.runId);
+      await waitFor(() => ledger.launches.length === 2, "older writer active before legacy reopen");
+      expect(ledger.launches[1]?.runId).toBe(writer.runId);
+      await closeFixtureHost(host);
+      const storage = await legacyHistoryStorage(fixture, (doc) => {
+        if (doc.kind !== "argos.v2.history") return undefined;
+        const entries = doc.value["entries"];
+        if (!Array.isArray(entries)) return undefined;
+        for (const entry of entries) {
+          if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+          const record = entry as Record<string, unknown>;
+          if (record["kind"] === "agent" && record["workerWriteMode"] === "read-only") {
+            delete record["workerWriteMode"];
+          }
+        }
+        return doc.value;
+      });
+      const reopened = await openFixtureHost(fixture, {
+        adapter: ledger.adapter,
+        resolver,
+        storage,
+      });
+      try {
+        await waitFor(
+          async () => (await reopened.getRunState(writer.runId))?.status === "running",
+          "writer running after legacy reopen",
+        );
+        const waiting = await waitForRetryWaitingState(reopened, reader.runId);
+        expect(waiting.entries[0]?.workerWriteMode).toBeUndefined();
+        ledger.finish(ledger.launches[1]?.launchId as string);
+        await waitFor(() => ledger.launches.length === 3, "legacy retry launch");
+        expect(ledger.launches[2]?.runId).toBe(reader.runId);
+        expect(ledger.launches[2]?.attempt).toBe(2);
+        expect(ledger.launches[2]?.workerWriteMode).toBe("read-only");
+        ledger.finish(ledger.launches[2]?.launchId as string);
+        expect((await waitTerminal(reopened, reader.runId)).status).toBe("completed");
+        const history = await waitingHistory(reopened, reader.runId);
+        expect(history.entries[0]?.workerWriteMode).toBeUndefined();
+        expect(history.workerAttempts.map((attempt) => attempt.workerWriteMode)).toEqual([
+          "read-only",
+          "read-only",
+        ]);
+        expect(history.workerAttempts.map((attempt) => attempt.attempt)).toEqual([1, 2]);
+        expect(history.reservations).toEqual({
+          operations: 1,
+          workers: 1,
+          attempts: 2,
+          activeWorkers: 0,
+        });
+      } finally {
+        await closeFixtureHost(reopened);
+      }
+    } finally {
+      await closeFixtureHost(host).catch(() => undefined);
+    }
+  });
+});
+
+// ------------------------------------------------------------------ queue lease fencing
+
+describe("Phase 4 checkout lease fence", () => {
+  function attempt(overrides: Partial<V2WorkerAttemptState> = {}): V2WorkerAttemptState {
+    return {
+      launchId: "run::0#1",
+      operationKey: "run::0",
+      invocationId: "inv",
+      branchPath: "",
+      ordinal: 0,
+      attempt: 1,
+      executor: "hc",
+      target: "hc/claude",
+      role: "worker",
+      projectRoot: "/tmp/project",
+      projectMatchedRoot: "/tmp",
+      checkout: {
+        version: CHECKOUT_IDENTITY_VERSION,
+        kind: "git-worktree",
+        key: "/tmp/project",
+        projectId: "1:1",
+        rootId: "2:2",
+        gitDir: "/tmp/project/.git",
+        gitDirId: "3:3",
+      },
+      generation: 2,
+      workerWriteMode: "shared-checkout",
+      exclusiveCheckout: true,
+      checkoutHeld: true,
+      name: "argos-0123456789abcdef",
+      labels: { "argos/v2/mode": "shared-checkout" },
+      phase: "intended",
+      crossed: false,
+      routingDigest: null,
+      handle: null,
+      failure: null,
+      retryEligible: false,
+      cleanup: "none",
+      cleanupReason: null,
+      startedAt: NOW,
+      updatedAt: NOW,
+      ...overrides,
+    };
+  }
+  function lease(overrides: Partial<V2CheckoutLease> = {}): V2CheckoutLease {
+    return {
+      checkoutKey: "/tmp/project",
+      runId: "run",
+      operationKey: "run::0",
+      branchPath: "",
+      ordinal: 0,
+      attempt: 1,
+      launchId: "run::0#1",
+      generation: 2,
+      mode: "shared-checkout",
+      exclusive: true,
+      route: null,
+      name: "argos-0123456789abcdef",
+      labels: { "argos/v2/mode": "shared-checkout" },
+      terminal: null,
+      ...overrides,
+    };
+  }
+
+  it("matches only the exact checkout, operation, attempt and generation fence", () => {
+    expect(checkoutLeaseMatchesAttempt(lease(), attempt())).toBe(true);
+    expect(checkoutLeaseMatchesAttempt(lease({ generation: 1 }), attempt())).toBe(false);
+    expect(
+      checkoutLeaseMatchesAttempt(
+        lease({ attempt: 2, launchId: "run::0#2" }),
+        attempt({ attempt: 2, launchId: "run::0#2" }),
+      ),
+    ).toBe(true);
+    expect(
+      checkoutLeaseMatchesAttempt(
+        lease({ attempt: 1 }),
+        attempt({ attempt: 2, launchId: "run::0#2" }),
+      ),
+    ).toBe(false);
+    expect(checkoutLeaseMatchesAttempt(lease({ operationKey: "run::1" }), attempt())).toBe(false);
+    expect(
+      checkoutLeaseMatchesAttempt(
+        lease(),
+        attempt({
+          projectRoot: "/tmp/other",
+          projectMatchedRoot: "/tmp",
+          checkout: {
+            version: CHECKOUT_IDENTITY_VERSION,
+            kind: "git-worktree",
+            key: "/tmp/other",
+            projectId: "4:4",
+            rootId: "5:5",
+            gitDir: "/tmp/other/.git",
+            gitDirId: "6:6",
+          },
+        }),
+      ),
+    ).toBe(false);
+  });
+});

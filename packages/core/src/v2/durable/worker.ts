@@ -66,6 +66,7 @@ import {
   homeWriterBarrierActive,
   releaseAttemptCheckout,
   releaseConfirmedAttemptResources,
+  updateCheckoutLeaseTerminal,
 } from "./parallel.js";
 import {
   copyCheckoutIdentity,
@@ -587,6 +588,7 @@ export async function commitWorkerAttemptAdopted(
         return;
       }
     }
+    await updateCheckoutLeaseTerminal(tx, attempt, handle);
     outcome = { kind: "stored", state: cloneAttemptState(attempt) };
   }, environment.context);
   return outcome ?? { kind: "skipped" };
