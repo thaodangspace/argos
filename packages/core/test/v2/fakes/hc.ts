@@ -126,11 +126,14 @@ export interface FakeHcOptions {
   readonly cleanupFailure?: FakeHcCleanupFailure;
   readonly labelScanFailure?: FakeHcScanFailure;
   readonly readComplete?: boolean;
+  /** Nonsecret route label/digest for route-bound attempt tests; defaults to statePath. */
+  readonly routingIdentity?: string;
   /** Optional barrier invoked after a launch is durably recorded/persisted (before any reply). */
   readonly onCreated?: (record: FakeHcLaunchRecord) => void | Promise<void>;
 }
 
 export interface FakeHc extends HcPort {
+  readonly routingIdentity: string;
   readonly launches: readonly FakeHcLaunchRecord[];
   readonly kills: readonly string[];
   readonly removes: readonly string[];
@@ -285,6 +288,10 @@ export function createFakeHcPort(options: FakeHcOptions = {}): FakeHc {
   const stateDir = options.statePath;
   const stateFile = stateDir === undefined ? undefined : join(stateDir, "fake-hc-state.json");
   const ledgerPath = options.ledgerPath ?? (stateDir === undefined ? undefined : join(stateDir, "fake-hc-launches.jsonl"));
+  const routeSeed = options.routingIdentity ?? stateDir ?? "argos-v2-fake-hc";
+  const routingIdentity = /^[0-9a-f]{64}$/u.test(routeSeed)
+    ? routeSeed
+    : createHash("sha256").update(`argos-v2-fake-hc:${routeSeed}`).digest("hex");
 
   const load = (): void => {
     if (loaded) return;
@@ -407,6 +414,7 @@ export function createFakeHcPort(options: FakeHcOptions = {}): FakeHc {
   };
 
   const fake: FakeHc = {
+    routingIdentity,
     launches,
     kills,
     removes,

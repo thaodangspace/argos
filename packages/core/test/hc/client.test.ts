@@ -692,6 +692,106 @@ describe("hc client over a real Unix socket", () => {
     expect(DEFAULT_MAX_LINE_BYTES).toBeGreaterThan(1_000_000);
   });
 
+  it("bounds complete responses in bytes before decode/parse for complete and fragmented oversized valid JSON", async () => {
+    const core = await startCore();
+    let mode: "complete" | "fragmented" = "complete";
+    core.handler = (request, socket) => {
+      const payload = { ...statusResult(99), version: "v".repeat(220) };
+      const line = `${JSON.stringify({ jsonrpc: "2.0", id: request.id, result: payload })}\n`;
+      if (mode === "complete") {
+        core.write(socket, line);
+        return;
+      }
+      // The first chunk stays below the bound and the newline arrives only with the rest.
+      core.write(socket, line.slice(0, 80));
+      setImmediate(() => core.write(socket, line.slice(80)));
+    };
+    const hc = client(core, { maxLineBytes: 256 });
+
+    const completeError = await rejection(hc.serverStatus());
+    expect(completeError).toBeInstanceOf(HcTransportError);
+    expect((completeError as HcTransportError).message).toContain("longer than");
+
+    mode = "fragmented";
+    const fragmentedError = await rejection(hc.serverStatus());
+    expect(fragmentedError).toBeInstanceOf(HcTransportError);
+    expect((fragmentedError as HcTransportError).message).toContain("longer than");
+  });
+
+  it("bounds each response line among multiple lines in one chunk before decode/parse", async () => {
+    const core = await startCore();
+    const held: TestRequest[] = [];
+    core.handler = (request, socket) => {
+      if (request.method !== "server.status") return;
+      held.push(request);
+      if (held.length < 2) return;
+      const first = held[0];
+      const second = held[1];
+      if (first === undefined || second === undefined) return;
+      const small = `${JSON.stringify({ jsonrpc: "2.0", id: first.id, result: statusResult(1) })}\n`;
+      const oversizedPayload = { ...statusResult(2), version: "w".repeat(220) };
+      const oversized = `${JSON.stringify({ jsonrpc: "2.0", id: second.id, result: oversizedPayload })}\n`;
+      core.write(socket, small + oversized);
+    };
+    const hc = client(core, { maxLineBytes: 256 });
+
+    const firstCall = hc.serverStatus();
+    const secondCall = rejection(hc.serverStatus());
+    await expect(firstCall).resolves.toMatchObject({ live: 1 });
+    const error = await secondCall;
+    expect(error).toBeInstanceOf(HcTransportError);
+    expect((error as HcTransportError).message).toContain("longer than");
+  });
+
+  it("accepts a line at the exact UTF-8 byte boundary across chunks and rejects one byte short", async () => {
+    const core = await startCore();
+    const version = "hc-é-😀";
+    core.handler = (request, socket) => {
+      const line = JSON.stringify({
+        jsonrpc: "2.0",
+        id: request.id,
+        result: helloResult(version),
+      });
+      const cut = line.indexOf("hc-") + 1;
+      core.write(socket, line.slice(0, cut));
+      setImmediate(() => core.write(socket, line.slice(cut) + "\n"));
+    };
+    const sample = JSON.stringify({ jsonrpc: "2.0", id: 1, result: helloResult(version) });
+    const exactBytes = Buffer.byteLength(sample, "utf8");
+    expect(exactBytes).toBeGreaterThan(sample.length);
+
+    const exact = client(core, { maxLineBytes: exactBytes });
+    await expect(exact.hello()).resolves.toMatchObject({ version });
+
+    const short = client(core, { maxLineBytes: exactBytes - 1 });
+    const error = await rejection(short.hello());
+    expect(error).toBeInstanceOf(HcTransportError);
+    expect((error as HcTransportError).message).toContain("longer than");
+  });
+
+  it("derives a nonsecret routing identity from the effective endpoint and session", () => {
+    const byEnv = createHcClient({
+      env: { HC_SOCKET: "/tmp/argos-hc-route.sock", HC_SESSION: "one", UNUSED: "x" },
+    });
+    clients.push(byEnv);
+    const byConfig = createHcClient({
+      env: { XDG_CONFIG_HOME: "/tmp/argos-hc-config" },
+      home: "/tmp/argos-home",
+      platform: "linux",
+      uid: 1000,
+      session: "one",
+      readConfig: () => 'socket = "/tmp/argos-hc-route.sock"\n',
+    });
+    clients.push(byConfig);
+    const otherSession = createHcClient({
+      env: { HC_SOCKET: "/tmp/argos-hc-route.sock", HC_SESSION: "two" },
+    });
+    clients.push(otherSession);
+    expect(byEnv.routingIdentity).toMatch(/^[0-9a-f]{64}$/u);
+    expect(byEnv.routingIdentity).toBe(byConfig.routingIdentity);
+    expect(byEnv.routingIdentity).not.toBe(otherSession.routingIdentity);
+  });
+
   it("refuses a response that is not JSON", async () => {
     const core = await startCore();
     core.handler = (request, socket) => {

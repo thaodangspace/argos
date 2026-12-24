@@ -1055,6 +1055,7 @@ describe("v2 Phase 10 fenced worker attempts", () => {
     expect(history?.status).toBe("cancelled");
     expect(history?.result).toBeNull();
     expect(attemptsOf(history)[0]).toMatchObject({ cleanup: "done", crossed: true });
+    expect(history?.unresolvedWorkers).toHaveLength(0);
     await closeHost(host);
   });
 
@@ -1092,5 +1093,340 @@ describe("v2 Phase 10 fenced worker attempts", () => {
     const unresolved = await host.getUnresolvedWorkers(admitted.runId);
     expect(unresolved).toHaveLength(1);
     await closeHost(host);
+  });
+
+  it("clears the current unresolved record after transient cleanup failure is reconciled across reopen without double release", async () => {
+    const fixture = makeFixture();
+    writePolicy(fixture, { limits: { maxWorkersPerHome: 1 } });
+    const stateDir = join(fixture.base, "cleanup-state");
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const fake1 = createFakeHcPort({
+      statePath: stateDir,
+      routingIdentity: "route-cleanup",
+      outcomes: ["running"],
+      cleanupFailure: "remove",
+    });
+    const host1 = await openHost(fixture, { adapter: { hc: hcAdapter(fake1) } });
+    const admitted = await host1.admit(request(fixture, "req-transient-cleanup"));
+    await flushUntil(() => fake1.launches.length === 1, "launch");
+    await host1.cancel(admitted.runId);
+    let history = await host1.getHistory(admitted.runId);
+    expect(attemptsOf(history)[0]).toMatchObject({ cleanup: "unresolved", crossed: true });
+    expect(history?.unresolvedWorkers).toHaveLength(1);
+    expect(await host1.getUnresolvedWorkers(admitted.runId)).toHaveLength(1);
+    expect(history?.reservations.activeWorkers).toBe(1);
+    await closeHost(host1);
+
+    const fake2 = createFakeHcPort({
+      statePath: stateDir,
+      routingIdentity: "route-cleanup",
+      outcomes: ["running"],
+      cleanupFailure: "none",
+    });
+    const host2 = await openHost(fixture, { adapter: { hc: hcAdapter(fake2) } });
+    history = await host2.getHistory(admitted.runId);
+    expect(attemptsOf(history)[0]).toMatchObject({ cleanup: "done", crossed: true, checkoutHeld: false });
+    expect(history?.unresolvedWorkers).toHaveLength(0);
+    expect(await host2.getUnresolvedWorkers(admitted.runId)).toHaveLength(0);
+    expect((await host2.getRunState(admitted.runId))?.status).toBe("cancelled");
+    expect(history?.entries[0]).toMatchObject({ reservationReleased: true });
+    expect(history?.reservations.activeWorkers).toBe(0);
+    expect(fake2.removes).toHaveLength(1);
+    await closeHost(host2);
+
+    const fake3 = createFakeHcPort({
+      statePath: stateDir,
+      routingIdentity: "route-cleanup",
+      outcomes: ["running"],
+      cleanupFailure: "none",
+    });
+    const host3 = await openHost(fixture, { adapter: { hc: hcAdapter(fake3) } });
+    await host3.recover();
+    history = await host3.getHistory(admitted.runId);
+    expect(attemptsOf(history)[0]).toMatchObject({ cleanup: "done", crossed: true, checkoutHeld: false });
+    expect(history?.unresolvedWorkers).toHaveLength(0);
+    expect(history?.reservations.activeWorkers).toBe(0);
+    expect(history?.entries[0]?.reservationReleased).toBe(true);
+    expect(fake3.kills).toHaveLength(0);
+    expect(fake3.removes).toHaveLength(0);
+    await closeHost(host3);
+  });
+
+  it("binds reopen adoption/poll/relaunch and destructive cleanup to the original verified route", async () => {
+    const fixture = makeFixture();
+    const routeADir = join(fixture.base, "route-a");
+    const routeBDir = join(fixture.base, "route-b");
+    mkdirSync(routeADir, { recursive: true, mode: 0o700 });
+    mkdirSync(routeBDir, { recursive: true, mode: 0o700 });
+    const routeAConfig = {
+      statePath: routeADir,
+      routingIdentity: "route-a",
+      templates: ["claude"],
+      successText: frame({ ...SUCCESS_JSON, summary: "route-a" }),
+    } as const;
+    const fakeA = createFakeHcPort({
+      ...routeAConfig,
+      launchBehaviour: "create-then-lost-reply",
+      labelScanFailure: "transport",
+    });
+    const hostA = await openHost(fixture, { adapter: { hc: hcAdapter(fakeA) } });
+    const admitted = await hostA.admit(request(fixture, "req-route-adoption"));
+    const suspended = await waitForState(hostA, admitted.runId, (value) => value.status === "suspended");
+    expect(suspended.suspensionReason).toContain("launch_uncertain");
+    let history = await hostA.getHistory(admitted.runId);
+    const originalAttempt = attemptsOf(history)[0];
+    if (originalAttempt === undefined) throw new Error("missing original route attempt");
+    expect(originalAttempt).toMatchObject({ crossed: true, handle: null, cleanup: "unresolved" });
+    expect(originalAttempt.routingDigest).toMatch(/^[0-9a-f]{64}$/u);
+    expect(history?.unresolvedWorkers).toHaveLength(1);
+    expect(history?.reservations.activeWorkers).toBe(1);
+    expect(fakeA.launches).toHaveLength(1);
+    expect(fakeA.terminals()).toHaveLength(1);
+    await closeHost(hostA);
+
+    // Route B has a distinct inventory but an identical-looking terminal at the same address.
+    const fakeB = createFakeHcPort({
+      statePath: routeBDir,
+      routingIdentity: "route-b",
+      templates: ["claude"],
+      successText: frame({ ...SUCCESS_JSON, summary: "route-b" }),
+    });
+    const seededB = fakeB.seedTerminal({
+      name: originalAttempt.name,
+      labels: originalAttempt.labels,
+      cwd: originalAttempt.projectRoot,
+      template: "claude",
+      argv: ["claude", "Plan login flow"],
+      state: "finished",
+      exitCode: 0,
+      reason: "exited",
+      text: frame({ ...SUCCESS_JSON, summary: "route-b" }),
+      readComplete: true,
+    });
+    let routeBCalls = 0;
+    const portB = {
+      ...fakeB,
+      async hello() {
+        routeBCalls += 1;
+        return await fakeB.hello();
+      },
+      async serverStatus() {
+        routeBCalls += 1;
+        return await fakeB.serverStatus();
+      },
+      async templatesList() {
+        routeBCalls += 1;
+        return await fakeB.templatesList();
+      },
+      async runTerminal(input: Parameters<typeof fakeB.runTerminal>[0]) {
+        routeBCalls += 1;
+        return await fakeB.runTerminal(input);
+      },
+      async getTerminal(address: string) {
+        routeBCalls += 1;
+        return await fakeB.getTerminal(address);
+      },
+      async listTerminals(options?: Parameters<typeof fakeB.listTerminals>[0]) {
+        routeBCalls += 1;
+        return await fakeB.listTerminals(options);
+      },
+      async sendText(input: Parameters<typeof fakeB.sendText>[0]) {
+        routeBCalls += 1;
+        return await fakeB.sendText(input);
+      },
+      async readTerminal(address: string, options?: Parameters<typeof fakeB.readTerminal>[1]) {
+        routeBCalls += 1;
+        return await fakeB.readTerminal(address, options);
+      },
+      async killTerminal(address: string) {
+        routeBCalls += 1;
+        return await fakeB.killTerminal(address);
+      },
+      async removeTerminal(address: string) {
+        routeBCalls += 1;
+        return await fakeB.removeTerminal(address);
+      },
+    };
+    const adapterB = createHcWorkerAdapter({ port: portB, templates: templates() });
+    expect(adapterB.routingIdentity).not.toBe(originalAttempt.routingDigest);
+    const hostB = await openHost(fixture, { adapter: { hc: adapterB } });
+    await hostB.resume(admitted.runId);
+    await flushUntil(async () => {
+      const state = await hostB.getRunState(admitted.runId);
+      return (
+        state?.status === "suspended" &&
+        (state.suspensionReason ?? "").includes("routing")
+      );
+    }, "changed route suspension");
+    const wrongRoute = await hostB.getRunState(admitted.runId);
+    expect(wrongRoute?.suspensionReason).toContain("launch_uncertain");
+    expect(routeBCalls).toBe(0);
+    expect(fakeB.launches).toHaveLength(0);
+    expect(fakeB.kills).toHaveLength(0);
+    expect(fakeB.removes).toHaveLength(0);
+    expect(fakeB.terminals().map((terminal) => terminal.address)).toEqual([seededB.address]);
+    history = await hostB.getHistory(admitted.runId);
+    expect(attemptsOf(history)[0]).toMatchObject({
+      crossed: true,
+      handle: null,
+      cleanup: "unresolved",
+      routingDigest: originalAttempt?.routingDigest,
+    });
+    expect(history?.unresolvedWorkers).toHaveLength(1);
+    expect(history?.unresolvedWorkers[0]?.reason).toContain("routing");
+    expect(history?.reservations.activeWorkers).toBe(1);
+    expect(history?.entries[0]).toMatchObject({ status: "pending", attempts: 1 });
+    await closeHost(hostB);
+
+    // Reopening the original route adopts the original terminal and completes with route A's result.
+    fakeA.labelScanFailure = "none";
+    const hostA2 = await openHost(fixture, { adapter: { hc: hcAdapter(fakeA) } });
+    await hostA2.resume(admitted.runId);
+    const completed = await waitForState(hostA2, admitted.runId, (value) => value.status === "completed");
+    expect((completed.result?.value as { plan?: { summary?: string } } | undefined)?.plan?.summary).toBe("route-a");
+    history = await hostA2.getHistory(admitted.runId);
+    expect(attemptsOf(history)[0]).toMatchObject({
+      crossed: true,
+      routingDigest: originalAttempt?.routingDigest,
+      cleanup: "done",
+      phase: "settled",
+    });
+    expect(history?.unresolvedWorkers).toHaveLength(0);
+    expect(history?.reservations.activeWorkers).toBe(0);
+    expect(fakeA.launches).toHaveLength(1);
+    expect(fakeB.launches).toHaveLength(0);
+    expect(fakeB.terminals().map((terminal) => terminal.address)).toEqual([seededB.address]);
+    expect(routeBCalls).toBe(0);
+    await closeHost(hostA2);
+
+    // Destructive cleanup also refuses a changed route and never kills/removes route B's terminal.
+    const fixture2 = makeFixture();
+    const cleanupA = join(fixture2.base, "cleanup-a");
+    const cleanupB = join(fixture2.base, "cleanup-b");
+    mkdirSync(cleanupA, { recursive: true, mode: 0o700 });
+    mkdirSync(cleanupB, { recursive: true, mode: 0o700 });
+    const fakeCleanupA = createFakeHcPort({
+      statePath: cleanupA,
+      routingIdentity: "route-cleanup-a",
+      templates: ["claude"],
+      outcomes: ["running"],
+      cleanupFailure: "remove",
+      successText: frame({ ...SUCCESS_JSON, summary: "route-a" }),
+    });
+    const cleanupHostA = await openHost(fixture2, { adapter: { hc: hcAdapter(fakeCleanupA) } });
+    const cancelledRun = await cleanupHostA.admit(request(fixture2, "req-route-cleanup"));
+    await flushUntil(() => fakeCleanupA.launches.length === 1, "route A launch");
+    await cleanupHostA.cancel(cancelledRun.runId);
+    history = await cleanupHostA.getHistory(cancelledRun.runId);
+    const cleanupAttempt = attemptsOf(history)[0];
+    if (cleanupAttempt === undefined) throw new Error("missing cleanup route attempt");
+    expect(cleanupAttempt).toMatchObject({ cleanup: "unresolved", crossed: true });
+    expect(cleanupAttempt.handle).not.toBeNull();
+    expect(history?.reservations.activeWorkers).toBe(1);
+    expect(history?.unresolvedWorkers).toHaveLength(1);
+    expect(fakeCleanupA.terminals()).toHaveLength(1);
+    await closeHost(cleanupHostA);
+
+    const fakeCleanupB = createFakeHcPort({
+      statePath: cleanupB,
+      routingIdentity: "route-cleanup-b",
+      templates: ["claude"],
+      successText: frame({ ...SUCCESS_JSON, summary: "route-b" }),
+    });
+    const seededCleanupB = fakeCleanupB.seedTerminal({
+      name: cleanupAttempt.name,
+      labels: cleanupAttempt.labels,
+      cwd: cleanupAttempt.projectRoot,
+      template: "claude",
+      argv: ["claude", "Plan login flow"],
+      state: "finished",
+      exitCode: 0,
+      reason: "exited",
+      text: frame({ ...SUCCESS_JSON, summary: "route-b" }),
+      readComplete: true,
+    });
+    expect(seededCleanupB.address).toBe(cleanupAttempt.handle?.address);
+    let cleanupBCalls = 0;
+    const cleanupPortB = {
+      ...fakeCleanupB,
+      async hello() {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.hello();
+      },
+      async serverStatus() {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.serverStatus();
+      },
+      async templatesList() {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.templatesList();
+      },
+      async runTerminal(input: Parameters<typeof fakeCleanupB.runTerminal>[0]) {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.runTerminal(input);
+      },
+      async getTerminal(address: string) {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.getTerminal(address);
+      },
+      async listTerminals(options?: Parameters<typeof fakeCleanupB.listTerminals>[0]) {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.listTerminals(options);
+      },
+      async sendText(input: Parameters<typeof fakeCleanupB.sendText>[0]) {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.sendText(input);
+      },
+      async readTerminal(address: string, options?: Parameters<typeof fakeCleanupB.readTerminal>[1]) {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.readTerminal(address, options);
+      },
+      async killTerminal(address: string) {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.killTerminal(address);
+      },
+      async removeTerminal(address: string) {
+        cleanupBCalls += 1;
+        return await fakeCleanupB.removeTerminal(address);
+      },
+    };
+    const cleanupAdapterB = createHcWorkerAdapter({
+      port: cleanupPortB,
+      templates: templates(),
+    });
+    const cleanupHostB = await openHost(fixture2, { adapter: { hc: cleanupAdapterB } });
+    await cleanupHostB.recover();
+    expect(cleanupBCalls).toBe(0);
+    expect(fakeCleanupB.kills).toHaveLength(0);
+    expect(fakeCleanupB.removes).toHaveLength(0);
+    expect(fakeCleanupB.terminals().map((terminal) => terminal.address)).toEqual([seededCleanupB.address]);
+    history = await cleanupHostB.getHistory(cancelledRun.runId);
+    expect(attemptsOf(history)[0]).toMatchObject({
+      cleanup: "unresolved",
+      routingDigest: cleanupAttempt.routingDigest,
+    });
+    expect(history?.unresolvedWorkers).toHaveLength(1);
+    expect(history?.unresolvedWorkers[0]?.reason).toContain("routing");
+    expect(history?.reservations.activeWorkers).toBe(1);
+    await closeHost(cleanupHostB);
+
+    const fakeCleanupA2 = createFakeHcPort({
+      statePath: cleanupA,
+      routingIdentity: "route-cleanup-a",
+      templates: ["claude"],
+      outcomes: ["running"],
+      cleanupFailure: "none",
+      successText: frame({ ...SUCCESS_JSON, summary: "route-a" }),
+    });
+    const cleanupHostA2 = await openHost(fixture2, { adapter: { hc: hcAdapter(fakeCleanupA2) } });
+    history = await cleanupHostA2.getHistory(cancelledRun.runId);
+    expect(attemptsOf(history)[0]).toMatchObject({ cleanup: "done", crossed: true, checkoutHeld: false });
+    expect(history?.unresolvedWorkers).toHaveLength(0);
+    expect(history?.reservations.activeWorkers).toBe(0);
+    expect(history?.entries[0]?.reservationReleased).toBe(true);
+    expect(fakeCleanupA2.terminals()).toHaveLength(0);
+    expect(fakeCleanupA2.removes).toEqual([cleanupAttempt.handle?.address]);
+    expect(fakeCleanupB.terminals().map((terminal) => terminal.address)).toEqual([seededCleanupB.address]);
+    await closeHost(cleanupHostA2);
   });
 });

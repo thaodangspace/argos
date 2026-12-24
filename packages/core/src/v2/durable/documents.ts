@@ -320,6 +320,8 @@ export type V2WorkerAttemptState = {
   phase: V2WorkerAttemptPhase;
   /** False proves the launch call was never issued; true means it may have crossed transport. */
   crossed: boolean;
+  /** Nonsecret digest of the verified transport route bound when the launch crossed; null = legacy/unissued. */
+  routingDigest: string | null;
   handle: WorkerHandle | null;
   failure: Failure | null;
   retryEligible: boolean;
@@ -465,6 +467,7 @@ function cloneWorkerAttempt(attempt: V2WorkerAttemptState): V2WorkerAttemptState
     labels,
     phase: attempt.phase,
     crossed: attempt.crossed,
+    routingDigest: attempt.routingDigest ?? null,
     handle: cloneWorkerHandle(attempt.handle),
     failure: cloneFailure(attempt.failure),
     retryEligible: attempt.retryEligible,

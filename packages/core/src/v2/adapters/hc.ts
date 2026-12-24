@@ -82,6 +82,14 @@ export interface HcWorkerAdapterOptions {
   readonly templates?: readonly HcTemplate[];
   /** Bound on history lines requested from `terminal.read`; default 0 (screen window). */
   readonly readLines?: number;
+  /** Explicit nonsecret route digest override; defaults to the port's `routingIdentity`. */
+  readonly routingIdentity?: string;
+}
+
+const ROUTING_IDENTITY_PATTERN = /^[0-9a-f]{64}$/u;
+
+function normalizeRoutingIdentity(value: unknown): string | null {
+  return typeof value === "string" && ROUTING_IDENTITY_PATTERN.test(value) ? value : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -290,6 +298,9 @@ function outcomeFailure(
 export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAttemptAdapter {
   const { port } = options;
   const capabilities = HC_WORKER_CAPABILITIES;
+  const routingIdentity = normalizeRoutingIdentity(
+    options.routingIdentity ?? port.routingIdentity,
+  );
   const readLines = options.readLines ?? HC_WORKER_READ_LINES;
   let catalog: HcCatalog | undefined = options.catalog;
   const templateCommands = new Map<string, string>();
@@ -436,6 +447,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
   const adapter: WorkerAttemptAdapter = {
     executor: "hc",
     capabilities,
+    ...(routingIdentity === null ? {} : { routingIdentity }),
 
     async adopt(request: WorkerAttemptIdentity): Promise<WorkerAdoptionResult> {
       const invalid = validateFrozenLaunch(request, capabilities);
@@ -586,7 +598,13 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
               retryable: false,
             };
           }
-          if (kind.kind === "not_found" || kind.kind === "machine_unknown") {
+          if (kind.kind === "machine_unknown") {
+            return {
+              status: "uncertain",
+              reason: "hc machine is unknown; launch outcome cannot be verified",
+            };
+          }
+          if (kind.kind === "not_found") {
             return {
               status: "failed",
               failure: { code: "operation_failed", message: "hc worker target or terminal was not found" },
@@ -717,8 +735,11 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
           return { status: "unresolved", reason: "hc cleanup could not inspect the terminal" };
         }
         const kind = hcKindErrorOf(error);
-        if (kind !== undefined && (kind.kind === "not_found" || kind.kind === "machine_unknown")) {
+        if (kind !== undefined && kind.kind === "not_found") {
           return { status: "absent" };
+        }
+        if (kind !== undefined && kind.kind === "machine_unknown") {
+          return { status: "unresolved", reason: "hc machine is unknown; terminal absence is not proved" };
         }
         return { status: "unresolved", reason: "hc cleanup inspection was refused" };
       }

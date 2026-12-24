@@ -276,6 +276,54 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
     const missingCleanup = await adapter4.cleanup(request, { ...launched4.handle, address: "t999999" });
     expect(missingCleanup).toMatchObject({ status: "absent" });
   });
+
+  it("treats an unknown machine as unresolved for cleanup and launch instead of confirmed absence/failure", async () => {
+    const request = frozenIdentity();
+    const base = createFakeHcPort({ templates: [{ name: "claude", description: "", command: "claude", error: null }] });
+    const machineUnknown = Object.assign(new Error("machine unknown"), {
+      name: "HcKindError",
+      kind: "machine_unknown",
+      method: "terminal.get",
+    });
+    const inspectPort = {
+      ...base,
+      async getTerminal() {
+        throw machineUnknown;
+      },
+    };
+    const inspectAdapter = createHcWorkerAdapter({
+      port: inspectPort,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const cleanup = await inspectAdapter.cleanup(request, {
+      address: "t1",
+      name: request.name,
+      target: "hc/claude",
+      projectRoot: PROJECT,
+    });
+    expect(cleanup).toMatchObject({ status: "unresolved" });
+    expect(String((cleanup as { reason?: string }).reason)).toContain("machine is unknown");
+    expect(base.kills).toHaveLength(0);
+    expect(base.removes).toHaveLength(0);
+
+    const launchPort = {
+      ...base,
+      async runTerminal() {
+        throw Object.assign(new Error("machine unknown"), {
+          name: "HcKindError",
+          kind: "machine_unknown",
+          method: "terminal.run",
+        });
+      },
+    };
+    const launchAdapter = createHcWorkerAdapter({
+      port: launchPort,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const launched = await prepareAndLaunch(launchAdapter, request);
+    expect(launched).toMatchObject({ status: "uncertain" });
+    expect(base.launches).toHaveLength(0);
+  });
 });
 
 describe("v2 Phase 10 hc adoption and protocol/exit/result validation", () => {

@@ -223,6 +223,7 @@ function makeFixture(): Fixture {
       "      successText: encodeFramedStructuredResult(JSON.stringify({ summary: config.resultSentinel })),",
       "    });",
       "    const port = {",
+      "      routingIdentity: fake.routingIdentity,",
       "      hello: () => fake.hello(),",
       "      serverStatus: () => fake.serverStatus(),",
       "      templatesList: () => fake.templatesList(),",

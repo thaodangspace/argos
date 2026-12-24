@@ -186,6 +186,11 @@ export type WorkerCleanupResult =
 export interface WorkerAttemptAdapter {
   readonly executor: PolicyExecutorId | string;
   readonly capabilities: WorkerAdapterCapabilities;
+  /**
+   * Nonsecret digest of the verified transport route this adapter is bound to. Absent means the
+   * route is unverified: new launches must not cross and live attempts fail closed.
+   */
+  readonly routingIdentity?: string;
   /** Optional compatibility check against the frozen artifact versions; false suspends. */
   isCompatible?(versions: ArtifactVersions): boolean;
   /**

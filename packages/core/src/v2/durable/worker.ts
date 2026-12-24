@@ -39,6 +39,7 @@ import type {
 } from "../adapters/port.js";
 import { isRecoverableOperationFailure } from "../adapters/port.js";
 import {
+  clearUnresolvedWorker,
   copyWorkerHandle,
   findWorkerAttempt,
   markWorkerAttemptIssued,
@@ -120,6 +121,31 @@ function isSignalAborted(signal: AbortSignal | undefined): boolean {
 function boundedReason(reason: string, fallback: string): string {
   const clean = reason.replaceAll("\0", " ").slice(0, 500);
   return clean.length === 0 ? fallback : clean;
+}
+
+const ROUTING_DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
+
+function adapterRoutingDigest(adapter: WorkerAttemptAdapter): string | null {
+  const value = adapter.routingIdentity;
+  return typeof value === "string" && ROUTING_DIGEST_PATTERN.test(value) ? value : null;
+}
+
+/**
+ * Refuse adoption, polling, relaunch and destructive cleanup when the current adapter cannot
+ * prove it is bound to the persisted original route. Missing legacy identities fail closed too.
+ */
+function routeRejection(adapter: WorkerAttemptAdapter, storedDigest: string | null): string | null {
+  const currentDigest = adapterRoutingDigest(adapter);
+  if (storedDigest === null) {
+    return "worker attempt has no persisted verified routing identity; the live route is unverified";
+  }
+  if (currentDigest === null) {
+    return "worker adapter routing identity is missing or unverified";
+  }
+  if (currentDigest !== storedDigest) {
+    return "worker adapter routing identity changed; refusing the unverified route";
+  }
+  return null;
 }
 
 function cloneAttemptState(state: V2WorkerAttemptState): V2WorkerAttemptState {
@@ -284,6 +310,7 @@ export async function commitWorkerAttemptCrossed(
   request: WorkerAttemptIdentity,
   effectiveLimits: V2PolicyLimits,
   exclusiveCheckout: boolean,
+  routingDigest: string | null,
 ): Promise<
   | { readonly kind: "authorized"; readonly state: V2WorkerAttemptState }
   | { readonly kind: "aborted" }
@@ -345,6 +372,20 @@ export async function commitWorkerAttemptCrossed(
       };
       return;
     }
+    if (
+      routingDigest === null ||
+      !ROUTING_DIGEST_PATTERN.test(routingDigest) ||
+      (attempt.routingDigest !== null && attempt.routingDigest !== routingDigest)
+    ) {
+      outcome = {
+        kind: "fatal",
+        failure: failure(
+          "invalid_run_state",
+          "worker routing identity is missing, unverified or changed before launch crossing",
+        ),
+      };
+      return;
+    }
     if (request.attempt > effectiveLimits.maxAttemptsPerCall) {
       outcome = {
         kind: "fatal",
@@ -374,14 +415,17 @@ export async function commitWorkerAttemptCrossed(
     }
     const priorPhase = attempt.phase;
     const priorCrossed = attempt.crossed;
+    const priorRoutingDigest = attempt.routingDigest;
     const priorWriteMode = attempt.workerWriteMode;
     const priorUpdatedAt = attempt.updatedAt;
     attempt.workerWriteMode = request.workerWriteMode;
+    attempt.routingDigest = routingDigest;
     markWorkerAttemptIssued(history, request.launchId, now);
     const capacityError = checkCapacity(history, limits, false);
     if (capacityError !== null) {
       attempt.phase = priorPhase;
       attempt.crossed = priorCrossed;
+      attempt.routingDigest = priorRoutingDigest;
       attempt.workerWriteMode = priorWriteMode;
       attempt.updatedAt = priorUpdatedAt;
       outcome = { kind: "fatal", failure: failure(capacityError.code, capacityError.message) };
@@ -391,6 +435,7 @@ export async function commitWorkerAttemptCrossed(
     if (!acquired) {
       attempt.phase = priorPhase;
       attempt.crossed = priorCrossed;
+      attempt.routingDigest = priorRoutingDigest;
       attempt.workerWriteMode = priorWriteMode;
       attempt.updatedAt = priorUpdatedAt;
       outcome = { kind: "blocked" };
@@ -519,6 +564,18 @@ export async function reconcileWorkerCleanup(
 ): Promise<ReconcileWorkerCleanupResult> {
   const { environment, runId } = input;
   const result = { cleaned: 0, unresolved: 0, skipped: 0 };
+  const markUnresolved = async (launchId: string, reason: string): Promise<void> => {
+    const cleanReason = boundedReason(reason, "worker cleanup is unresolved");
+    await environment.harness.commit(async (tx: Tx) => {
+      const { history } = await loadRunHistory(tx, runId);
+      const state = findWorkerAttempt(history, launchId);
+      if (state === undefined) return;
+      state.cleanup = "unresolved";
+      state.cleanupReason = cleanReason;
+      state.updatedAt = environment.now();
+      recordUnresolvedWorker(history, state, cleanReason, environment.now());
+    }, environment.context);
+  };
   let snapshot:
     | {
         readonly run: RunDocumentValue;
@@ -555,6 +612,7 @@ export async function reconcileWorkerCleanup(
           state.cleanup = "done";
           state.cleanupReason = null;
           state.updatedAt = environment.now();
+          clearUnresolvedWorker(history, attempt.launchId);
           await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
           const limits = limitsOfRun(run);
           if (limits !== null) {
@@ -571,6 +629,16 @@ export async function reconcileWorkerCleanup(
     const adapter = input.adapterFor(attempt.executor);
     if (adapter === undefined) {
       result.skipped += 1;
+      continue;
+    }
+    const routeIssue = routeRejection(adapter, attempt.routingDigest);
+    if (routeIssue !== null) {
+      const routeHandled = await input.withLaunchFence(runId, async () => {
+        await markUnresolved(attempt.launchId, routeIssue);
+        return "unresolved" as const;
+      });
+      if (routeHandled === "unresolved") result.unresolved += 1;
+      else result.skipped += 1;
       continue;
     }
     const request = input.requestFor(snapshot.run, snapshot.history, attempt);
@@ -615,6 +683,7 @@ export async function reconcileWorkerCleanup(
             state.cleanup = "done";
             state.cleanupReason = null;
             state.updatedAt = environment.now();
+            clearUnresolvedWorker(history, attempt.launchId);
             await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
             const limits = limitsOfRun(run);
             if (limits !== null && checkCapacity(history, limits, true) !== null) return;
@@ -652,10 +721,12 @@ export async function reconcileWorkerCleanup(
           state.cleanup = "done";
           state.cleanupReason = null;
           state.phase = state.phase === "adopted" ? "abandoned" : state.phase;
+          clearUnresolvedWorker(history, attempt.launchId);
           await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
         } else if (cleanup.status === "absent") {
           state.cleanup = "done";
           state.cleanupReason = null;
+          clearUnresolvedWorker(history, attempt.launchId);
           await releaseConfirmedAttemptResources(tx, history, attempt.launchId, state.updatedAt);
         } else {
           state.cleanup = "unresolved";
@@ -796,6 +867,8 @@ export async function driveWorkerAttempt(
   let handle: WorkerHandle | null = state.handle;
 
   if (handle === null && (state.crossed || state.phase === "issued")) {
+    const routeIssue = routeRejection(adapter, state.routingDigest);
+    if (routeIssue !== null) return suspensionOf(routeIssue, "launch_uncertain");
     const adoption = await safeAdopt();
     if (adoption.status === "found") {
       handle = adoption.handle;
@@ -914,6 +987,16 @@ export async function driveWorkerAttempt(
           failure: failure("invalid_run_state", "worker adapter capability check failed"),
         };
       }
+      const routingDigest = adapterRoutingDigest(adapter);
+      if (routingDigest === null) {
+        return {
+          kind: "suspend",
+          suspension: {
+            reason: "launch_uncertain: worker routing identity is unavailable; launch was not issued",
+            code: "launch_uncertain",
+          },
+        };
+      }
       const exclusiveCheckout =
         request.exclusiveCheckout === true ||
         request.workerWriteMode !== "read-only" ||
@@ -924,6 +1007,7 @@ export async function driveWorkerAttempt(
         request,
         effectiveLimits,
         exclusiveCheckout,
+        routingDigest,
       );
       if (crossed.kind !== "authorized") {
         if (crossed.kind === "blocked") return { kind: "blocked" };
@@ -1018,6 +1102,8 @@ export async function driveWorkerAttempt(
         );
       }
       // Unconfirmed launch failure: treat exactly like a lost reply.
+      const routeIssue = routeRejection(adapter, state.routingDigest);
+      if (routeIssue !== null) return suspensionOf(routeIssue, "launch_uncertain");
       const adoption = await safeAdopt();
       if (adoption.status === "found") {
         const stored = await commitWorkerAttemptAdopted(environment, runId, request.launchId, adoption.handle);
@@ -1036,6 +1122,8 @@ export async function driveWorkerAttempt(
       return suspensionOf(adoption.reason, "launch_uncertain");
     }
     // Uncertain launch reply: require a unique verified match or a proved absence.
+    const routeIssue = routeRejection(adapter, state.routingDigest);
+    if (routeIssue !== null) return suspensionOf(routeIssue, "launch_uncertain");
     const adoption = await safeAdopt();
     if (adoption.status === "found") {
       const stored = await commitWorkerAttemptAdopted(environment, runId, request.launchId, adoption.handle);
@@ -1061,6 +1149,8 @@ export async function driveWorkerAttempt(
   // Poll protocol/exit status before any result read.
   for (;;) {
     if (signal?.aborted === true) return { kind: "aborted" };
+    const routeIssue = routeRejection(adapter, state.routingDigest);
+    if (routeIssue !== null) return suspensionOf(routeIssue, "launch_uncertain");
     const runStatus = await input.checkRunStatus();
     if (runStatus !== "active") return { kind: "aborted" };
     const now = environment.now();
@@ -1134,6 +1224,8 @@ export async function driveWorkerAttempt(
         },
       };
     }
+    const resultRouteIssue = routeRejection(adapter, state.routingDigest);
+    if (resultRouteIssue !== null) return suspensionOf(resultRouteIssue, "launch_uncertain");
     const resultDeadlineAt = Math.min(request.deadlineAt, attemptDeadlineAt);
     const outcomeCall = await awaitBounded(
       adapter.result(request, handle),

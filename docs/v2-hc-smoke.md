@@ -151,12 +151,19 @@ The test's `finally` block (and each cleanup step) handles only resources it cre
   therefore clears the screen and emits a framed result whose byte count and SHA-256 are verified
   independently; an earlier discarded prefix, truncation, second block or surrounding prose is
   refused as `invalid_output` and is never truncated to a valid value. `lines` bounds lines, not
-  per-line bytes; the production client's response line cap remains 8 MiB.
+  per-line bytes; the production client's 8 MiB response-line cap is enforced on each complete
+  response's raw UTF-8 bytes before decoding/parsing, regardless of newline chunk boundaries
+  (and while buffering an incomplete line), with exact-boundary responses accepted.
 - **Remote reconciliation limits.** A lost launch reply is reconciled only by the frozen labels
   (`argos/v2/launch`, run, operation digest, attempt, executor, target digest, project digest,
-  mode) and verified unique terminal identity. Zero matches prove absence before a new launch;
-  two matches, an unreadable scan or an unverifiable identity suspend as `launch_uncertain` and
-  never blind-relaunch. Real hc reports a resolved `sh -c <template command>` argv and the template
+  mode) and verified unique terminal identity. The nonsecret digest of the effective endpoint and
+  session is persisted before launch crossing; adoption, polling, relaunch and destructive
+  cleanup refuse a changed or missing route on restart and preserve reservations for
+  reconciliation on the original route. Zero matches on the verified original route prove
+  absence before a new launch; two matches, an unreadable scan or an unverifiable identity
+  suspend as `launch_uncertain` and never blind-relaunch, and an unknown machine stays
+  unresolved. Confirmed cleanup clears only the current unresolved record and keeps attempt
+  history. Real hc reports a resolved `sh -c <template command>` argv and the template
   name in `terminal.template`; the adapter requires that command to equal the trusted template
   command from `templates.list` (or, for the deterministic test port only, the template form when
   the trusted command is exactly the template name) and verifies template, name, labels, cwd and

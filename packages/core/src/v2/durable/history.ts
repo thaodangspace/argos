@@ -545,6 +545,14 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
   }
   const crossed = raw["crossed"];
   if (typeof crossed !== "boolean") invalid(`${label}.crossed must be a boolean`);
+  const routingDigestRaw = raw["routingDigest"] ?? null;
+  let routingDigest: string | null = null;
+  if (routingDigestRaw !== null) {
+    if (typeof routingDigestRaw !== "string" || !/^[0-9a-f]{64}$/u.test(routingDigestRaw)) {
+      invalid(`${label}.routingDigest is invalid`);
+    }
+    routingDigest = routingDigestRaw;
+  }
   const handle = validateWorkerHandle(raw["handle"] ?? null, `${label}.handle`);
   const failureRaw = raw["failure"] ?? null;
   const failure = failureRaw === null ? null : validateFailure(failureRaw, `${label}.failure`);
@@ -579,6 +587,7 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     labels,
     phase: phase as V2WorkerAttemptPhase,
     crossed,
+    routingDigest,
     handle,
     failure,
     retryEligible,

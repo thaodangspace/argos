@@ -224,6 +224,12 @@ export interface HcKillResult {
 // ------------------------------------------------------------------ the port
 
 export interface HcPort {
+  /**
+   * Nonsecret digest of the effective endpoint/session this port is bound to. Absent means the
+   * transport route is unverified (deterministic test doubles or legacy ports) and live worker
+   * attempts must not cross or be reconciled without one.
+   */
+  readonly routingIdentity?: string;
   /** FR27/FR9: protocol generation, versions, methods, and features. */
   hello(): Promise<HcHello>;
   serverStatus(): Promise<HcServerStatus>;

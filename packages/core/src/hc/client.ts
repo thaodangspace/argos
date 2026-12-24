@@ -38,6 +38,7 @@
  * loop would turn a hard failure into a silent hang.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
@@ -239,6 +240,8 @@ export interface HcClient extends HcPort {
   readonly socket: string;
   readonly session: string;
   readonly endpoint: HcEndpoint;
+  /** Nonsecret digest binding durable worker attempts to this effective socket/session. */
+  readonly routingIdentity: string;
   /** End the socket and reject every pending call with `executor_unreachable`. Idempotent. */
   close(): Promise<void>;
 }
@@ -372,6 +375,9 @@ export function createHcClient(options: HcClientOptions = {}): HcClient {
   });
   const endpoint: HcEndpoint =
     options.socket === undefined ? resolved : { ...resolved, socket: options.socket, source: "option" };
+  const routingIdentity = createHash("sha256")
+    .update(JSON.stringify(["argos.hc.route.v1", endpoint.socket, endpoint.session]))
+    .digest("hex");
   const timeoutMs = options.timeoutMs ?? DEFAULT_HC_TIMEOUT_MS;
   const maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
   const connect = options.connect ?? ((socketPath: string) => createConnection(socketPath));
@@ -439,21 +445,29 @@ export function createHcClient(options: HcClientOptions = {}): HcClient {
     call.resolve(message["result"]);
   }
 
+  function refuseOversized(target: Socket): void {
+    failAll(transportError(`hc sent a response line longer than ${maxLineBytes} bytes`));
+    buffer = Buffer.alloc(0);
+    dropSocket(target);
+  }
+
   function onData(target: Socket, chunk: Buffer): void {
     if (target !== socket) return;
     buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
     for (;;) {
       const index = buffer.indexOf(0x0a);
       if (index < 0) break;
+      // Bound each complete response in raw bytes before decoding or parsing it.
+      if (index > maxLineBytes) {
+        refuseOversized(target);
+        return;
+      }
       const line = buffer.subarray(0, index);
       buffer = buffer.subarray(index + 1);
       handleLine(line);
+      if (socket !== target) return;
     }
-    if (buffer.length > maxLineBytes) {
-      failAll(transportError(`hc sent a response line longer than ${maxLineBytes} bytes`));
-      buffer = Buffer.alloc(0);
-      dropSocket(target);
-    }
+    if (buffer.length > maxLineBytes) refuseOversized(target);
   }
 
   function onClose(target: Socket): void {
@@ -567,6 +581,7 @@ export function createHcClient(options: HcClientOptions = {}): HcClient {
     socket: endpoint.socket,
     session: endpoint.session,
     endpoint,
+    routingIdentity,
 
     async hello(): Promise<HcHello> {
       // `generation` tells the core which protocol we speak; a mismatch is `unsupported_generation`

@@ -83,6 +83,7 @@ export function recordWorkerAttemptIntent(
     labels,
     phase: "intended",
     crossed: false,
+    routingDigest: null,
     handle: null,
     failure: null,
     retryEligible: false,
@@ -122,6 +123,7 @@ export function markWorkerAttemptUnissued(
   }
   attempt.crossed = false;
   attempt.phase = "intended";
+  attempt.routingDigest = null;
   attempt.handle = null;
   attempt.cleanup = "none";
   attempt.cleanupReason = null;
@@ -192,6 +194,20 @@ export function markWorkerAttemptCleanup(
     recordUnresolvedWorker(history, attempt, reason ?? "worker cleanup is unresolved", now);
   }
   return attempt;
+}
+
+/** Clear only the current unresolved record for one attempt once cleanup is confirmed. */
+export function clearUnresolvedWorker(
+  history: V2HistoryDocumentValue,
+  launchId: string,
+): boolean {
+  let removed = false;
+  for (let index = history.unresolvedWorkers.length - 1; index >= 0; index -= 1) {
+    if (history.unresolvedWorkers[index]?.launchId !== launchId) continue;
+    history.unresolvedWorkers.splice(index, 1);
+    removed = true;
+  }
+  return removed;
 }
 
 export function recordUnresolvedWorker(

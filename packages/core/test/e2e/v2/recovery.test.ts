@@ -197,6 +197,7 @@ function makeCrashFixture(): CrashFixture {
       "const barrier = config.barrier ?? 'none';",
       "function wrapPort(fake) {",
       "  return {",
+      "    routingIdentity: fake.routingIdentity,",
       "    hello: () => fake.hello(),",
       "    serverStatus: () => fake.serverStatus(),",
       "    templatesList: () => fake.templatesList(),",

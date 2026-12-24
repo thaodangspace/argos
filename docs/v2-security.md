@@ -67,8 +67,13 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   `ARGOS_PASEO_PASSWORD` and other secrets are stripped from detached daemon spawn.
 - **Unresolved workers.** A launch that may have crossed transport is adopted only by unique
   verified labels; ambiguity/unreadable scan suspends `launch_uncertain` and records an
-  unresolved worker separately. Cancellation never claims remote rollback; operator cleanup of
-  the named worker is explicit.
+  unresolved worker separately. Before crossing, the nonsecret digest of the verified effective
+  `hc` endpoint/session is persisted with the attempt; on restart adoption, polling, relaunch
+  and destructive cleanup fail closed on a changed or missing route (preserving reservations for
+  later reconciliation on the original route), an unknown machine is always unresolved, and
+  missing identity fails closed for unverified legacy live attempts. Confirmed cleanup clears
+  only that attempt's current unresolved record atomically while retaining the attempt history.
+  Cancellation never claims remote rollback; operator cleanup of the named worker is explicit.
 
 ## 3. Isolation, defensive validation and bounds
 
