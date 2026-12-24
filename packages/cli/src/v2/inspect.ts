@@ -127,6 +127,9 @@ export async function runStatusCommand(
       if (run.suspensionReason !== undefined && run.suspensionReason !== null) {
         io.stdout(`  suspended: ${run.suspensionReason}\n`);
       }
+      if (run.failure !== undefined && run.failure !== null) {
+        io.stdout(`  failure: ${run.failure.code}: ${run.failure.message}\n`);
+      }
       for (const operation of run.operations ?? []) {
         const target = operation.target === null ? "-" : operation.target;
         const failure = operation.failureCode === null ? "" : ` failure=${operation.failureCode}`;

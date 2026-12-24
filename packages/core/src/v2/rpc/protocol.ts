@@ -26,8 +26,10 @@ import {
   V2_CONTRACT_VERSION,
   V2_LIMITS,
   V2_PROTOCOL_MAJOR,
+  validateEventEnvelope,
   validateRpcRequestEnvelope,
   validateRpcResponseEnvelope,
+  type EventEnvelope,
   type RpcErrorPayload,
   type RpcMethod,
   type RpcRequestEnvelope,
@@ -53,45 +55,98 @@ export function decodeRpcWireFrame(frame: Uint8Array): JsonValue {
   return decodeJsonFrame(frame, { maxFrameBytes: V2_RPC_MAX_FRAME_BYTES });
 }
 
+export interface DecodedRpcFrame {
+  readonly value: JsonValue;
+  readonly bytes: number;
+}
+
 /**
  * Incremental stream decoder for length-prefixed frames. It never buffers more than one partial
- * frame beyond the approved cap and fails closed on an oversized/zero/truncated frame.
+ * frame beyond the approved cap (or an explicitly bounded raw burst) and fails closed on an
+ * oversized/zero/truncated frame. `take`/`takeNext` let a consumer pull bounded frames so a slow
+ * caller pauses its socket instead of growing an unbounded decoded-frame array.
  */
 export class RpcFrameDecoder {
   readonly #maxFrameBytes: number;
+  readonly #maxBufferedBytes: number;
   #buffer: Buffer = Buffer.alloc(0);
 
-  constructor(options: { readonly maxFrameBytes?: number } = {}) {
+  constructor(options: { readonly maxFrameBytes?: number; readonly maxBufferedBytes?: number } = {}) {
     const limit = options.maxFrameBytes ?? V2_RPC_MAX_FRAME_BYTES;
     if (!Number.isSafeInteger(limit) || limit <= 0) {
       throw new ArgosV2Error("invalid_frame", "RPC frame cap must be a positive safe integer");
     }
+    const bufferedLimit = options.maxBufferedBytes ?? limit * 4 + 4;
+    if (!Number.isSafeInteger(bufferedLimit) || bufferedLimit <= 0) {
+      throw new ArgosV2Error("invalid_frame", "RPC buffered-frame cap must be a positive safe integer");
+    }
     this.#maxFrameBytes = limit;
+    this.#maxBufferedBytes = Math.max(bufferedLimit, limit + 4);
+  }
+
+  /** Append raw bytes after bounding the total buffered burst. */
+  append(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    this.#buffer = Buffer.concat([this.#buffer, Buffer.from(chunk)]);
+    if (this.#buffer.length > this.#maxBufferedBytes) {
+      throw new ArgosV2Error(
+        "frame_too_large",
+        `buffered stream data is ${String(this.#buffer.length)} bytes; cap is ${String(this.#maxBufferedBytes)}`,
+      );
+    }
+  }
+
+  /** Validate and return the byte length of the next complete frame, or undefined if incomplete. */
+  peekNextSize(): number | undefined {
+    if (this.#buffer.length < 4) return undefined;
+    const declared = this.#buffer.readUInt32BE(0);
+    if (declared === 0) {
+      throw new ArgosV2Error("invalid_frame", "frame declares an empty payload");
+    }
+    if (declared > this.#maxFrameBytes) {
+      throw new ArgosV2Error(
+        "frame_too_large",
+        `frame declares ${String(declared)} bytes; cap is ${String(this.#maxFrameBytes)}`,
+      );
+    }
+    const size = 4 + declared;
+    if (this.#buffer.length < size) return undefined;
+    return size;
+  }
+
+  /** Decode the next complete frame already buffered, or return undefined when incomplete. */
+  takeNext(): DecodedRpcFrame | undefined {
+    const size = this.peekNextSize();
+    if (size === undefined) return undefined;
+    const frame = this.#buffer.subarray(0, size);
+    this.#buffer = this.#buffer.subarray(size);
+    return {
+      value: decodeJsonFrame(frame, { maxFrameBytes: this.#maxFrameBytes }),
+      bytes: size,
+    };
+  }
+
+  /** Decode at most `limit` complete frames already buffered (zero asserts header bounds only). */
+  take(limit: number): DecodedRpcFrame[] {
+    const frames: DecodedRpcFrame[] = [];
+    const max = Number.isSafeInteger(limit) && limit > 0 ? limit : 0;
+    while (frames.length < max) {
+      const frame = this.takeNext();
+      if (frame === undefined) break;
+      frames.push(frame);
+    }
+    if (frames.length === 0) this.peekNextSize();
+    return frames;
   }
 
   push(chunk: Uint8Array): JsonValue[] {
     if (chunk.byteLength === 0) return [];
-    this.#buffer = Buffer.concat([this.#buffer, Buffer.from(chunk)]);
+    this.append(chunk);
     const frames: JsonValue[] = [];
     for (;;) {
-      if (this.#buffer.length < 4) break;
-      const declared = this.#buffer.readUInt32BE(0);
-      if (declared === 0) {
-        throw new ArgosV2Error("invalid_frame", "frame declares an empty payload");
-      }
-      if (declared > this.#maxFrameBytes) {
-        throw new ArgosV2Error(
-          "frame_too_large",
-          `frame declares ${String(declared)} bytes; cap is ${String(this.#maxFrameBytes)}`,
-        );
-      }
-      if (this.#buffer.length < 4 + declared) break;
-      const frame = this.#buffer.subarray(0, 4 + declared);
-      this.#buffer = this.#buffer.subarray(4 + declared);
-      frames.push(decodeJsonFrame(frame, { maxFrameBytes: this.#maxFrameBytes }));
-    }
-    if (this.#buffer.length > this.#maxFrameBytes + 4) {
-      throw new ArgosV2Error("frame_too_large", "streamed frame exceeds the approved RPC frame cap");
+      const frame = this.takeNext();
+      if (frame === undefined) break;
+      frames.push(frame.value);
     }
     return frames;
   }
@@ -383,9 +438,13 @@ export type RunListResult = z.infer<typeof RunListResultSchema>;
 /** Server-side wait slice cap; clients loop with their own absolute timeout. */
 export const V2_RUN_WAIT_MAX_SLICE_MS = 10_000;
 
+export const RunWaitUntilSchema = z.enum(["terminal", "gate-or-terminal"]);
+export type RunWaitUntil = z.infer<typeof RunWaitUntilSchema>;
+
 export const RunWaitParamsSchema = z.strictObject({
   runId: RunIdSchema,
   timeoutMs: z.number().int().min(0).max(V2_LIMITS.runDeadlineMs),
+  until: RunWaitUntilSchema.optional(),
 });
 export type RunWaitParams = z.infer<typeof RunWaitParamsSchema>;
 
@@ -401,6 +460,7 @@ export const RunWaitResultSchema = z
     result: z.unknown().optional(),
     failure: FailureSchema.nullable().optional(),
     suspensionReason: SuspensionReasonSchema.optional(),
+    gates: z.array(GateSummarySchema).max(1000).optional(),
   })
   .superRefine((value, ctx) => {
     const terminalStatus =
@@ -423,6 +483,190 @@ export const RunWaitResultSchema = z
     }
   });
 export type RunWaitResult = z.infer<typeof RunWaitResultSchema>;
+
+export const EventsWatchParamsSchema = z.strictObject({
+  runId: RunIdSchema,
+  after: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  snapshot: z.boolean().optional(),
+});
+export type EventsWatchParams = z.infer<typeof EventsWatchParamsSchema>;
+
+export const WatchSnapshotResultSchema = z.strictObject({
+  protocol: z.literal(V2_PROTOCOL_MAJOR),
+  version: z.literal(V2_CONTRACT_VERSION),
+  type: z.literal("snapshot"),
+  run: RunDetailSchema,
+});
+export type WatchSnapshotResult = z.infer<typeof WatchSnapshotResultSchema>;
+
+export const WatchEndResultSchema = z.strictObject({
+  protocol: z.literal(V2_PROTOCOL_MAJOR),
+  version: z.literal(V2_CONTRACT_VERSION),
+  type: z.literal("watch_end"),
+  runId: RunIdSchema,
+  status: RunStatusSchema,
+  cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  terminal: z.boolean(),
+});
+export type WatchEndResult = z.infer<typeof WatchEndResultSchema>;
+
+export type WatchFrame = EventEnvelope | WatchSnapshotResult | WatchEndResult;
+
+/** Strictly validate one streaming watch frame result. Event frames carry no replay data. */
+export function validateWatchFrame(value: unknown): WatchFrame {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new ArgosV2Error("invalid_event", "watch frame must be a JSON object");
+  }
+  const type = (value as Record<string, unknown>)["type"];
+  if (type === "event") return validateEventEnvelope(value);
+  if (type === "snapshot") {
+    const parsed = parseStrictResult(WatchSnapshotResultSchema, value, "invalid_event", "watch snapshot");
+    return parsed;
+  }
+  if (type === "watch_end") {
+    const parsed = parseStrictResult(WatchEndResultSchema, value, "invalid_event", "watch end");
+    const terminal = parsed.status === "completed" || parsed.status === "failed" || parsed.status === "cancelled";
+    if (parsed.terminal !== terminal) {
+      throw new ArgosV2Error("invalid_event", "watch_end terminal must match its run status");
+    }
+    return parsed;
+  }
+  throw new ArgosV2Error("invalid_event", "unknown watch frame type");
+}
+
+export interface WatchStreamValidatorOptions {
+  readonly runId: string;
+  readonly after?: number;
+  readonly snapshot?: boolean;
+}
+
+const TERMINAL_WATCH_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+/**
+ * Stateful validator for one `events.watch` stream. It checks frame identity and runId, snapshot
+ * semantics (`--snapshot` requires exactly one leading snapshot and rejects unsolicited or
+ * duplicate snapshots), strict cursor order relative to `--after` (no duplicate/regression/gap),
+ * and a terminal `watch_end` whose cursor matches the committed high-water mark. Validation runs
+ * before the caller prints a frame.
+ */
+export class WatchStreamValidator {
+  readonly #runId: string;
+  readonly #expectSnapshot: boolean;
+  #sawSnapshot = false;
+  #sawAny = false;
+  #ended = false;
+  #nextEventCursor: number | undefined;
+  #lastCursor: number;
+  #snapshotTerminal = false;
+  #snapshotStatus: string | undefined;
+  #terminalEventStatus: string | undefined;
+
+  constructor(options: WatchStreamValidatorOptions) {
+    this.#runId = options.runId;
+    this.#expectSnapshot = options.snapshot === true;
+    this.#lastCursor = options.after ?? 0;
+    if (options.after !== undefined) this.#nextEventCursor = options.after + 1;
+  }
+
+  next(value: unknown): WatchFrame {
+    if (this.#ended) {
+      throw new ArgosV2Error("invalid_event", "watch stream received a frame after watch_end");
+    }
+    const frame = validateWatchFrame(value);
+    if (frame.type === "snapshot") {
+      if (!this.#expectSnapshot) {
+        throw new ArgosV2Error("invalid_event", "watch snapshot frame was not requested");
+      }
+      if (this.#sawSnapshot) {
+        throw new ArgosV2Error("invalid_event", "watch stream emitted more than one snapshot");
+      }
+      if (this.#sawAny) {
+        throw new ArgosV2Error("invalid_event", "watch snapshot must be the first frame");
+      }
+      if (frame.run.runId !== this.#runId) {
+        throw new ArgosV2Error(
+          "invalid_event",
+          "watch snapshot runId does not match the requested run",
+        );
+      }
+      this.#sawSnapshot = true;
+      this.#sawAny = true;
+      this.#lastCursor = frame.run.cursor;
+      this.#nextEventCursor = frame.run.cursor + 1;
+      this.#snapshotTerminal = TERMINAL_WATCH_STATUSES.has(frame.run.status);
+      this.#snapshotStatus = this.#snapshotTerminal ? frame.run.status : undefined;
+      return frame;
+    }
+    if (frame.type === "event") {
+      if (this.#expectSnapshot && !this.#sawSnapshot) {
+        throw new ArgosV2Error("invalid_event", "watch event arrived before the requested snapshot");
+      }
+      if (this.#snapshotTerminal) {
+        throw new ArgosV2Error("invalid_event", "watch event arrived after a terminal snapshot");
+      }
+      if (this.#terminalEventStatus !== undefined) {
+        throw new ArgosV2Error("invalid_event", "watch event arrived after a terminal run event");
+      }
+      if (frame.runId !== this.#runId) {
+        throw new ArgosV2Error(
+          "invalid_event",
+          "watch event runId does not match the requested run",
+        );
+      }
+      if (frame.cursor <= this.#lastCursor) {
+        throw new ArgosV2Error(
+          "invalid_event",
+          `watch event cursor ${String(frame.cursor)} is a duplicate or regression`,
+        );
+      }
+      if (this.#nextEventCursor !== undefined && frame.cursor !== this.#nextEventCursor) {
+        throw new ArgosV2Error(
+          "invalid_event",
+          `watch event cursor ${String(frame.cursor)} skipped expected ${String(this.#nextEventCursor)}`,
+        );
+      }
+      this.#lastCursor = frame.cursor;
+      this.#nextEventCursor = frame.cursor + 1;
+      if (frame.event.kind === "run_completed") this.#terminalEventStatus = "completed";
+      else if (frame.event.kind === "run_failed") this.#terminalEventStatus = "failed";
+      else if (frame.event.kind === "run_cancelled") this.#terminalEventStatus = "cancelled";
+      this.#sawAny = true;
+      return frame;
+    }
+    if (this.#expectSnapshot && !this.#sawSnapshot) {
+      throw new ArgosV2Error("invalid_event", "watch stream ended before the requested snapshot");
+    }
+    if (frame.runId !== this.#runId) {
+      throw new ArgosV2Error("invalid_event", "watch_end runId does not match the requested run");
+    }
+    if (!TERMINAL_WATCH_STATUSES.has(frame.status) || frame.terminal !== true) {
+      throw new ArgosV2Error("invalid_event", "watch_end must describe a terminal run");
+    }
+    if (this.#snapshotStatus !== undefined && frame.status !== this.#snapshotStatus) {
+      throw new ArgosV2Error("invalid_event", "watch_end status does not match the terminal snapshot");
+    }
+    if (this.#terminalEventStatus !== undefined && frame.status !== this.#terminalEventStatus) {
+      throw new ArgosV2Error("invalid_event", "watch_end status does not match the terminal event");
+    }
+    if (frame.cursor !== this.#lastCursor) {
+      throw new ArgosV2Error(
+        "invalid_event",
+        `watch_end cursor ${String(frame.cursor)} does not match ${String(this.#lastCursor)}`,
+      );
+    }
+    this.#ended = true;
+    this.#sawAny = true;
+    return frame;
+  }
+
+  get ended(): boolean {
+    return this.#ended;
+  }
+}
 
 export const GateListParamsSchema = z.strictObject({ runId: RunIdSchema.optional() });
 export type GateListParams = z.infer<typeof GateListParamsSchema>;

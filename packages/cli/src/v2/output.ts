@@ -10,7 +10,7 @@ import { V2_LIMITS } from "@thaodangspace/argos-core/v2/contracts";
 import { ArgosV2Error, isArgosV2Error, type V2ErrorCode } from "@thaodangspace/argos-core/v2/errors";
 import type { JsonValue, RpcMethod } from "@thaodangspace/argos-core/v2/rpc";
 
-import { callV2Daemon } from "./connect.js";
+import { callV2Daemon, streamV2Daemon } from "./connect.js";
 import {
   V2_EXIT_DAEMON,
   V2_EXIT_OK,
@@ -33,6 +33,7 @@ export interface CallDaemonOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
   readonly readinessTimeoutMs?: number;
+  readonly deadlineMs?: number;
   readonly rpcRequestId?: string;
 }
 
@@ -45,11 +46,26 @@ export type CallDaemon = (
 export const defaultCallDaemon: CallDaemon = (method, params, options = {}) =>
   callV2Daemon(method, params, options);
 
+export type StreamDaemonOptions = CallDaemonOptions & {
+  readonly signal?: AbortSignal;
+};
+
+export type StreamDaemon = (
+  method: RpcMethod,
+  params: unknown,
+  onResult: (result: JsonValue) => boolean | void | Promise<boolean | void>,
+  options?: StreamDaemonOptions,
+) => Promise<void>;
+
+export const defaultStreamDaemon: StreamDaemon = (method, params, onResult, options = {}) =>
+  streamV2Daemon(method, params, onResult, options);
+
 export interface V2CommandOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly cwd?: string;
   readonly stdin?: AsyncIterable<Uint8Array | string>;
   readonly callDaemon?: CallDaemon;
+  readonly streamDaemon?: StreamDaemon;
 }
 
 export interface ParsedArgs {

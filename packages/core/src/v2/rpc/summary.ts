@@ -224,7 +224,10 @@ export function buildRunDetail(
 }
 
 /** Explicit wait response: carries the terminal value/result only when that run is completed. */
-export function buildRunWaitResult(state: RunStateEnvelope): RunWaitResult {
+export function buildRunWaitResult(
+  state: RunStateEnvelope,
+  options: { readonly pendingGates?: readonly GateSummary[] } = {},
+): RunWaitResult {
   const status = state.status;
   const terminal = isTerminalRunStatus(status);
   const base: RunWaitResult = {
@@ -235,6 +238,12 @@ export function buildRunWaitResult(state: RunStateEnvelope): RunWaitResult {
     createdAt: state.createdAt,
     updatedAt: state.updatedAt,
   };
+  if (options.pendingGates !== undefined) {
+    base.gates = options.pendingGates.filter((gate) => gate.status === "pending").map((gate) => ({
+      ...gate,
+      choices: [...gate.choices],
+    }));
+  }
   if (status === "completed") {
     if (state.result === null) {
       throw new ArgosV2Error("invalid_run_state", "a completed run is missing its terminal value");

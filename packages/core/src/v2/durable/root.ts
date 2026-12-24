@@ -70,7 +70,6 @@ import {
   artifactDigestOf,
 } from "./artifacts.js";
 import {
-  checkEventCapacity,
   checkHomeWorkerCapacity,
   checkReplayCapacity,
   releaseActiveWorker,
@@ -1705,6 +1704,7 @@ export function createWorkflowRootTaskDefinition(
               checkpoint: { version: 1, phase: "settle", step: step + 1 },
             };
           }, context);
+          services.notifyWorkChanged?.();
           return;
         }
 
@@ -1995,12 +1995,6 @@ export function createWorkflowRootTaskDefinition(
               (count, { command }) => count + 1 + (command.kind === "gate" ? 1 : 0),
               0,
             );
-          if (checkEventCapacity(drafts.events.events.length + eventsNeeded, effectiveLimits, false) !== null) {
-            return await failTerminalDispatch(
-              { code: "event_queue_limit", message: "the event queue cannot hold the dispatch events" },
-              effectiveLimits,
-            );
-          }
           const tentativeEntries = [...drafts.history.entries, ...placeholderEntries];
           const tentativeStatus = (() => {
             const pending = tentativeEntries.filter((entry) => entry.status === "pending");
@@ -2223,6 +2217,7 @@ export function createWorkflowRootTaskDefinition(
               checkpoint: { version: 1, phase: "evaluate", step },
             };
           }, context);
+          services.notifyWorkChanged?.();
           return;
         }
         const terminalEntries: V2HistoryEntryValue[] = [];
@@ -2329,6 +2324,7 @@ export function createWorkflowRootTaskDefinition(
               checkpoint: { version: 1, phase: "settle", step },
             };
           }, context);
+          services.notifyWorkChanged?.();
           return;
         }
         const outcomes = await rootRuntime.outcomes(terminalIds, context);
@@ -2445,18 +2441,6 @@ export function createWorkflowRootTaskDefinition(
             };
           }
           const eventsNeeded = processed.length;
-          if (checkEventCapacity(drafts.events.events.length + eventsNeeded, limits, false) !== null) {
-            markRunFailed(
-              drafts.history,
-              drafts.run,
-              drafts.events,
-              { code: "event_queue_limit", message: "the event queue cannot hold the settlement events" },
-              commitNow,
-              limits,
-            );
-            await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
-            return terminalOutcomeFromHistory(drafts.history);
-          }
           const processedAgents = processed.filter((update) => update.entry.kind === "agent").length;
           const tentativeReservations = { ...drafts.history.reservations };
           tentativeReservations.activeWorkers = Math.max(
@@ -2634,18 +2618,6 @@ export function createWorkflowRootTaskDefinition(
             return terminalOutcomeFromHistory(drafts.history);
           }
           const retryFrontier = await inspectWaitFrontier(tx, drafts.history);
-          if (checkEventCapacity(drafts.events.events.length + targets.length, limits, false) !== null) {
-            markRunFailed(
-              drafts.history,
-              drafts.run,
-              drafts.events,
-              { code: "event_queue_limit", message: "the event queue cannot hold the retry events" },
-              commitNow,
-              limits,
-            );
-            await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
-            return terminalOutcomeFromHistory(drafts.history);
-          }
           interface RetryPlan {
             readonly kind: "retry" | "fail";
             readonly entry: V2HistoryEntryValue;

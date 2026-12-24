@@ -16,15 +16,78 @@ import {
 
 import { readWorkflowSource } from "./source.js";
 
+export type V2CliWriteResult = void | boolean | Promise<void | boolean>;
+
 export interface V2CliIo {
-  readonly stdout: (text: string) => void;
-  readonly stderr: (text: string) => void;
+  readonly stdout: (text: string) => V2CliWriteResult;
+  readonly stderr: (text: string) => V2CliWriteResult;
+}
+
+/** A stalled stdout consumer is detached rather than buffering the watch stream without bound. */
+export const V2_CLI_STDOUT_STALL_MS = 5_000;
+
+let stdoutDetached = false;
+
+/** True once the default stdout consumer failed, closed or stalled and the CLI must exit detached. */
+export function isV2CliStdoutDetached(): boolean {
+  return stdoutDetached;
+}
+
+function writeStdout(text: string): boolean | Promise<boolean> {
+  const stream = process.stdout;
+  if (stream.destroyed || !stream.writable) {
+    stdoutDetached = true;
+    return false;
+  }
+  let ok: boolean;
+  try {
+    ok = stream.write(text);
+  } catch {
+    stdoutDetached = true;
+    return false;
+  }
+  if (ok) return true;
+  return new Promise<boolean>((resolveWritten) => {
+    let settled = false;
+    const finish = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stream.removeListener("drain", onDrain);
+      stream.removeListener("error", onError);
+      stream.removeListener("close", onClose);
+      resolveWritten(value);
+    };
+    const onDrain = (): void => finish(true);
+    const onError = (): void => {
+      stdoutDetached = true;
+      finish(false);
+    };
+    const onClose = (): void => {
+      stdoutDetached = true;
+      finish(false);
+    };
+    const timer = setTimeout(() => {
+      // Detach: a queued partial frame must not keep the CLI alive after its consumer stalled.
+      stdoutDetached = true;
+      const ignoreLateError = (): void => undefined;
+      stream.once("error", ignoreLateError);
+      try {
+        stream.destroy();
+      } catch {
+        // Already closed.
+      }
+      finish(false);
+    }, V2_CLI_STDOUT_STALL_MS);
+    timer.unref?.();
+    stream.once("drain", onDrain);
+    stream.once("error", onError);
+    stream.once("close", onClose);
+  });
 }
 
 export const defaultV2CliIo: V2CliIo = {
-  stdout: (text) => {
-    process.stdout.write(text);
-  },
+  stdout: (text) => writeStdout(text),
   stderr: (text) => {
     process.stderr.write(text);
   },

@@ -3,7 +3,8 @@
  * Argos v2 development CLI entry (not wired to the public v1 `argos` bin until Phase 18).
  *
  * Invoke with `node packages/cli/dist/v2/index.js validate <file|-> [--json]`, `run`,
- * `ls`, `status`, `cancel`, `resume`, `wait`, `gates`, `decide`, or `daemon start|status|stop [--json]`.
+ * `ls`, `status`, `cancel`, `resume`, `wait`, `watch`, `gates`, `decide`, or `daemon
+ * start|status|stop [--json]`.
  *
  * `validate` is offline: it never opens SQLite, starts a daemon or launches workers. The daemon
  * command is loaded dynamically so validation keeps the durable/daemon modules out of its graph.
@@ -15,6 +16,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   defaultV2CliIo,
+  isV2CliStdoutDetached,
   runValidateCommand,
   V2_EXIT_OK,
   V2_EXIT_USAGE_OR_VALIDATION,
@@ -30,7 +32,8 @@ const USAGE = [
   "  argos status <runId> [--home <dir>] [--json]",
   "  argos cancel <runId> [--home <dir>] [--json]",
   "  argos resume <runId> [--home <dir>] [--json]",
-  "  argos wait <runId> --timeout <duration> [--home <dir>] [--json]",
+  "  argos wait <runId> --timeout <duration> [--until terminal|gate-or-terminal] [--home <dir>] [--json]",
+  "  argos watch <runId> [--after <cursor>] [--snapshot] [--home <dir>] [--jsonl]",
   "  argos gates [--home <dir>] [--json]",
   "  argos decide <runId> <gateId> <decision> [--comment <text>] [--request-id <id>] [--home <dir>] [--json]",
   "  argos daemon start|status|stop [--home <dir>] [--json]",
@@ -75,6 +78,10 @@ export async function runV2Cli(
     const { runWaitCommand } = await import("./wait.js");
     return await runWaitCommand(argv.slice(1), io, commandOptions);
   }
+  if (command === "watch") {
+    const { runWatchCommand } = await import("./watch.js");
+    return await runWatchCommand(argv.slice(1), io, commandOptions);
+  }
   if (command === "gates") {
     const { runGatesCommand } = await import("./gates.js");
     return await runGatesCommand(argv.slice(1), io, commandOptions);
@@ -110,5 +117,10 @@ function isEntryPoint(): boolean {
 }
 
 if (isEntryPoint()) {
-  process.exitCode = await runV2Cli(process.argv.slice(2));
+  const code = await runV2Cli(process.argv.slice(2));
+  process.exitCode = code;
+  if (isV2CliStdoutDetached()) {
+    // The stdout consumer stalled or closed; a pending partial write must not keep the CLI alive.
+    process.exit(code);
+  }
 }

@@ -27,6 +27,7 @@ import {
   DaemonHelloParamsSchema,
   DaemonHelloProofParamsSchema,
   DaemonStatusParamsSchema,
+  EventsWatchParamsSchema,
   DaemonStatusResultSchema,
   DaemonStopParamsSchema,
   DaemonStopResultSchema,
@@ -46,6 +47,7 @@ import {
 import { handleDecisionsRpc } from "../rpc/decisions.js";
 import { handleRunsRpc } from "../rpc/runs.js";
 import { waitForRunTerminal } from "../rpc/wait.js";
+import { streamRunWatch, type V2WatchRpcHost } from "../rpc/stream.js";
 import type { DaemonAuth, DaemonPendingHello } from "./auth.js";
 import type { DaemonClock, DaemonLifecycle } from "./lifecycle.js";
 import type { V2DaemonHost } from "./owner.js";
@@ -422,6 +424,28 @@ export async function listenDaemonServer(options: DaemonServerOptions): Promise<
               socket.off("close", abortWait);
             }
             break;
+          }
+          case "events.watch": {
+            parseStrictResult(EventsWatchParamsSchema, request.params, "invalid_params", "events.watch params");
+            const controller = new AbortController();
+            waitControllers.add(controller);
+            const abortWait = (): void => controller.abort();
+            socket.once("close", abortWait);
+            try {
+              await streamRunWatch(host as V2WatchRpcHost, request.params, {
+                signal: controller.signal,
+                emit: async (frame) =>
+                  await writeEnvelope(socket, buildRpcSuccessResponse(request.id, frame)),
+                onDetach: () => {
+                  controller.abort();
+                  destroy();
+                },
+              });
+            } finally {
+              waitControllers.delete(controller);
+              socket.off("close", abortWait);
+            }
+            return;
           }
           default: {
             throw new ArgosV2Error(

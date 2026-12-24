@@ -38,6 +38,7 @@ const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
 const cliEntry = join(repoRoot, "packages/cli/dist/v2/index.js");
 const workerFixture = fileURLToPath(new URL("./fixtures/hc-worker.mjs", import.meta.url));
 const sourceFixture = fileURLToPath(new URL("./fixtures/two-calls.ts.txt", import.meta.url));
+const reviewFixture = join(repoRoot, "packages/sdk/examples/review.ts");
 
 const daemonPids = new Set<number>();
 const cliChildren = new Set<ReturnType<typeof spawn>>();
@@ -114,6 +115,7 @@ function runCli(
   args: readonly string[],
   cwd: string,
   timeoutMs = 150_000,
+  stdinText?: string,
 ): Promise<CliResult> {
   if (!existsSync(cliEntry)) {
     return Promise.reject(new Error(`built v2 CLI entry is missing: ${cliEntry}`));
@@ -122,9 +124,10 @@ function runCli(
     const child = spawn(process.execPath, [cliEntry, ...args], {
       env: { ...env },
       cwd,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdinText === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     });
     cliChildren.add(child);
+    if (stdinText !== undefined && child.stdin !== null) child.stdin.end(stdinText);
     let stdout = "";
     let stderr = "";
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -194,7 +197,7 @@ async function stopDaemonIfRunning(env: NodeJS.ProcessEnv, cwd: string): Promise
 
 describe("v2 Phase 11 real hc vertical slice", () => {
   it(
-    "runs two sequential deterministic local calls through isolated real hc, survives daemon death and returns the terminal value to a new client",
+    "runs the sequential two-call slice and the full §2 review workflow through an isolated real hc local fixture, survives daemon death and returns the terminal value to a new client",
     async () => {
       const hcBin = findHcBinary();
       const version = runHc(hcBin, { PATH: process.env["PATH"] ?? "/usr/bin:/bin" }, ["--version"]);
@@ -274,7 +277,11 @@ describe("v2 Phase 11 real hc vertical slice", () => {
         const policy = {
           version: 1,
           allowedProjectRoots: [realProject],
-          roles: { worker: { executor: "hc", target: `hc/${templateName}` } },
+          roles: {
+            worker: { executor: "hc", target: `hc/${templateName}` },
+            planner: { executor: "hc", target: `hc/${templateName}` },
+            reviewer: { executor: "hc", target: `hc/${templateName}` },
+          },
           workers: { trust: "trusted", write: "read-only" },
           approvals: { mode: "voluntary" },
           limits: { ...V2_PROPOSED_LIMITS },
@@ -284,6 +291,8 @@ describe("v2 Phase 11 real hc vertical slice", () => {
         chmodSync(policyPath, 0o600);
         const workflowPath = join(realProject, "workflow.ts");
         writeFileSync(workflowPath, readFileSync(sourceFixture, "utf8"), { mode: 0o600 });
+        const reviewSource = readFileSync(reviewFixture, "utf8");
+        writeFileSync(join(realProject, "review.ts"), reviewSource, { mode: 0o600 });
 
         const started = runHc(hcBin, env, ["server", "start", "--json"]);
         expect(started.status, started.stderr).toBe(0);
@@ -449,6 +458,251 @@ describe("v2 Phase 11 real hc vertical slice", () => {
           "settled",
           "settled",
         ]);
+
+        // Phase 14 §2 journey through the same isolated real hc core and local fixture program
+        // (no model): file validation, clear three-review pass, blocked accept with wait/watch,
+        // stdin blocked reject, and an empty planner fan-out.
+        const validated = await runCli(env, ["validate", "review.ts", "--json"], realProject);
+        expect(validated.code, validated.stderr).toBe(0);
+        expect((JSON.parse(validated.stdout) as Record<string, unknown>)["valid"]).toBe(true);
+
+        const clearAuthor = await runCli(
+          env,
+          [
+            "run",
+            "review.ts",
+            "--input-json",
+            JSON.stringify({ goal: "Review the login flow" }),
+            "--request-id",
+            "hc-real-review-clear",
+            "--json",
+          ],
+          realProject,
+        );
+        expect(clearAuthor.code, clearAuthor.stderr).toBe(0);
+        const clearRun = JSON.parse(clearAuthor.stdout) as { readonly runId: string; readonly status: string };
+        expect(clearRun.status).toBe("queued");
+        const clearWait = await runCli(
+          env,
+          ["wait", clearRun.runId, "--until", "gate-or-terminal", "--timeout", "2m", "--json"],
+          realProject,
+        );
+        expect(clearWait.code, clearWait.stderr).toBe(0);
+        expect(JSON.parse(clearWait.stdout)).toMatchObject({
+          runId: clearRun.runId,
+          status: "completed",
+          terminal: true,
+          result: {
+            result: "clear",
+            reviews: [
+              { blocked: false, summary: "login:ok" },
+              { blocked: false, summary: "session:ok" },
+            ],
+          },
+        });
+        const clearWatch = await runCli(env, ["watch", clearRun.runId, "--jsonl"], realProject);
+        expect(clearWatch.code, clearWatch.stderr).toBe(0);
+        const clearWatchLines = clearWatch.stdout
+          .split("\n")
+          .filter((line) => line.trim().length > 0)
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(clearWatchLines.some((line) => line["type"] === "event" && (line["event"] as Record<string, unknown>)["kind"] === "run_completed")).toBe(true);
+        expect(clearWatchLines[clearWatchLines.length - 1]).toMatchObject({
+          type: "watch_end",
+          status: "completed",
+          terminal: true,
+        });
+        expect(clearWatch.stdout).not.toContain("Review the login flow");
+        expect(clearWatch.stdout).not.toContain("login:ok");
+
+        const clearStatus = await runCli(env, ["status", clearRun.runId, "--json"], realProject);
+        expect(clearStatus.code, clearStatus.stderr).toBe(0);
+        const clearStatusJson = JSON.parse(clearStatus.stdout) as {
+          readonly run: { readonly operations: Array<Record<string, unknown>>; readonly attempts: unknown[] };
+        };
+        expect(clearStatusJson.run.operations).toHaveLength(4);
+        expect(clearStatusJson.run.attempts).toHaveLength(3);
+        expect(clearStatus.stdout).not.toContain("Review the login flow");
+        expect(clearStatus.stdout).not.toContain("login:ok");
+
+        const acceptAuthor = await runCli(
+          env,
+          [
+            "run",
+            "review.ts",
+            "--input-json",
+            JSON.stringify({ goal: "Review the risks in login" }),
+            "--request-id",
+            "hc-real-review-accept",
+            "--json",
+          ],
+          realProject,
+        );
+        expect(acceptAuthor.code, acceptAuthor.stderr).toBe(0);
+        const acceptRun = JSON.parse(acceptAuthor.stdout) as { readonly runId: string };
+        const acceptGateWait = await runCli(
+          env,
+          [
+            "wait",
+            acceptRun.runId,
+            "--until",
+            "gate-or-terminal",
+            "--timeout",
+            "2m",
+            "--json",
+          ],
+          realProject,
+        );
+        expect(acceptGateWait.code, acceptGateWait.stderr).toBe(0);
+        const acceptGateJson = JSON.parse(acceptGateWait.stdout) as {
+          readonly status: string;
+          readonly gates: Array<{ readonly gateId: string; readonly question: string; readonly status: string }>;
+        };
+        expect(acceptGateJson.status).toBe("waiting");
+        expect(acceptGateJson.gates).toHaveLength(1);
+        expect(acceptGateJson.gates[0]).toMatchObject({
+          question: "Accept the reported risks?",
+          status: "pending",
+        });
+        const acceptGateId = acceptGateJson.gates[0]?.gateId as string;
+        const acceptStatus = await runCli(env, ["status", acceptRun.runId, "--json"], realProject);
+        expect(acceptStatus.code, acceptStatus.stderr).toBe(0);
+        const acceptStatusJson = JSON.parse(acceptStatus.stdout) as {
+          readonly run: { readonly status: string; readonly gates: Array<Record<string, unknown>> };
+        };
+        expect(acceptStatusJson.run.status).toBe("waiting");
+        expect(acceptStatusJson.run.gates[0]).toMatchObject({
+          gateId: acceptGateId,
+          status: "pending",
+        });
+        const acceptDecision = await runCli(
+          env,
+          ["decide", acceptRun.runId, acceptGateId, "accept", "--request-id", "hc-real-decide", "--json"],
+          realProject,
+        );
+        expect(acceptDecision.code, acceptDecision.stderr).toBe(0);
+        const acceptWatch = await runCli(
+          env,
+          ["watch", acceptRun.runId, "--jsonl"],
+          realProject,
+        );
+        expect(acceptWatch.code, acceptWatch.stderr).toBe(0);
+        expect(acceptWatch.stdout).toContain('"kind":"gate_decided"');
+        expect(acceptWatch.stdout).toContain('"kind":"run_completed"');
+        const acceptWait = await runCli(
+          env,
+          ["wait", acceptRun.runId, "--timeout", "2m", "--json"],
+          realProject,
+        );
+        expect(acceptWait.code, acceptWait.stderr).toBe(0);
+        expect(JSON.parse(acceptWait.stdout)).toMatchObject({
+          runId: acceptRun.runId,
+          status: "completed",
+          terminal: true,
+          result: {
+            result: "accept",
+            reviews: [
+              { blocked: false, summary: "login:ok" },
+              { blocked: true, summary: "billing:risk" },
+            ],
+          },
+        });
+
+        const rejectAuthor = await runCli(
+          env,
+          [
+            "run",
+            "-",
+            "--input-json",
+            JSON.stringify({ goal: "Review the risks in session" }),
+            "--request-id",
+            "hc-real-review-reject",
+            "--json",
+          ],
+          realProject,
+          150_000,
+          reviewSource,
+        );
+        expect(rejectAuthor.code, rejectAuthor.stderr).toBe(0);
+        const rejectRun = JSON.parse(rejectAuthor.stdout) as { readonly runId: string };
+        const rejectGateWait = await runCli(
+          env,
+          [
+            "wait",
+            rejectRun.runId,
+            "--until",
+            "gate-or-terminal",
+            "--timeout",
+            "2m",
+            "--json",
+          ],
+          realProject,
+        );
+        expect(rejectGateWait.code, rejectGateWait.stderr).toBe(0);
+        const rejectGateJson = JSON.parse(rejectGateWait.stdout) as {
+          readonly gates: Array<{ readonly gateId: string }>;
+        };
+        const rejectGateId = rejectGateJson.gates[0]?.gateId as string;
+        const rejectDecision = await runCli(
+          env,
+          ["decide", rejectRun.runId, rejectGateId, "reject", "--request-id", "hc-real-reject-decide", "--json"],
+          realProject,
+        );
+        expect(rejectDecision.code, rejectDecision.stderr).toBe(0);
+        const rejectWait = await runCli(
+          env,
+          ["wait", rejectRun.runId, "--timeout", "2m", "--json"],
+          realProject,
+        );
+        expect(rejectWait.code, rejectWait.stderr).toBe(0);
+        expect(JSON.parse(rejectWait.stdout)).toMatchObject({
+          runId: rejectRun.runId,
+          status: "completed",
+          terminal: true,
+          result: {
+            result: "reject",
+            reviews: [
+              { blocked: false, summary: "login:ok" },
+              { blocked: true, summary: "billing:risk" },
+            ],
+          },
+        });
+
+        const zeroAuthor = await runCli(
+          env,
+          [
+            "run",
+            "review.ts",
+            "--input-json",
+            JSON.stringify({ goal: "Review zero areas" }),
+            "--request-id",
+            "hc-real-review-zero",
+            "--json",
+          ],
+          realProject,
+        );
+        expect(zeroAuthor.code, zeroAuthor.stderr).toBe(0);
+        const zeroRun = JSON.parse(zeroAuthor.stdout) as { readonly runId: string };
+        const zeroWait = await runCli(
+          env,
+          ["wait", zeroRun.runId, "--timeout", "2m", "--json"],
+          realProject,
+        );
+        expect(zeroWait.code, zeroWait.stderr).toBe(0);
+        expect(JSON.parse(zeroWait.stdout)).toMatchObject({
+          runId: zeroRun.runId,
+          status: "completed",
+          terminal: true,
+          result: { result: "clear", reviews: [] },
+        });
+        const coreAfterReview = createHcClient({ env, home: dirs.home });
+        try {
+          const serverStatus = await coreAfterReview.serverStatus();
+          expect(serverStatus.live).toBe(0);
+          expect(serverStatus.finished).toBe(0);
+        } finally {
+          await coreAfterReview.close();
+        }
       } finally {
         await stopDaemonIfRunning(env, dirs.project);
         if (coreStarted) {

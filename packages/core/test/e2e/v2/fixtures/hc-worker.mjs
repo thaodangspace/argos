@@ -11,7 +11,9 @@
  *   ARGOS_V2_RESULT_END
  *
  * The step number comes from the prompt text ("Call one..." or "Call two..."), so the two
- * sequential workflow calls prove real prompt delivery and result parsing. No template body,
+ * sequential workflow calls prove real prompt delivery and result parsing. The same fixture also
+ * serves the §2 review workflow deterministically: a planner goal returns bounded areas, and
+ * `Review <area> for: <goal>` returns `{blocked, summary}` (billing/risk areas block). No template body,
  * command echo or progress text is left on the screen; `complete: true` from a terminal window is
  * never treated as proof of full output because the frame's byte length and SHA-256 are verified
  * by the adapter parser.
@@ -103,15 +105,30 @@ async function main() {
     return 2;
   }
   osc("working");
-  let step = null;
-  if (/\bcall\s+one\b/iu.test(prompt)) step = 1;
-  else if (/\bcall\s+two\b/iu.test(prompt)) step = 2;
-  if (step === null) {
-    writeSync(2, "hc-worker: expected Call one or Call two in the prompt\n");
+  let body = null;
+  const review = /^Review\s+(.+?)\s+for:\s*(.*)$/isu.exec(prompt);
+  if (/\bcall\s+one\b/iu.test(prompt)) {
+    body = JSON.stringify({ step: 1, ok: true });
+  } else if (/\bcall\s+two\b/iu.test(prompt)) {
+    body = JSON.stringify({ step: 2, ok: true });
+  } else if (review) {
+    const area = review[1].trim();
+    const blocked = /billing|risk|blocked/iu.test(area);
+    body = JSON.stringify({ blocked, summary: `${area}:${blocked ? "risk" : "ok"}` });
+  } else if (prompt.trim().length > 0) {
+    // Planner prompt in the §2 review workflow is the goal text itself.
+    let areas;
+    if (/zero|nothing/iu.test(prompt)) areas = [];
+    else if (/blocked|risk/iu.test(prompt)) areas = ["login", "billing"];
+    else if (/failure|fail/iu.test(prompt)) areas = ["good", "bad"];
+    else areas = ["login", "session"];
+    body = JSON.stringify({ areas });
+  }
+  if (body === null) {
+    writeSync(2, "hc-worker: expected Call one/Call two or a review prompt\n");
     osc("done");
     return 2;
   }
-  const body = JSON.stringify({ step, ok: true });
   say(CLEAR);
   say(frame(body));
   osc("done");

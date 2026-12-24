@@ -7,7 +7,7 @@
  * the durable lifecycle. Every request and result is parsed by its strict protocol schema.
  */
 
-import type { RunStateEnvelope } from "../contracts.js";
+import type { EventEnvelope, RunStateEnvelope } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
 import {
@@ -49,6 +49,7 @@ export interface V2RunRpcHost {
     readonly history: V2HistoryDocumentValue | undefined;
     readonly state: RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
+    readonly events?: EventEnvelope[];
   }>;
   cancel?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
   resume?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;

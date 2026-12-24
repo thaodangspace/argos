@@ -1476,3 +1476,258 @@ describe("v2 Phase 13 decisive gate windows, inspection consistency and persiste
     await closeHost(identityForged);
   });
 });
+
+async function waitForNotificationCount(
+  readCount: () => number,
+  target: number,
+  label: string,
+  timeoutMs = 3_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (readCount() < target) {
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${label}: count=${String(readCount())} target=${String(target)}`);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+describe("v2 Phase 14 deadline notifications", () => {
+  it("notifies work watchers when a blocked evaluation hits the run deadline without another run", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 1_000 } });
+    const clock = new ControlledClock(NOW);
+    let evaluatorCalls = 0;
+    let markEntered: (() => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    let releaseEvaluator: (() => void) | undefined;
+    const evaluatorRelease = new Promise<void>((resolve) => {
+      releaseEvaluator = resolve;
+    });
+    let enteredHistorySignature = "";
+    const evaluator: V2WorkflowEvaluator = async (request) => {
+      evaluatorCalls += 1;
+      const container = request.history.find(
+        (entry) => entry.branchPath === "" && entry.ordinal === 0,
+      );
+      if (container === undefined) {
+        return resultFor(request, {
+          kind: "blocked",
+          consumed: [],
+          pendingKeys: [],
+          commands: [
+            {
+              kind: "parallel",
+              branchPath: "",
+              ordinal: 0,
+              args: { items: ["agent", "gate"], concurrency: 2 } as never,
+              schema: null,
+            },
+          ],
+        });
+      }
+      const agent = request.history.find(
+        (entry) => entry.branchPath === "0.0" && entry.ordinal === 0,
+      );
+      const gate = request.history.find(
+        (entry) => entry.branchPath === "0.1" && entry.ordinal === 0,
+      );
+      if (agent === undefined || gate === undefined) {
+        const commands: Extract<ReplayOutcome, { kind: "blocked" }>["commands"] = [];
+        if (agent === undefined) {
+          commands.push({
+            kind: "agent",
+            branchPath: "0.0",
+            ordinal: 0,
+            args: { role: "worker", prompt: "Fast" },
+            schema: AGENT_SCHEMA as never,
+          });
+        }
+        if (gate === undefined) {
+          commands.push({
+            kind: "gate",
+            branchPath: "0.1",
+            ordinal: 0,
+            args: { question: "Wait?", choices: ["ok"] },
+            schema: null,
+          });
+        }
+        return resultFor(request, {
+          kind: "blocked",
+          consumed: request.history.map(traceOf),
+          pendingKeys: [],
+          commands,
+        });
+      }
+      enteredHistorySignature = `${agent.status}:${gate.status}`;
+      markEntered?.();
+      await evaluatorRelease;
+      return resultFor(request, {
+        kind: "blocked",
+        consumed: request.history.map(traceOf),
+        pendingKeys: [gate.key],
+        commands: [],
+      });
+    };
+    const worker = createTestWorkerPort({
+      executor: "hc",
+      respond: async () => ({ status: "settled", value: { ok: true } }),
+    });
+    const host = await openHost(fixture, {
+      evaluator,
+      clock,
+      adapters: { hc: worker },
+    });
+    let notificationCount = 0;
+    const unsubscribe = host.subscribeWork(() => {
+      notificationCount += 1;
+    });
+    try {
+      const admitted = await host.admit(request(fixture, "req-blocked-deadline"));
+      await entered;
+      expect(evaluatorCalls).toBeGreaterThanOrEqual(3);
+      expect(enteredHistorySignature).toBe("settled:pending");
+      const baseline = notificationCount;
+      clock.set(NOW + 1_000);
+      releaseEvaluator?.();
+      await waitForNotificationCount(
+        () => notificationCount,
+        baseline + 1,
+        "blocked-evaluation deadline notification",
+      );
+      const failed = await waitForStatus(host, admitted.runId, ["failed"]);
+      expect(failed.failure?.code).toBe("run_deadline_exceeded");
+    } finally {
+      releaseEvaluator?.();
+      unsubscribe();
+      await closeHost(host);
+    }
+  });
+
+  it("notifies work watchers when a no-terminal-child settlement hits the run deadline without another run", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 1_000 } });
+    const clock = new ControlledClock(NOW);
+    const evaluator: V2WorkflowEvaluator = async (request) => {
+      const container = request.history.find(
+        (entry) => entry.branchPath === "" && entry.ordinal === 0,
+      );
+      if (container === undefined) {
+        return resultFor(request, {
+          kind: "blocked",
+          consumed: [],
+          pendingKeys: [],
+          commands: [
+            {
+              kind: "parallel",
+              branchPath: "",
+              ordinal: 0,
+              args: { items: ["gate", "sleep"], concurrency: 2 } as never,
+              schema: null,
+            },
+          ],
+        });
+      }
+      const gate = request.history.find(
+        (entry) => entry.branchPath === "0.0" && entry.ordinal === 0,
+      );
+      const sleep = request.history.find(
+        (entry) => entry.branchPath === "0.1" && entry.ordinal === 0,
+      );
+      const commands: Extract<ReplayOutcome, { kind: "blocked" }>["commands"] = [];
+      if (gate === undefined) {
+        commands.push({
+          kind: "gate",
+          branchPath: "0.0",
+          ordinal: 0,
+          args: { question: "Proceed?", choices: ["yes"] },
+          schema: null,
+        });
+      }
+      if (sleep === undefined) {
+        commands.push({
+          kind: "sleep",
+          branchPath: "0.1",
+          ordinal: 0,
+          args: { ms: 60_000 },
+          schema: null,
+        });
+      }
+      const consumed = request.history.map(traceOf);
+      const pendingKeys = request.history
+        .filter((entry) => entry.kind !== "parallel" && entry.status === "pending")
+        .map((entry) => entry.key);
+      if (commands.length > 0 || pendingKeys.length > 0) {
+        return resultFor(request, { kind: "blocked", consumed, pendingKeys, commands });
+      }
+      return resultFor(request, { kind: "complete", consumed, result: { done: true } });
+    };
+    let armAdvance = false;
+    let advanced = false;
+    let sleepChildId: number | undefined;
+    const first = await openHost(fixture, { evaluator, clock });
+    const admitted = await first.admit(request(fixture, "req-no-terminal-deadline"));
+    await waitForHistory(
+      first,
+      admitted.runId,
+      (value) =>
+        value.status === "waiting" &&
+        value.entries.some((entry) => entry.kind === "gate") &&
+        value.entries.some((entry) => entry.kind === "sleep"),
+      "gate and sleep branches pending",
+    );
+    await closeHost(first);
+    const baseStorage = await openNodeSqliteStorage(join(fixture.home, "argos.sqlite"));
+    const storage = new Proxy(baseStorage, {
+      get(target, property) {
+        if (property === "task") {
+          return async (id: unknown, context: unknown) => {
+            const record = await (target.task as (...args: unknown[]) => Promise<any>).call(
+              target,
+              id,
+              context,
+            );
+            if (armAdvance && !advanced && sleepChildId !== undefined && Number(id) === sleepChildId) {
+              advanced = true;
+              clock.set(NOW + 1_000);
+            }
+            return record;
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function"
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value;
+      },
+    }) as unknown as V2HostOptions["storage"];
+    const host = await openHost(fixture, { evaluator, clock, storage });
+    let notificationCount = 0;
+    const unsubscribe = host.subscribeWork(() => {
+      notificationCount += 1;
+    });
+    try {
+      const history = await host.getHistory(admitted.runId);
+      expect(history?.status).toBe("waiting");
+      const gateEntry = history?.entries.find((entry) => entry.kind === "gate");
+      const sleepEntry = history?.entries.find((entry) => entry.kind === "sleep");
+      sleepChildId = Number(sleepEntry?.childTaskId);
+      expect(Number.isInteger(sleepChildId)).toBe(true);
+      const baseline = notificationCount;
+      clock.set(NOW + 999);
+      armAdvance = true;
+      await host.decideGate(admitted.runId, gateEntry?.gateId as string, "yes");
+      await waitForNotificationCount(
+        () => notificationCount,
+        baseline + 2,
+        "no-terminal-child settlement deadline notification",
+      );
+      expect(advanced).toBe(true);
+      const failed = await waitForStatus(host, admitted.runId, ["failed"]);
+      expect(failed.failure?.code).toBe("run_deadline_exceeded");
+      expect(await host.listRunIds()).toEqual([admitted.runId]);
+    } finally {
+      unsubscribe();
+      await closeHost(host);
+    }
+  });
+});

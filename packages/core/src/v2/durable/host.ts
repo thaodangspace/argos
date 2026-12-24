@@ -152,6 +152,7 @@ import {
   markRunResumed,
   projectHistoryOntoRun,
 } from "./transitions.js";
+import { validateRetainedEvents } from "./events.js";
 import {
   authorizeAdmissionProject,
   createInitialAdmissionEvent,
@@ -2093,6 +2094,7 @@ export class V2Host {
     readonly history: V2HistoryDocumentValue | undefined;
     readonly state: import("../contracts.js").RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
+    readonly events: EventEnvelope[];
   }> {
     this.#assertOpen();
     return await this.#harness.commit(async (tx: Tx) => {
@@ -2110,10 +2112,28 @@ export class V2Host {
         historyRaw.runId === ""
           ? undefined
           : validateHistoryDocument(JSON.parse(JSON.stringify(historyRaw)) as unknown, runId);
+      const eventsRaw = (await tx.doc(
+        EventsDocumentFamily,
+        runId,
+        emptyEventsDocSeed(""),
+      )) as unknown as EventsDocumentValue;
+      let events: EventEnvelope[];
+      if (eventsRaw.runId === "") {
+        events = [];
+      } else {
+        try {
+          events = validateRetainedEvents({
+            runId: eventsRaw.runId,
+            events: eventsRaw.events,
+          });
+        } catch {
+          throw new ArgosV2Error("internal_error", "the stored event document is invalid");
+        }
+      }
       const state = run === undefined ? undefined : runStateEnvelopeFor(run, history);
       const gates =
         history === undefined ? [] : await this.#gateDocumentsInTx(tx, runId, true);
-      return { run, history, state, gates };
+      return { run, history, state, gates, events };
     }, this.#context);
   }
 
@@ -2431,7 +2451,10 @@ export class V2Host {
       throw new ArgosV2Error("internal_error", "the stored event document has the wrong run id");
     }
     try {
-      return validateEventSequence(value.events as unknown[]);
+      return validateRetainedEvents({
+        runId: value.runId,
+        events: value.events,
+      });
     } catch {
       throw new ArgosV2Error("internal_error", "the stored event document is invalid");
     }

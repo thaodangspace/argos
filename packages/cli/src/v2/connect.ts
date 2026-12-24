@@ -15,6 +15,7 @@ import {
   createRpcRequestId,
   daemonCallOnce,
   daemonProbe,
+  daemonStreamOnce,
   monotonicNowMs,
   type DaemonClientOptions,
   type DaemonHelloResult,
@@ -34,6 +35,8 @@ export interface EnsureDaemonOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly expectedUid?: number;
   readonly readinessTimeoutMs?: number;
+  /** Absolute `monotonicNowMs()` deadline shared across readiness, reconnect and RPC phases. */
+  readonly deadlineMs?: number;
   readonly onCandidateSpawned?: (pid: number | undefined) => void;
 }
 
@@ -68,12 +71,22 @@ function timeoutError(timeoutMs: number, lastCode?: string): ArgosV2Error {
 export async function ensureV2Daemon(
   options: EnsureDaemonOptions = {},
 ): Promise<EnsureDaemonResult> {
-  const timeoutMs = options.readinessTimeoutMs ?? V2_DAEMON_READINESS_TIMEOUT_MS;
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new ArgosV2Error("invalid_request", "readinessTimeoutMs must be a positive finite number");
-  }
   const startedAt = monotonicNowMs();
-  const deadline = startedAt + timeoutMs;
+  let timeoutMs: number;
+  let deadline: number;
+  if (options.deadlineMs !== undefined) {
+    if (!Number.isFinite(options.deadlineMs)) {
+      throw new ArgosV2Error("invalid_request", "deadlineMs must be a finite number");
+    }
+    deadline = options.deadlineMs;
+    timeoutMs = Math.max(0, Math.round(deadline - startedAt));
+  } else {
+    timeoutMs = options.readinessTimeoutMs ?? V2_DAEMON_READINESS_TIMEOUT_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new ArgosV2Error("invalid_request", "readinessTimeoutMs must be a positive finite number");
+    }
+    deadline = startedAt + timeoutMs;
+  }
   const waitedMs = (): number => Math.max(0, Math.round(monotonicNowMs() - startedAt));
   // Resolve/validate the lexical home before any spawn so a bad override never forks a child.
   const homePath = resolveDaemonHomePath({
@@ -99,7 +112,7 @@ export async function ensureV2Daemon(
         : new ArgosV2Error("daemon_unavailable", "the daemon readiness probe failed");
     }
     if (probe.kind === "ready") {
-      if (monotonicNowMs() > deadline) throw timeoutError(timeoutMs, "ETIMEDOUT");
+      if (monotonicNowMs() >= deadline) throw timeoutError(timeoutMs, "ETIMEDOUT");
       return {
         hello: probe.hello,
         identity: probe.identity,
@@ -141,16 +154,29 @@ export async function callV2Daemon(
   params: unknown,
   options: CallDaemonOptions = {},
 ): Promise<JsonValue> {
-  await ensureV2Daemon(options);
-  const requestId = options.rpcRequestId ?? createRpcRequestId();
-  const callTimeoutMs = options.timeoutMs ?? V2_DAEMON_REQUEST_TIMEOUT_MS;
-  if (!Number.isFinite(callTimeoutMs) || callTimeoutMs <= 0) {
-    throw new ArgosV2Error("invalid_request", "timeoutMs must be a positive finite number");
+  const startedAt = monotonicNowMs();
+  let deadline: number;
+  let budgetMs: number;
+  if (options.deadlineMs !== undefined) {
+    if (!Number.isFinite(options.deadlineMs)) {
+      throw new ArgosV2Error("invalid_request", "deadlineMs must be a finite number");
+    }
+    deadline = options.deadlineMs;
+    budgetMs = Math.max(0, Math.round(deadline - startedAt));
+  } else {
+    const callTimeoutMs = options.timeoutMs ?? V2_DAEMON_REQUEST_TIMEOUT_MS;
+    if (!Number.isFinite(callTimeoutMs) || callTimeoutMs <= 0) {
+      throw new ArgosV2Error("invalid_request", "timeoutMs must be a positive finite number");
+    }
+    deadline = startedAt + callTimeoutMs;
+    budgetMs = callTimeoutMs;
   }
-  const deadline = monotonicNowMs() + callTimeoutMs;
+  if (monotonicNowMs() >= deadline) throw timeoutError(budgetMs, "ETIMEDOUT");
+  await ensureV2Daemon({ ...options, deadlineMs: deadline });
+  const requestId = options.rpcRequestId ?? createRpcRequestId();
   let lastCode: string | undefined;
   for (;;) {
-    if (monotonicNowMs() >= deadline) throw timeoutError(callTimeoutMs, lastCode);
+    if (monotonicNowMs() >= deadline) throw timeoutError(budgetMs, lastCode);
     let attempt;
     try {
       attempt = await daemonCallOnce(
@@ -188,7 +214,7 @@ export async function callV2Daemon(
       lastCode = attempt.code;
     }
     const remaining = deadline - monotonicNowMs();
-    if (remaining <= 0) throw timeoutError(callTimeoutMs, lastCode);
+    if (remaining <= 0) throw timeoutError(budgetMs, lastCode);
     if (
       attempt.kind === "absent" ||
       (attempt.kind === "retry" && attempt.code === "daemon_unavailable") ||
@@ -200,12 +226,74 @@ export async function callV2Daemon(
         ...(options.home === undefined ? {} : { home: options.home }),
         ...(options.env === undefined ? {} : { env: options.env }),
         ...(options.expectedUid === undefined ? {} : { expectedUid: options.expectedUid }),
-        readinessTimeoutMs: Math.min(V2_DAEMON_READINESS_TIMEOUT_MS, Math.max(1, Math.floor(remaining))),
+        deadlineMs: deadline,
       });
       continue;
     }
     await sleep(Math.min(25, remaining));
   }
+}
+
+export type StreamDaemonOptions = CallDaemonOptions & {
+  readonly signal?: AbortSignal;
+};
+
+export type StreamDaemon = (
+  method: RpcMethod,
+  params: unknown,
+  onResult: (result: JsonValue) => boolean | void | Promise<boolean | void>,
+  options?: StreamDaemonOptions,
+) => Promise<void>;
+
+/** Auto-starting streaming RPC client used by `argos watch`. */
+export async function streamV2Daemon(
+  method: RpcMethod,
+  params: unknown,
+  onResult: (result: JsonValue) => boolean | void | Promise<boolean | void>,
+  options: StreamDaemonOptions = {},
+): Promise<void> {
+  let deadline: number;
+  if (options.deadlineMs !== undefined) {
+    if (!Number.isFinite(options.deadlineMs)) {
+      throw new ArgosV2Error("invalid_request", "deadlineMs must be a finite number");
+    }
+    deadline = options.deadlineMs;
+  } else {
+    deadline = monotonicNowMs() + (options.timeoutMs ?? V2_DAEMON_REQUEST_TIMEOUT_MS);
+  }
+  await ensureV2Daemon({ ...options, deadlineMs: deadline });
+  const requestId = options.rpcRequestId ?? createRpcRequestId();
+  const attempt = await daemonStreamOnce(
+    {
+      ...(options.home === undefined ? {} : { home: options.home }),
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.expectedUid === undefined ? {} : { expectedUid: options.expectedUid }),
+      deadlineMs: deadline,
+    },
+    method,
+    params,
+    {
+      id: requestId,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      onResult,
+    },
+  );
+  if (attempt.kind === "ok") return;
+  if (attempt.kind === "rpc_error") {
+    throw new ArgosV2Error(
+      attempt.error.code,
+      attempt.error.message,
+      attempt.error.runId === undefined ? {} : { runId: attempt.error.runId },
+    );
+  }
+  if (attempt.kind === "fatal") {
+    throw new ArgosV2Error(attempt.code, attempt.message);
+  }
+  // The stream was interrupted before a clean end; reconnect with the last committed cursor.
+  throw new ArgosV2Error(
+    "daemon_unavailable",
+    "the watch stream was interrupted; reconnect with --after <last cursor>",
+  );
 }
 
 export type { DaemonClientOptions };

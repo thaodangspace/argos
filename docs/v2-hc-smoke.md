@@ -1,10 +1,13 @@
 # Argos v2 Phase 11 real `hc` smoke (`npm run test:v2:hc`)
 
-This is the opt-in real-adapter check for the Phase 11 vertical slice. It is deliberately separate
-from `npm test` and `npm run test:e2e`: it starts a real operator-provisioned `hc` 0.1.23 core and
-runs two deterministic local fixture calls through the built v2 CLI, an isolated daemon, a new
-client `wait`, and a repeat across daemon death. A missing prerequisite **fails** the check; it is
-never skipped. No model, external agent, host `hc` service, user template, or network is used.
+This is the opt-in real-adapter check for the Phase 11 vertical slice and the Phase 14 §2 review
+journey. It is deliberately separate from `npm test` and `npm run test:e2e`: it starts a real
+operator-provisioned `hc` 0.1.23 core and runs two deterministic local fixture calls plus the exact
+§2 review workflow (file and stdin, clear/zero reviews, gate accept/reject with `wait --until
+gate-or-terminal`, `watch --jsonl`, `status` and `decide`) through the built v2 CLI, an isolated
+daemon, a new client `wait`, and a repeat across daemon death. A missing prerequisite **fails** the
+check; it is never skipped. No model, external agent, host `hc` service, user template, or network
+is used.
 
 ## Prerequisites
 
@@ -27,7 +30,11 @@ falling back to a default endpoint. Before any terminal action this suite assert
 endpoint is `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`, lies under the temp root, and did not
 pre-exist. The template `argos-v2-smoke` is generated fresh in the temp
 `XDG_CONFIG_HOME/herdr-core/templates` and runs the copied deterministic fixture
-`packages/core/test/e2e/v2/fixtures/hc-worker.mjs` with the absolute Node executable.
+`packages/core/test/e2e/v2/fixtures/hc-worker.mjs` with the absolute Node executable. The fixture
+answers `Call one`/`Call two` as `{step, ok}` and also answers the §2 review prompts: a planner
+goal returns bounded `{areas}` (zero goal → `[]`, blocked/risk goal → `["login","billing"]`,
+failure goal → `["good","bad"]`, otherwise `["login","session"]`), and `Review <area> for: <goal>`
+returns `{blocked, summary}` with billing/risk areas blocked.
 
 ## Commands (exact, repeatable)
 
@@ -97,6 +104,19 @@ HC_BIN=/home/dt/.local/bin/hc npm run test:v2:hc'
    Only the owned hc core and daemons are touched; the host's default `hc` service is never
    started, queried or stopped.
 
+5. **§2 review journey on the same isolated core (Phase 14).** `argos validate review.ts --json`
+   succeeds; a file run with `{"goal":"Review the login flow"}` completes `result: "clear"` with
+   two settled reviews (`login:ok`, `session:ok`), a `watch --jsonl` event stream ending in
+   `watch_end` and no prompt/summary leakage in status or events. A file run with
+   `{"goal":"Review the risks in login"}` parks at the gate (`wait --until gate-or-terminal`
+   reports one pending `Accept the reported risks?` gate), `decide ... accept` completes it
+   (`result: "accept"`, `billing` blocked), `watch --jsonl` carries `gate_decided` and
+   `run_completed`, and `wait` returns the terminal value. A stdin run (`run -`) with a risk goal is
+   decided `reject` and completes `result: "reject"`. A `{"goal":"Review zero areas"}` run
+   launches no reviewer and completes `result: "clear", reviews: []`. The isolated hc core reports
+   `live: 0, finished: 0` afterwards. Every command is the exact §2 CLI form with `--json` /
+   `--jsonl`; no fake switch is injected into the shipped CLI.
+
 The fixture program reports OSC 7501 `idle` before reading its prompt, `working`, clears the
 screen, writes exactly one independently verifiable block
 
@@ -147,6 +167,12 @@ The test's `finally` block (and each cleanup step) handles only resources it cre
   `terminal.rm` and reports unresolved cleanup explicitly instead of claiming rollback. A
   `launch_uncertain` suspension records the unresolved remote worker separately; an operator must
   reconcile it.
+- **Streaming limits.** `watch --jsonl` streams a bounded retained event window (`queuedEvents`
+  configured in the operator policy) with monotonic per-run cursors. If an older cursor has
+  expired, reconnect explicitly with `watch <runId> --snapshot --jsonl` or with `--after <last
+  cursor>` while it is still retained; a slow reading peer is detached rather than blocking
+  commits. See `docs/v2-cli.md` for frame shapes, exit codes (0–4), stderr error records and the
+  reconnect procedure.
 - **Read-only is trusted-worker intent.** `hc` runs with the operator's local authority; the policy
   accepts only `trusted` workers and `read-only` hc mode, which is not an enforced sandbox.
 - **No shipped test switches.** The real suite injects nothing into shipped binaries: it uses the

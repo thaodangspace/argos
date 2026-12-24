@@ -46,6 +46,7 @@ import {
   RpcFrameDecoder,
   V2_CONTRACT_VERSION,
   V2_PROTOCOL_MAJOR,
+  V2_RPC_MAX_FRAME_BYTES,
   V2_WORK_METHODS,
   buildRpcRequest,
   encodeRpcWireFrame,
@@ -72,6 +73,12 @@ export const V2_DAEMON_READINESS_TIMEOUT_MS = 10_000;
 export const V2_DAEMON_CONNECT_TIMEOUT_MS = 1_000;
 /** Default request budget for one daemon RPC attempt when no absolute deadline is supplied. */
 export const V2_DAEMON_REQUEST_TIMEOUT_MS = 30_000;
+/** Client-side bound for decoded frames queued while a stream consumer is busy. */
+export const V2_CLIENT_MAX_PENDING_FRAMES = 8;
+/** Client-side byte bound for decoded frames queued while a stream consumer is busy. */
+export const V2_CLIENT_MAX_PENDING_BYTES = V2_RPC_MAX_FRAME_BYTES * 2;
+/** Client-side raw decoder burst bound (one partial frame plus an incoming socket burst). */
+export const V2_CLIENT_MAX_BUFFERED_BYTES = V2_RPC_MAX_FRAME_BYTES * 4 + 4;
 
 export function monotonicNowMs(): number {
   return Number(process.hrtime.bigint()) / 1_000_000;
@@ -211,16 +218,25 @@ class ClientChannelError extends Error {
   }
 }
 
+interface PendingClientFrame {
+  readonly value: JsonValue;
+  readonly bytes: number;
+}
+
 class ClientSocketChannel {
   readonly #socket: Socket;
-  readonly #decoder = new RpcFrameDecoder();
-  #frames: JsonValue[] = [];
+  readonly #decoder = new RpcFrameDecoder({
+    maxBufferedBytes: V2_CLIENT_MAX_BUFFERED_BYTES,
+  });
+  #frames: PendingClientFrame[] = [];
+  #pendingBytes = 0;
+  #paused = false;
   #decoderFailure: ClientChannelError | undefined;
   #waiter:
     | {
         readonly resolve: (value: JsonValue) => void;
         readonly reject: (error: ClientChannelError) => void;
-        readonly timer: ReturnType<typeof setTimeout>;
+        readonly timer: ReturnType<typeof setTimeout> | undefined;
       }
     | undefined;
   #closed = false;
@@ -237,31 +253,98 @@ class ClientSocketChannel {
     });
   }
 
-  #onData(chunk: Buffer): void {
-    let frames: JsonValue[];
+  #recordDecoderFailure(error: unknown): ClientChannelError {
+    const code = isArgosV2Error(error) ? error.code : "invalid_frame";
+    const message = error instanceof Error ? error.message.slice(0, 300) : "invalid daemon frame";
+    const failure = new ClientChannelError(code, message);
+    this.#decoderFailure = failure;
+    this.#fail(failure);
     try {
-      frames = this.#decoder.push(chunk);
+      this.#socket.destroy();
+    } catch {
+      // Already closed.
+    }
+    return failure;
+  }
+
+  #deliver(frame: PendingClientFrame): void {
+    if (this.#waiter !== undefined) {
+      const waiter = this.#waiter;
+      this.#waiter = undefined;
+      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+      waiter.resolve(frame.value);
+      return;
+    }
+    this.#frames.push(frame);
+    this.#pendingBytes += frame.bytes;
+  }
+
+  #drainDecoder(): void {
+    while (
+      this.#frames.length < V2_CLIENT_MAX_PENDING_FRAMES &&
+      this.#pendingBytes < V2_CLIENT_MAX_PENDING_BYTES
+    ) {
+      const size = this.#decoder.peekNextSize();
+      if (size === undefined) return;
+      if (
+        this.#frames.length > 0 &&
+        this.#pendingBytes + size > V2_CLIENT_MAX_PENDING_BYTES
+      ) {
+        return;
+      }
+      const frame = this.#decoder.takeNext();
+      if (frame === undefined) return;
+      this.#deliver(frame);
+      if (
+        this.#frames.length >= V2_CLIENT_MAX_PENDING_FRAMES ||
+        this.#pendingBytes >= V2_CLIENT_MAX_PENDING_BYTES
+      ) {
+        return;
+      }
+    }
+  }
+
+  #applyBackpressure(): void {
+    if (this.#closed || this.#decoderFailure !== undefined) return;
+    let moreBuffered: boolean;
+    try {
+      moreBuffered = this.#decoder.peekNextSize() !== undefined;
     } catch (error) {
-      const code = isArgosV2Error(error) ? error.code : "invalid_frame";
-      const message = error instanceof Error ? error.message.slice(0, 300) : "invalid daemon frame";
-      this.#decoderFailure = new ClientChannelError(code, message);
-      this.#fail(this.#decoderFailure);
-      try {
-        this.#socket.destroy();
-      } catch {
-        // Already closed.
+      this.#recordDecoderFailure(error);
+      return;
+    }
+    const overLimit =
+      this.#frames.length >= V2_CLIENT_MAX_PENDING_FRAMES ||
+      this.#pendingBytes >= V2_CLIENT_MAX_PENDING_BYTES;
+    if (overLimit || moreBuffered) {
+      if (!this.#paused) {
+        this.#paused = true;
+        try {
+          this.#socket.pause();
+        } catch {
+          // Already closed.
+        }
       }
       return;
     }
-    for (const frame of frames) {
-      if (this.#waiter !== undefined) {
-        const waiter = this.#waiter;
-        this.#waiter = undefined;
-        clearTimeout(waiter.timer);
-        waiter.resolve(frame);
-      } else {
-        this.#frames.push(frame);
+    if (this.#paused) {
+      this.#paused = false;
+      try {
+        this.#socket.resume();
+      } catch {
+        // Already closed.
       }
+    }
+  }
+
+  #onData(chunk: Buffer): void {
+    if (this.#decoderFailure !== undefined) return;
+    try {
+      this.#decoder.append(chunk);
+      this.#drainDecoder();
+      this.#applyBackpressure();
+    } catch (error) {
+      this.#recordDecoderFailure(error);
     }
   }
 
@@ -269,7 +352,7 @@ class ClientSocketChannel {
     if (this.#waiter !== undefined) {
       const waiter = this.#waiter;
       this.#waiter = undefined;
-      clearTimeout(waiter.timer);
+      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
       waiter.reject(error);
     }
   }
@@ -290,17 +373,45 @@ class ClientSocketChannel {
     }
   }
 
-  readFrame(timeoutMs: number): Promise<JsonValue> {
+  readFrame(timeoutMs: number | null): Promise<JsonValue> {
     if (this.#decoderFailure !== undefined) return Promise.reject(this.#decoderFailure);
+    if (this.#frames.length === 0) {
+      try {
+        this.#drainDecoder();
+      } catch (error) {
+        return Promise.reject(this.#recordDecoderFailure(error));
+      }
+    }
     const existing = this.#frames.shift();
-    if (existing !== undefined) return Promise.resolve(existing);
+    if (existing !== undefined) {
+      this.#pendingBytes -= existing.bytes;
+      try {
+        this.#drainDecoder();
+      } catch (error) {
+        const failure = this.#recordDecoderFailure(error);
+        if (this.#frames.length === 0 && this.#waiter === undefined) {
+          return Promise.reject(failure);
+        }
+      }
+      this.#applyBackpressure();
+      return Promise.resolve(existing.value);
+    }
+    if (this.#decoderFailure !== undefined) return Promise.reject(this.#decoderFailure);
+    this.#applyBackpressure();
     if (this.#closed) return Promise.reject(new ClientChannelError("ECONNCLOSED", "daemon socket closed"));
-    if (timeoutMs <= 0) return Promise.reject(new ClientChannelError("ETIMEDOUT", "daemon response timed out"));
+    if (timeoutMs !== null && timeoutMs <= 0) {
+      return Promise.reject(new ClientChannelError("ETIMEDOUT", "daemon response timed out"));
+    }
     return new Promise<JsonValue>((resolveRead, rejectRead) => {
-      const timer = setTimeout(() => {
-        if (this.#waiter !== undefined && this.#waiter.resolve === resolveRead) this.#waiter = undefined;
-        rejectRead(new ClientChannelError("ETIMEDOUT", "timed out waiting for a daemon response"));
-      }, timeoutMs);
+      const timer =
+        timeoutMs === null
+          ? undefined
+          : setTimeout(() => {
+              if (this.#waiter !== undefined && this.#waiter.resolve === resolveRead) {
+                this.#waiter = undefined;
+              }
+              rejectRead(new ClientChannelError("ETIMEDOUT", "timed out waiting for a daemon response"));
+            }, timeoutMs);
       this.#waiter = { resolve: resolveRead, reject: rejectRead, timer };
     });
   }
@@ -548,7 +659,7 @@ async function connectAndHandshake(
         }
         return genericHandshakeError("invalid_rpc", "the daemon handshake failed");
       }
-      if (monotonicNowMs() > deadlineMs) {
+      if (remainingMs(deadlineMs) <= 0) {
         return { kind: "retry", code: "ETIMEDOUT", message: "deadline passed during the handshake" };
       }
       let response: RpcResponseEnvelope;
@@ -579,6 +690,9 @@ async function connectAndHandshake(
       "invalid_request",
       "hello params",
     );
+    if (remainingMs(deadlineMs) <= 0) {
+      return { kind: "retry", code: "ETIMEDOUT", message: "deadline passed before the handshake request" };
+    }
     channel.write(buildRpcRequest(challengeRequestId, "daemon.hello", challengeParams));
     const challengeResponse = await readResponse(challengeRequestId);
     if ("kind" in challengeResponse) return challengeResponse;
@@ -623,6 +737,9 @@ async function connectAndHandshake(
       "invalid_request",
       "hello proof params",
     );
+    if (remainingMs(deadlineMs) <= 0) {
+      return { kind: "retry", code: "ETIMEDOUT", message: "deadline passed before the handshake proof" };
+    }
     channel.write(buildRpcRequest(proofRequestId, "daemon.hello", proofParams));
     const helloResponse = await readResponse(proofRequestId);
     if ("kind" in helloResponse) return helloResponse;
@@ -674,7 +791,7 @@ export async function daemonProbe(options: DaemonClientOptions = {}): Promise<Da
   const handshake = await connectAndHandshake(options, deadlineMs);
   if (handshake.kind !== "ok") return handshake;
   try {
-    if (monotonicNowMs() > deadlineMs) {
+    if (remainingMs(deadlineMs) <= 0) {
       return { kind: "retry", code: "ETIMEDOUT", message: "readiness deadline passed after the handshake" };
     }
     if (!handshake.hello.ready || handshake.hello.draining) {
@@ -717,13 +834,17 @@ export async function daemonCallOnce(
     if (V2_WORK_METHODS.has(method) && (!handshake.hello.ready || handshake.hello.draining)) {
       return { kind: "retry", code: "daemon_unavailable", message: "the daemon is not ready for new work" };
     }
+    const sendBudget = remainingMs(deadlineMs);
+    if (sendBudget <= 0) {
+      return { kind: "retry", code: "ETIMEDOUT", message: "deadline passed before sending the request" };
+    }
     channel.write(request);
     const budget = remainingMs(deadlineMs);
     if (budget <= 0) {
       return { kind: "retry", code: "ETIMEDOUT", message: "deadline passed before sending the request" };
     }
     const raw = await channel.readFrame(budget);
-    if (monotonicNowMs() > deadlineMs) {
+    if (remainingMs(deadlineMs) <= 0) {
       return {
         kind: "retry",
         code: "ETIMEDOUT",
@@ -767,6 +888,100 @@ export async function daemonCallOnce(
     }
     return fatalFromError(error);
   } finally {
+    channel.close();
+  }
+}
+
+export interface DaemonStreamCallOptions {
+  /** Reuse this RPC envelope id across a transport retry (default: fresh random id). */
+  readonly id?: string;
+  /** Abort the live stream; the socket is closed without cancelling any run. */
+  readonly signal?: AbortSignal;
+  /** Return false to stop reading after a frame (for example a clean watch end frame). */
+  readonly onResult: (result: JsonValue) => boolean | void | Promise<boolean | void>;
+}
+
+export type DaemonStreamAttempt =
+  | { readonly kind: "ok" }
+  | { readonly kind: "rpc_error"; readonly error: RpcErrorPayload }
+  | { readonly kind: "absent"; readonly code: "socket_absent"; readonly message: string }
+  | { readonly kind: "retry"; readonly code: string; readonly message: string }
+  | { readonly kind: "fatal"; readonly code: V2ErrorCode; readonly message: string };
+
+/**
+ * Open one authenticated request whose response may be a sequence of bounded frames (for
+ * `events.watch`). Handshake and connect share the supplied absolute deadline; after the
+ * handshake each frame is awaited without an artificial timeout until the stream ends, the peer
+ * sends an error frame, or `signal` aborts. Transport loss mid-stream is reported as `retry`
+ * (the caller reconnects with its last committed cursor; nothing is cancelled).
+ */
+export async function daemonStreamOnce(
+  options: DaemonClientOptions,
+  method: RpcMethod,
+  params: unknown,
+  callOptions: DaemonStreamCallOptions,
+): Promise<DaemonStreamAttempt> {
+  const deadlineMs = options.deadlineMs ?? monotonicNowMs() + (options.timeoutMs ?? V2_DAEMON_REQUEST_TIMEOUT_MS);
+  const requestId = callOptions.id ?? createRpcRequestId();
+  let request: RpcRequestEnvelope;
+  try {
+    request = buildRpcRequest(requestId, method, params);
+  } catch (error) {
+    const failure = fatalFromError(error);
+    return { kind: "fatal", code: failure.code, message: failure.message };
+  }
+  const handshake = await connectAndHandshake(options, deadlineMs);
+  if (handshake.kind !== "ok") return handshake;
+  const channel = handshake.channel;
+  const onAbort = (): void => channel.close();
+  const aborted = (): boolean => callOptions.signal?.aborted === true;
+  if (aborted()) {
+    channel.close();
+    return { kind: "ok" };
+  }
+  callOptions.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    if (V2_WORK_METHODS.has(method) && (!handshake.hello.ready || handshake.hello.draining)) {
+      return { kind: "retry", code: "daemon_unavailable", message: "the daemon is not ready for new work" };
+    }
+    if (remainingMs(deadlineMs) <= 0) {
+      return { kind: "retry", code: "ETIMEDOUT", message: "deadline passed before sending the request" };
+    }
+    channel.write(request);
+    for (;;) {
+      const raw = await channel.readFrame(null);
+      if (aborted()) return { kind: "ok" };
+      let response: RpcResponseEnvelope;
+      try {
+        response = parseResponseEnvelope(raw);
+      } catch (error) {
+        const failure = fatalFromError(error);
+        return { kind: "fatal", code: failure.code, message: failure.message };
+      }
+      if (response.id !== requestId) {
+        return { kind: "fatal", code: "invalid_rpc", message: "daemon response id does not match the request" };
+      }
+      if (!response.ok) {
+        return { kind: "rpc_error", error: response.error };
+      }
+      const keepReading = await callOptions.onResult(response.result);
+      if (keepReading === false) return { kind: "ok" };
+    }
+  } catch (error) {
+    if (aborted()) return { kind: "ok" };
+    if (error instanceof ClientChannelError) {
+      if (error.code === "ETIMEDOUT" || error.code === "ECONNRESET" || error.code === "ECONNCLOSED" || error.code === "EPIPE") {
+        return { kind: "retry", code: error.code, message: error.message };
+      }
+      if (isV2ErrorCodeName(error.code)) {
+        return { kind: "fatal", code: error.code, message: error.message.slice(0, 300) };
+      }
+      return { kind: "fatal", code: "invalid_rpc", message: error.message.slice(0, 300) };
+    }
+    const failure = fatalFromError(error);
+    return { kind: "fatal", code: failure.code, message: failure.message };
+  } finally {
+    callOptions.signal?.removeEventListener("abort", onAbort);
     channel.close();
   }
 }

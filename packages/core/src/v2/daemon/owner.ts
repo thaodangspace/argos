@@ -12,7 +12,7 @@
 import { randomBytes } from "node:crypto";
 
 import { ArgosV2Error, type V2ErrorCode } from "../errors.js";
-import type { RunStateEnvelope } from "../contracts.js";
+import type { EventEnvelope, RunStateEnvelope } from "../contracts.js";
 import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
 import type { GateDecisionRecord, GateDecisionRequestOptions } from "../durable/gates.js";
 import { createHcClient } from "../../hc/client.js";
@@ -96,6 +96,7 @@ export interface V2DaemonHost {
     readonly history: V2HistoryDocumentValue | undefined;
     readonly state: RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
+    readonly events?: EventEnvelope[];
   }>;
   decideGate?(
     runId: string,

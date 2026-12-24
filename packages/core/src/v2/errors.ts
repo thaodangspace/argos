@@ -11,6 +11,7 @@ export const V2_ERROR_CODES = [
   "attempt_timeout",
   "compilation_failed",
   "compilation_timeout",
+  "cursor_expired",
   "cycle_detected",
   "daemon_unavailable",
   "depth_exceeded",

@@ -18,7 +18,7 @@ import {
 import { ArgosV2Error } from "../errors.js";
 import type { JsonValue } from "../json.js";
 import type { V2PolicyLimits } from "../limits.js";
-import { checkEventCapacity } from "./budgets.js";
+import { retainEvent } from "./events.js";
 import type {
   EventsDocumentValue,
   RunDocumentValue,
@@ -57,10 +57,6 @@ export function appendRunEvent(
   if (cursor < 1) {
     throw new ArgosV2Error("invalid_event", "event cursor must be positive");
   }
-  const capacity = checkEventCapacity(events.events.length + 1, limits, options.terminalFailure === true);
-  if (capacity !== null) {
-    throw new ArgosV2Error(capacity.code, capacity.message);
-  }
   const raw: unknown = {
     protocol: V2_PROTOCOL_MAJOR,
     version: V2_CONTRACT_VERSION,
@@ -72,7 +68,7 @@ export function appendRunEvent(
     ...(options.detail === undefined ? {} : { detail: options.detail }),
   };
   const event = validateEventEnvelope(raw);
-  events.events.push(event as unknown as JsonValue);
+  retainEvent(events, event, limits, options.terminalFailure === true);
   history.cursor = cursor;
   return event;
 }
@@ -84,7 +80,6 @@ export function appendStartedEvent(
   limits: V2PolicyLimits,
 ): void {
   if (history.started) return;
-  if (checkEventCapacity(events.events.length + 1, limits, false) !== null) return;
   appendRunEvent(history, events, { kind: "run_started" }, at, limits);
   history.started = true;
 }

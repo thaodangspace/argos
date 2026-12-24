@@ -402,7 +402,7 @@ describe("v2 Phase 11 CLI inspection, control and wait", () => {
     const timeoutJson = JSON.parse(timeoutIo.stdout) as Record<string, unknown>;
     expect(timeoutJson["code"]).toBe("timed_out");
     expect(timeoutJson["runId"]).toBe("run-w");
-    expect(neverDaemon.calls.map((call) => call.method)).toEqual(["run.wait"]);
+    expect(neverDaemon.calls).toHaveLength(0);
 
     const invalidIo = captureIo();
     expect(await runWaitCommand(["run-w", "--timeout", "5x", "--json"], invalidIo.io, {

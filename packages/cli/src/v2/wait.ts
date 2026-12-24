@@ -6,7 +6,7 @@
  * explicit wait prints the terminal value; completed exits 0 while failed/cancelled exits 1.
  */
 
-import { ArgosV2Error } from "@thaodangspace/argos-core/v2/errors";
+import { ArgosV2Error, isArgosV2Error } from "@thaodangspace/argos-core/v2/errors";
 import {
   RunWaitResultSchema,
   V2_RUN_WAIT_MAX_SLICE_MS,
@@ -31,7 +31,7 @@ import {
 import type { V2CliIo } from "./validate.js";
 
 const WAIT_USAGE =
-  "usage: argos wait <runId> --timeout <duration> [--home <dir>] [--json]\n";
+  "usage: argos wait <runId> --timeout <duration> [--until terminal|gate-or-terminal] [--home <dir>] [--json]\n";
 
 export async function runWaitCommand(
   argv: readonly string[],
@@ -39,7 +39,7 @@ export async function runWaitCommand(
   options: V2CommandOptions = {},
 ): Promise<number> {
   const parsed = parseCliArgs(argv, {
-    valueFlags: ["--timeout", "--home"],
+    valueFlags: ["--timeout", "--until", "--home"],
     booleanFlags: ["--json"],
   });
   const json = parseCliBool(parsed, "--json") || argv.includes("--json");
@@ -68,29 +68,60 @@ export async function runWaitCommand(
   try {
     const runId = validateRunIdText(parsed.positionals[0] as string);
     const timeoutMs = parseDurationMs(timeoutText, "--timeout");
+    const untilText = parseCliString(parsed, "--until");
+    if (untilText !== undefined && untilText !== "terminal" && untilText !== "gate-or-terminal") {
+      throw new ArgosV2Error("invalid_request", "--until must be terminal or gate-or-terminal");
+    }
+    const until = untilText as "terminal" | "gate-or-terminal" | undefined;
     const home = parseCliString(parsed, "--home");
     const deadline = monotonicNowMs() + timeoutMs;
+    const timeoutFailure = (): ArgosV2Error =>
+      new ArgosV2Error(
+        "timed_out",
+        `wait timed out after ${String(timeoutMs)} ms waiting for run ${runId}`,
+        { runId },
+      );
     const call = options.callDaemon ?? defaultCallDaemon;
     for (;;) {
-      const remaining = Math.max(0, deadline - monotonicNowMs());
+      const remaining = deadline - monotonicNowMs();
+      if (remaining <= 0) throw timeoutFailure();
       const slice = Math.max(
         0,
-        Math.floor(Math.min(remaining, V2_RUN_WAIT_MAX_SLICE_MS)),
+        Math.min(Math.floor(remaining), V2_RUN_WAIT_MAX_SLICE_MS),
       );
       const callOptions: CallDaemonOptions = {
         ...(options.env === undefined ? {} : { env: options.env }),
         ...(home === undefined ? {} : { home }),
-        readinessTimeoutMs: Math.max(250, Math.min(10_000, remaining === 0 ? 250 : remaining)),
-        timeoutMs: Math.max(1_000, slice + 1_000),
+        deadlineMs: deadline,
       };
-      const raw = await call("run.wait", { runId, timeoutMs: slice }, callOptions);
+      const params: Record<string, unknown> = { runId, timeoutMs: slice };
+      if (until !== undefined) params["until"] = until;
+      let raw: unknown;
+      try {
+        raw = await call("run.wait", params, callOptions);
+      } catch (error) {
+        if (
+          isArgosV2Error(error) &&
+          (error.code === "daemon_unavailable" || error.code === "timed_out") &&
+          deadline - monotonicNowMs() <= 0
+        ) {
+          throw timeoutFailure();
+        }
+        throw error;
+      }
+      if (deadline - monotonicNowMs() <= 0) throw timeoutFailure();
       const result = parseStrictResult(
         RunWaitResultSchema,
         raw,
         "invalid_rpc",
         "run.wait result",
       );
-      if (result.terminal) {
+      const gateReached =
+        until === "gate-or-terminal" &&
+        result.gates !== undefined &&
+        result.gates.some((gate) => gate.status === "pending");
+      const suspended = result.status === "suspended";
+      if (result.terminal || gateReached || suspended) {
         if (json) {
           writeJson(io, result);
         } else {
@@ -101,16 +132,23 @@ export async function runWaitCommand(
           if (result.status === "failed" && result.failure !== undefined && result.failure !== null) {
             io.stdout(`failure ${result.failure.code}: ${result.failure.message}\n`);
           }
+          if (suspended && result.suspensionReason !== undefined) {
+            io.stdout(`suspended: ${result.suspensionReason}\n`);
+          }
+          for (const gate of result.gates ?? []) {
+            if (gate.status !== "pending") continue;
+            io.stdout(
+              `gate ${gate.gateId} pending question=${JSON.stringify(gate.question)} choices=${gate.choices.join(",")}\n`,
+            );
+          }
         }
-        return result.status === "completed" ? V2_EXIT_OK : V2_EXIT_RUNTIME;
+        if (result.terminal) {
+          return result.status === "completed" ? V2_EXIT_OK : V2_EXIT_RUNTIME;
+        }
+        return V2_EXIT_OK;
       }
-      if (monotonicNowMs() >= deadline) break;
+      if (deadline - monotonicNowMs() <= 0) throw timeoutFailure();
     }
-    throw new ArgosV2Error(
-      "timed_out",
-      `wait timed out after ${String(timeoutMs)} ms waiting for run ${runId}`,
-      { runId },
-    );
   } catch (error) {
     return writeCommandFailure(io, json, error);
   }
