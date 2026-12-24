@@ -1,1 +1,0 @@
-Global reviewer instructions.

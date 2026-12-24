@@ -35,7 +35,7 @@ import { createHcClient, resolveHcSocket } from "../../../src/hc/client.js";
 import { V2_PROPOSED_LIMITS } from "../../../src/v2/limits.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
-const cliEntry = join(repoRoot, "packages/cli/dist/v2/index.js");
+const cliEntry = join(repoRoot, "packages/cli/dist/index.js");
 const workerFixture = fileURLToPath(new URL("./fixtures/hc-worker.mjs", import.meta.url));
 const sourceFixture = fileURLToPath(new URL("./fixtures/two-calls.ts.txt", import.meta.url));
 const reviewFixture = join(repoRoot, "packages/sdk/examples/review.ts");

@@ -17,6 +17,7 @@ import { normalizeHcRoutingEnv } from "@thaodangspace/argos-core/v2/rpc";
 
 export const V2_DAEMON_INTERNAL_SUBCOMMAND = "__serve";
 export const V2_DAEMON_ENTRY_FILE = "index.js";
+const PUBLIC_ENTRY_URL = new URL("../index.js", import.meta.url);
 
 export interface DaemonSpawnSpec {
   readonly command: string;
@@ -73,8 +74,7 @@ export function daemonSpawnSpec(options: DaemonSpawnOptions): DaemonSpawnSpec {
   const home = safeParentValue(parentEnv["HOME"], true);
   if (home !== undefined) env["HOME"] = home;
   Object.assign(env, normalizeHcRoutingEnv(parentEnv));
-  const entryPath =
-    options.entryPath ?? fileURLToPath(new URL(`./${V2_DAEMON_ENTRY_FILE}`, import.meta.url));
+  const entryPath = options.entryPath ?? fileURLToPath(PUBLIC_ENTRY_URL);
   if (!isAbsolute(entryPath) || entryPath.includes("\0")) {
     throw new ArgosV2Error("internal_error", "the installed CLI entry path is invalid");
   }
@@ -120,5 +120,5 @@ export function spawnDaemonDetached(options: DaemonSpawnOptions): { readonly pid
 
 /** Directory containing the installed development CLI entry (diagnostic helper). */
 export function installedCliEntryDirectory(): string {
-  return dirname(fileURLToPath(new URL(`./${V2_DAEMON_ENTRY_FILE}`, import.meta.url)));
+  return dirname(fileURLToPath(PUBLIC_ENTRY_URL));
 }

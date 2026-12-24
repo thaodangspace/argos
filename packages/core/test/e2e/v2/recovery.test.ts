@@ -30,7 +30,7 @@ import { encodeFramedStructuredResult } from "../../../src/v2/adapters/result.js
 import { createFakeHcPort } from "../../v2/fakes/hc.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
-const cliEntry = join(repoRoot, "packages/cli/dist/v2/index.js");
+const cliEntry = join(repoRoot, "packages/cli/dist/index.js");
 const coreDist = join(repoRoot, "packages/core/dist/v2");
 const hostModuleUrl = pathToFileURL(join(coreDist, "durable/host.js")).href;
 const ownerModuleUrl = pathToFileURL(join(coreDist, "daemon/owner.js")).href;

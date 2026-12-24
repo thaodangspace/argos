@@ -71,7 +71,7 @@ import {
 import { createFakeHcPort } from "../../v2/fakes/hc.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
-const cliEntry = join(repoRoot, "packages/cli/dist/v2/index.js");
+const cliEntry = join(repoRoot, "packages/cli/dist/index.js");
 const coreDist = join(repoRoot, "packages/core/dist");
 const lockModulePath = join(coreDist, "v2/platform/lock.js");
 const clientModulePath = join(coreDist, "v2/rpc/client.js");
@@ -1450,10 +1450,11 @@ async function loadCliModules(): Promise<{
   readonly connect: CliConnectModule;
 }> {
   if (cachedCliModules !== undefined) return cachedCliModules;
-  const base = join(repoRoot, "packages/cli/dist/v2");
-  const index = (await import(pathToFileURL(join(base, "index.js")).href)) as CliIndexModule;
-  const daemon = (await import(pathToFileURL(join(base, "daemon.js")).href)) as CliDaemonModule;
-  const connect = (await import(pathToFileURL(join(base, "connect.js")).href)) as CliConnectModule;
+  const cliDist = join(repoRoot, "packages/cli/dist");
+  const v2Dist = join(cliDist, "v2");
+  const index = (await import(pathToFileURL(join(cliDist, "index.js")).href)) as CliIndexModule;
+  const daemon = (await import(pathToFileURL(join(v2Dist, "daemon.js")).href)) as CliDaemonModule;
+  const connect = (await import(pathToFileURL(join(v2Dist, "connect.js")).href)) as CliConnectModule;
   cachedCliModules = { index, daemon, connect };
   return cachedCliModules;
 }

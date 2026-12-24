@@ -2,14 +2,14 @@
   "name": "@thaodangspace/argos-core",
   "version": "0.1.6",
   "type": "module",
-  "description": "Argos playbook loader, engine, RPC server, and Paseo adapter",
+  "description": "Argos v2 durable workflow engine, isolated evaluator and hc worker runtime",
   "license": "MIT",
   "keywords": [
     "argos",
-    "paseo",
-    "playbook",
     "workflow",
-    "orchestration"
+    "durable",
+    "hc",
+    "herdr-core"
   ],
   "repository": {
     "type": "git",
@@ -30,54 +30,6 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./paths": {
-      "types": "./dist/paths.d.ts",
-      "import": "./dist/paths.js"
-    },
-    "./playbook": {
-      "types": "./dist/playbook/index.d.ts",
-      "import": "./dist/playbook/index.js"
-    },
-    "./engine": {
-      "types": "./dist/engine/index.d.ts",
-      "import": "./dist/engine/index.js"
-    },
-    "./durable": {
-      "types": "./dist/durable/index.d.ts",
-      "import": "./dist/durable/index.js"
-    },
-    "./paseo": {
-      "types": "./dist/paseo/index.d.ts",
-      "import": "./dist/paseo/index.js"
-    },
-    "./hc": {
-      "types": "./dist/hc/index.d.ts",
-      "import": "./dist/hc/index.js"
-    },
-    "./rex": {
-      "types": "./dist/rex/index.d.ts",
-      "import": "./dist/rex/index.js"
-    },
-    "./git": {
-      "types": "./dist/git/index.d.ts",
-      "import": "./dist/git/index.js"
-    },
-    "./rpc": {
-      "types": "./dist/rpc/index.d.ts",
-      "import": "./dist/rpc/index.js"
-    },
-    "./rpc/contracts": {
-      "types": "./dist/rpc/contracts.d.ts",
-      "import": "./dist/rpc/contracts.js"
-    },
-    "./view": {
-      "types": "./dist/view/index.d.ts",
-      "import": "./dist/view/index.js"
-    },
-    "./rpc/server": {
-      "types": "./dist/rpc/server.d.ts",
-      "import": "./dist/rpc/server.js"
     },
     "./v2/contracts": {
       "types": "./dist/v2/contracts.d.ts",
@@ -102,12 +54,15 @@
   },
   "files": [
     "dist",
-    "assets",
+    "assets/v2/helper.mjs",
+    "assets/v2/native.c",
+    "assets/v2/argos-sdk.d.ts",
+    "assets/v2/argos-sdk-runtime.js",
     "!dist/.tsbuildinfo"
   ],
   "scripts": {
-    "build": "tsc -b",
-    "prepublishOnly": "npm run build",
+    "build": "node ../../scripts/clean-dist.mjs core && tsc -b",
+    "prepublishOnly": "node ../../scripts/check-version.mjs --require-v2-release && npm run build",
     "test": "vitest run",
     "typecheck": "tsc -b",
     "typecheck:tests": "tsc --noEmit -p tsconfig.test.json"
@@ -116,10 +71,8 @@
     "@earendil-works/chord": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-durable": "1.7.0",
-    "@getpaseo/client": "0.15.4",
-    "croner": "11.0.0",
+    "@thaodangspace/argos-sdk": "0.1.6",
     "typescript": "7.0.2",
-    "yaml": "2.9.1",
     "zod": "4.6.7"
   }
 }

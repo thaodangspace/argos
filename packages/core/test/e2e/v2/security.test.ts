@@ -46,7 +46,7 @@ import { V2_LIMITS } from "../../../src/v2/contracts.js";
 import { V2_PROPOSED_LIMITS } from "../../../src/v2/limits.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
-const cliEntry = join(repoRoot, "packages/cli/dist/v2/index.js");
+const cliEntry = join(repoRoot, "packages/cli/dist/index.js");
 const cliSpawnModuleUrl = pathToFileURL(join(repoRoot, "packages/cli/dist/v2/spawn.js")).href;
 const coreDist = join(repoRoot, "packages/core/dist/v2");
 const hostModuleUrl = pathToFileURL(join(coreDist, "durable/host.js")).href;

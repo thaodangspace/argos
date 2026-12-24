@@ -637,7 +637,7 @@ function makeArtifact(source = "export default workflow({});", compiled = "expor
     },
     inputSchema: INPUT_SCHEMA_DESCRIPTOR,
     inputSchemaDigest: INPUT_SCHEMA_DIGEST,
-    versions: { sdk: "0.1.6", compiler: "7.0.2", runtime: "26.12.1" },
+    versions: { sdk: "1.2.3", compiler: "4.5.6", runtime: "22.0.0" },
   };
 }
 

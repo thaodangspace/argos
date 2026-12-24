@@ -1,52 +1,46 @@
 # @thaodangspace/argos
 
-The `argos` command-line client for [Argos](https://github.com/thaodangspace/argos) — a durable YAML
-playbook engine for [Paseo](https://github.com/getpaseo) agents and herdr-core (`hc`) terminals.
-
-A repository declares its workflow in `.argos/playbooks/*.yaml`; a deterministic engine runs it,
-launching agents through a named executor (`paseo` by default, or `hc`) for the work inside each
-step, with parallel steps, human gates, loops, script steps, worktree isolation, crash-safe
-resumption, and cron schedules that fire playbooks unattended. No LLM decides control flow — models
-only do the work inside a step.
+The `argos` command-line client for [Argos v2](https://github.com/thaodangspace/argos): submit a
+durable TypeScript workflow, let Argos own the run, and inspect or decide it later from any client.
+Argos is a breaking v2 release with `hc` (herdr-core) as the only backend; there is no web UI,
+YAML playbook engine, schedule startup or Paseo/Rex support.
 
 ## Install
 
 ```sh
 npm i -g @thaodangspace/argos     # provides `argos`
-npx @thaodangspace/argos --help   # without installing
 ```
 
-Requires Node `>=22.13` (Argos uses the built-in `node:sqlite`), `git`, and — for Paseo runs — a
-running Paseo daemon with at least one provider ready. `executor: hc` runs instead need a running
-herdr-core core (`hc`), which `argos serve` probes at startup.
+Requires Node `>=22.19.0`. On first use the CLI discovers or auto-starts one private v2 daemon per
+home (`~/.argos/v2/`, overridable by `ARGOS_V2_HOME`). The CLI never opens SQLite itself; v1 state
+is never read or changed.
 
-## Use
+## Commands
 
 ```sh
-argos serve                  # 127.0.0.1:7676, the only process that opens $ARGOS_HOME/argos.sqlite
-argos serve --default-executor paseo   # hc is the default; name paseo to override (or ARGOS_EXECUTOR=paseo)
-argos doctor                 # prints e.g. `executors  hc (default, reachable), paseo (reachable)`
-argos validate               # check the playbooks in the current checkout
-argos run fix --input issue="login returns 500"
-argos run fix --executor hc  # one run on herdr-core (a playbook may also pin `executor:`)
-argos ls                     # newest first; `[executor hc]` marks a non-default run
-argos status <runId>
-argos gates                  # pending gates
-argos decide <runId> <gateId> approve --comment "ship it"
-argos schedule ls            # cron schedules that fire playbooks unattended
-argos schedule add nightly --cron "0 3 * * *" --executor hc
+argos validate review.ts --json
+argos run review.ts --input-json '{"goal":"Review the login flow"}' --request-id review-42 --json
+argos wait <runId> --until gate-or-terminal --timeout 5m --json
+argos status <runId> --json
+argos watch <runId> --jsonl
+argos gates --json
+argos decide <runId> <gateId> accept --json
+argos cancel <runId> --json
+argos resume <runId> --json
+argos ls --json
+argos daemon start|status|stop [--json]
 ```
 
-`argos serve` must be running: the CLI is an HTTP client of that process and never opens SQLite
-itself. Every command supports `--json`.
+`validate` is offline and executes no workflow effects. Every other command talks to the local
+authenticated auto-daemon over its private Unix socket. Exit codes are `0` success, `1`
+runtime/terminal failure, `2` usage/validation, `3` daemon/authentication, and `4` wait timeout.
+`run` returns after durable admission; use `wait` for the terminal result or `watch` for bounded
+streaming progress. The daemon retains complete run data in its private v2 home for the run
+lifetime; no automatic purge or public deletion API exists.
 
 ## Related packages
 
-- `@thaodangspace/argos-core` — loader, IR, pure engine, durable host, RPC server, Paseo and
-  herdr-core adapters.
-- `@thaodangspace/argos-web` — the SvelteKit browser UI `argos serve` hosts under `/ui` (private;
-  built with `npm run build:ui` and copied into this CLI's tarball).
+- `@thaodangspace/argos-sdk` — the author SDK imported by workflow source.
+- `@thaodangspace/argos-core` — the runtime core pinned to this CLI's exact version.
 
-## License
-
-MIT
+MIT licensed.

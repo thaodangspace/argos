@@ -7,6 +7,8 @@
  * Real helper launches and OS confinement denials live in the separate E2E validator suite.
  */
 
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { canonicalJsonByteLength, decodeJsonFrame, encodeJsonFrame, sha256HexText } from "../../src/v2/json.js";
@@ -63,6 +65,7 @@ function compileRequest(extra: Record<string, unknown> = {}): Record<string, unk
     mode: "compile",
     source: "export default 1;",
     sdkTypes: "export {};",
+    sdkVersion: PINNED_SDK_VERSION,
     ...extra,
   };
 }
@@ -144,6 +147,7 @@ describe("strict single-use helper channel", () => {
       mode: "compile",
       source: "export default 1;",
       sdkTypes: "export {};",
+      sdkVersion: PINNED_SDK_VERSION,
     });
     expect(compile.byteLength).toBeGreaterThan(4);
     const schema = encodeHelperRequestFrame({
@@ -158,6 +162,11 @@ describe("strict single-use helper channel", () => {
     expect(schema.byteLength).toBeGreaterThan(4);
     expect(HelperCompileRequestSchema.safeParse(compileRequest()).success).toBe(true);
     expect(HelperCompileRequestSchema.safeParse(compileRequest({ extra: true })).success).toBe(false);
+    expect(
+      HelperCompileRequestSchema.safeParse(
+        compileRequest({ sdkVersion: "2.0.0-rc.1" }),
+      ).success,
+    ).toBe(false);
     expectCode(
       () =>
         encodeHelperRequestFrame({
@@ -335,6 +344,7 @@ describe("strict channel encoding preserves source bytes and rejects invalid UTF
       mode: "compile",
       source,
       sdkTypes: "export {};",
+      sdkVersion: PINNED_SDK_VERSION,
     });
     const decoded = decodeJsonFrame(encoded, { maxFrameBytes: 1024 * 1024 }) as Record<string, unknown>;
     expect(decoded["source"]).toBe(source);
@@ -373,6 +383,7 @@ describe("managed child exit outcome validation", () => {
       mode: "compile",
       source: "export default 1;",
       sdkTypes: "export {};",
+      sdkVersion: PINNED_SDK_VERSION,
     });
     return {
       stdout,
@@ -465,7 +476,7 @@ describe("frozen artifact creation and helper digest verification", () => {
   const source = "export default 1;\n";
   const compiled = '"use strict";\nexports.default = 1;\n';
   const schema = { kind: "object", shape: { goal: { kind: "string" } } } as const;
-  const versions = { sdk: "0.1.6", compiler: "7.0.2", runtime: "v26.12.1" } as const;
+  const versions = { sdk: PINNED_SDK_VERSION, compiler: PINNED_COMPILER_VERSION, runtime: "v26.12.1" } as const;
 
   it("builds a valid frozen envelope with canonical digests and byte counts", () => {
     const artifact = createArtifactEnvelope({ source, compiled, inputSchema: schema, versions });
@@ -543,6 +554,16 @@ function artifactDigest(text: string): string {
 }
 
 describe("pinned asset resolution", () => {
+  it("derives pinned versions from the core package's exact dependency pins", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as { readonly dependencies?: Record<string, string> };
+    expect(PINNED_SDK_VERSION).toBe(manifest.dependencies?.["@thaodangspace/argos-sdk"]);
+    expect(PINNED_COMPILER_VERSION).toBe(manifest.dependencies?.["typescript"]);
+    const helper = readFileSync(new URL("../../assets/v2/helper.mjs", import.meta.url), "utf8");
+    expect(helper).toContain("version: request.sdkVersion");
+  });
+
   it("resolves the pinned SDK assets, compiler binary and exact versions", () => {
     const assets = resolvePinnedAssets();
     expect(assets.sdkVersion).toBe(PINNED_SDK_VERSION);

@@ -326,6 +326,9 @@ export const HelperCompileRequestSchema = z.strictObject({
   mode: z.literal("compile"),
   source: z.string(),
   sdkTypes: NoNulString.max(V2_LIMITS.maxFrameBytes),
+  sdkVersion: z.string().regex(/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u, {
+    message: "sdkVersion must be an exact stable version",
+  }),
   supportedOperations: z.array(SupportedOperationSchema).min(1).max(4).optional(),
 });
 
@@ -387,6 +390,7 @@ export interface HelperCompileRequest {
   readonly mode: "compile";
   readonly source: string;
   readonly sdkTypes: string;
+  readonly sdkVersion: string;
   readonly supportedOperations?: readonly SupportedOperation[];
 }
 

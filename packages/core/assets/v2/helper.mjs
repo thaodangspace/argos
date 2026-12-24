@@ -2081,6 +2081,9 @@ function compileMode(request, args) {
   if (typeof request.sdkTypes !== "string" || request.sdkTypes.length === 0) {
     throw new HelperError("invalid_request", "sdkTypes must be a non-empty string");
   }
+  if (typeof request.sdkVersion !== "string" || !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(request.sdkVersion)) {
+    throw new HelperError("invalid_request", "sdkVersion must be an exact stable version");
+  }
   if (byteLength(request.source) > MAX_SOURCE_BYTES) {
     throw new HelperError("source_too_large", `source exceeds ${String(MAX_SOURCE_BYTES)} bytes`);
   }
@@ -2114,7 +2117,7 @@ function compileMode(request, args) {
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(
     path.join(sdkDir, "package.json"),
-    JSON.stringify({ name: "@thaodangspace/argos-sdk", version: "0.1.6", types: "index.d.ts" }),
+    JSON.stringify({ name: "@thaodangspace/argos-sdk", version: request.sdkVersion, types: "index.d.ts" }),
     { mode: 0o600 },
   );
   fs.writeFileSync(path.join(sdkDir, "index.d.ts"), request.sdkTypes, { mode: 0o600 });
@@ -2562,7 +2565,7 @@ function validateRequestShape(request, args) {
   }
   const actualKeys = Object.keys(request).sort();
   if (args.mode === "compile") {
-    const requiredKeys = ["channelId", "mode", "protocol", "sdkTypes", "source", "type", "version"];
+    const requiredKeys = ["channelId", "mode", "protocol", "sdkTypes", "sdkVersion", "source", "type", "version"];
     const optionalKeys = new Set(["supportedOperations"]);
     if (
       requiredKeys.some((key) => !Object.prototype.hasOwnProperty.call(request, key)) ||

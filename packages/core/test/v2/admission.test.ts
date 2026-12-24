@@ -31,9 +31,11 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { ArtifactEnvelope } from "../../src/v2/contracts.js";
 import { ArgosV2Error } from "../../src/v2/errors.js";
+import { createArtifactEnvelope } from "../../src/v2/evaluator/artifact.js";
 import {
-  createArtifactEnvelope,
-} from "../../src/v2/evaluator/artifact.js";
+  PINNED_COMPILER_VERSION,
+  PINNED_SDK_VERSION,
+} from "../../src/v2/evaluator/compiler.js";
 import { V2_STORAGE_IDENTITY_FILE_NAME } from "../../src/v2/home.js";
 import { canonicalJsonByteLength } from "../../src/v2/json.js";
 import { V2_POLICY_LIMIT_CEILINGS, V2_PROPOSED_LIMITS } from "../../src/v2/limits.js";
@@ -64,7 +66,11 @@ const SCHEMA_GOAL_ARRAY = {
     items: { kind: "array", item: { kind: "string" }, max: 2 },
   },
 } as const;
-const VERSIONS = { sdk: "0.1.6", compiler: "7.0.2", runtime: "v26.12.1" } as const;
+const VERSIONS = {
+  sdk: PINNED_SDK_VERSION,
+  compiler: PINNED_COMPILER_VERSION,
+  runtime: "v26.12.1",
+} as const;
 
 const tempDirs: string[] = [];
 const openHosts = new Set<V2Host>();

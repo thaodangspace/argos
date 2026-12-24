@@ -605,12 +605,13 @@ function createSyntheticCompilerFixture(
   if (platform === "darwin") {
     const interpreter = REAL_NODE;
     const markerLiteral = JSON.stringify(spec.marker);
+    const childScript = `process.title = ${markerLiteral}; setInterval(() => {}, 1000);`;
     const body =
       spec.mode === "timeout"
         ? [
             `process.title = ${markerLiteral};`,
             "const { spawn } = require('node:child_process');",
-            `const child = spawn(process.execPath, ['-e', "process.title = ${spec.marker}; setInterval(() => {}, 1000);"], { stdio: 'ignore' });`,
+            `const child = spawn(process.execPath, ['-e', ${JSON.stringify(childScript)}], { stdio: 'ignore' });`,
             "void child;",
             "setInterval(() => {}, 1000);",
             "",

@@ -60,7 +60,7 @@ function fakeArtifact(source: string): ArtifactEnvelope {
     compiled: { content: compiled, bytes: Buffer.byteLength(compiled, "utf8"), sha256: "b".repeat(64) },
     inputSchema: { kind: "object", shape: { goal: { kind: "string" } } },
     inputSchemaDigest: "c".repeat(64),
-    versions: { sdk: "0.1.6", compiler: "7.0.2", runtime: "v26.12.1" },
+    versions: { sdk: "1.2.3", compiler: "4.5.6", runtime: "v20.0.0" },
   };
 }
 
@@ -159,7 +159,7 @@ describe("v2 validate command", () => {
       sha256: "b".repeat(64),
     });
     expect(fileJson["inputSchemaDigest"]).toBe("c".repeat(64));
-    expect(fileJson["versions"]).toEqual({ sdk: "0.1.6", compiler: "7.0.2", runtime: "v26.12.1" });
+    expect(fileJson["versions"]).toEqual({ sdk: "1.2.3", compiler: "4.5.6", runtime: "v20.0.0" });
     expect(fileIo.stdout).not.toContain("export default");
     expect(fileIo.stderr).toBe("");
 

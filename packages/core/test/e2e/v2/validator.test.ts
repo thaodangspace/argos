@@ -36,6 +36,10 @@ import {
 import { ArgosV2Error } from "../../../src/v2/errors.js";
 import { encodeUtf8, sha256HexBytes, sha256HexText } from "../../../src/v2/json.js";
 import { validateWorkflowSource } from "../../../src/v2/evaluator/supervisor.js";
+import {
+  PINNED_COMPILER_VERSION,
+  PINNED_SDK_VERSION,
+} from "../../../src/v2/evaluator/compiler.js";
 import { decodeHelperResponseFrame, decodeHelperResponseOrThrow } from "../../../src/v2/evaluator/bridge.js";
 import {
   cleanupNativeMonitorCache,
@@ -45,7 +49,7 @@ import {
 import { spawnManagedChild } from "../../../src/v2/platform/helper.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
-const cliEntry = join(repoRoot, "packages/cli/dist/v2/index.js");
+const cliEntry = join(repoRoot, "packages/cli/dist/index.js");
 const reviewPath = join(repoRoot, "packages/sdk/examples/review.ts");
 const reviewSource = readFileSync(reviewPath, "utf8");
 
@@ -122,8 +126,8 @@ describe("isolated workflow validation and artifact creation", () => {
       expect(artifact.inputSchema).toEqual({ kind: "object", shape: { goal: { kind: "string" } } });
       expect(artifact.inputSchemaDigest).toBe(schemaDigest(artifact.inputSchema));
       expect(artifact.versions).toEqual({
-        sdk: "0.1.6",
-        compiler: "7.0.2",
+        sdk: PINNED_SDK_VERSION,
+        compiler: PINNED_COMPILER_VERSION,
         runtime: process.version,
       });
       expect(Object.isFrozen(rawArtifact)).toBe(true);
@@ -734,11 +738,14 @@ describe("v2 development CLI validate", () => {
       mkdirSync(v2Home, { mode: 0o700 });
       mkdirSync(tmpRoot, { mode: 0o700 });
       const env: NodeJS.ProcessEnv = {
-        ...process.env,
+        PATH: process.env["PATH"] ?? "/usr/bin:/bin",
         HOME: home,
         ARGOS_HOME: home,
         ARGOS_V2_HOME: v2Home,
         TMPDIR: tmpRoot,
+        LANG: "C",
+        LC_ALL: "C",
+        TZ: "UTC",
       };
       const beforeReview = readFileSync(reviewPath, "utf8");
       const runFile = spawnSync(process.execPath, [cliEntry, "validate", reviewPath, "--json"], {
@@ -756,8 +763,8 @@ describe("v2 development CLI validate", () => {
         sha256: sha256HexText(reviewSource),
       });
       expect(fileReport["versions"]).toEqual({
-        sdk: "0.1.6",
-        compiler: "7.0.2",
+        sdk: PINNED_SDK_VERSION,
+        compiler: PINNED_COMPILER_VERSION,
         runtime: process.version,
       });
       expect(fileReport["inputSchema"]).toEqual({

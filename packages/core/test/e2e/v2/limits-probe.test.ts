@@ -1670,7 +1670,18 @@ describe("v2 Phase 4 hc installation verification (read-only, no worker launch)"
     expect(limits.hcEvidenceRequirementSatisfied(missingExample, false)).toBe(true);
     expect(limits.hcEvidenceRequirementSatisfied(missingExample, true)).toBe(false);
     const requirePositive = process.env[limits.HC_REQUIRE_VERIFIED_ENV] === "1";
-    const evidence = await limits.verifyHcReadOnly();
+    // Automatic suites never probe an operator/default hc endpoint: route discovery to an absent
+    // private socket under a fresh temp root for the read-only evidence check.
+    const privateRoot = makeTempHome("argos-v2-hc-evidence-");
+    const previousSocket = process.env["HC_SOCKET"];
+    process.env["HC_SOCKET"] = join(privateRoot, "absent.sock");
+    let evidence: limits.HcVerification;
+    try {
+      evidence = await limits.verifyHcReadOnly();
+    } finally {
+      if (previousSocket === undefined) delete process.env["HC_SOCKET"];
+      else process.env["HC_SOCKET"] = previousSocket;
+    }
     expect(
       limits.hcEvidenceRequirementSatisfied(evidence, requirePositive),
       requirePositive

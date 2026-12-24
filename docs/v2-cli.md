@@ -1,6 +1,6 @@
 # Argos v2 CLI and streaming inspection (Phase 14)
 
-2026-12-24 · Development entry: `node packages/cli/dist/v2/index.js` (until Phase 18 wires `argos`).
+2026-12-24 · Public entry: `argos` (`packages/cli/dist/index.js`).
 Every command is an authenticated client of the local v2 auto-daemon; `validate` is the only
 offline command and never opens a home, SQLite or a worker. `argos run` never opens SQLite.
 
@@ -96,6 +96,25 @@ Frames arrive in committed cursor order strictly after the starting point. Witho
 - **Event retention:** the event window is independent of the complete replay history; a
   long-lived run continues committing after old operator events expire. `events.watch` requires
   authentication and the same home/protocol handshake as every other RPC method.
+
+## Distribution, clean builds and offline release checks
+
+The public `argos` bin is `packages/cli/dist/index.js` (`packages/cli/package.json` `bin.argos`
+and `exports["."]`). `npm run build` runs `scripts/clean-dist.mjs` before `tsc -b`, so a rebuild
+over a stale `dist/` removes retired files. `packages/cli/scripts/package-smoke.mjs` verifies the
+dist file set against the files derivable from `src/` (injecting stale products and rebuilding),
+requires each tarball to match its exact file allowlist, installs the three local tarballs in a
+private fixture, and exercises installed validation and durable identity. A disposable synthetic
+`2.0.0` fixture proves the validator and durable run/artifact records both derive the SDK version
+from the installed core package's exact dependency pin, not a hardcoded literal.
+
+`node scripts/check-version.mjs --require-v2-release` accepts only a full stable `X.Y.Z` version
+with major >= 2 and rejects malformed or prerelease strings. `release:publish` and every packed
+workspace's `prepublishOnly` hook run that guard before any build or publish. The release workflow
+labels its registry probe with `scripts/release-resolve.mjs`, which treats only an explicit npm
+not-found (E404/ETARGET) as absent and fails closed on authentication, transport, malformed or
+unexpected responses; present, absent, partial, repair and dry-run states are tested offline with
+stub commands and no registry writes.
 
 ## Tests and limits
 

@@ -32,6 +32,10 @@ import { createArtifactEnvelope } from "../../../src/v2/evaluator/artifact.js";
 import { encodeUtf8, sha256HexBytes } from "../../../src/v2/json.js";
 import { V2_PROPOSED_LIMITS } from "../../../src/v2/limits.js";
 import { V2Host, type V2Clock } from "../../../src/v2/durable/host.js";
+import {
+  PINNED_COMPILER_VERSION,
+  PINNED_SDK_VERSION,
+} from "../../../src/v2/evaluator/compiler.js";
 import { artifactDigestOf } from "../../../src/v2/durable/artifacts.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
@@ -188,8 +192,8 @@ describe("Argos v2 E2E admission with the real isolated compiler", () => {
       expect(run.policy.roles).toEqual(DEFAULT_ROLES);
       expect(run.policy.limits).toEqual(V2_PROPOSED_LIMITS);
       expect(run.versions).toEqual({
-        sdk: "0.1.6",
-        compiler: "7.0.2",
+        sdk: PINNED_SDK_VERSION,
+        compiler: PINNED_COMPILER_VERSION,
         runtime: process.version,
       });
 
@@ -462,7 +466,11 @@ describe("Argos v2 E2E admission with the real isolated compiler", () => {
         source: reviewSource,
         compiled: "probe-compiled",
         inputSchema: { kind: "object", shape: { goal: { kind: "string" } } },
-        versions: { sdk: "0.1.6", compiler: "7.0.2", runtime: process.version },
+        versions: {
+          sdk: PINNED_SDK_VERSION,
+          compiler: PINNED_COMPILER_VERSION,
+          runtime: process.version,
+        },
       });
       expect(await reopened.getArtifact(artifactDigestOf(expected))).toBeUndefined();
     },

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Argos v2 development CLI entry (not wired to the public v1 `argos` bin until Phase 18).
+ * Argos v2 CLI command dispatcher. The public executable is `packages/cli/dist/index.js`
+ * (`argos`), which delegates here; tests import `runV2Cli` directly.
  *
- * Invoke with `node packages/cli/dist/v2/index.js validate <file|-> [--json]`, `run`,
- * `ls`, `status`, `cancel`, `resume`, `wait`, `watch`, `gates`, `decide`, or `daemon
- * start|status|stop [--json]`.
+ * Invoke `argos validate <file|-> [--json]`, `run`, `ls`, `status`, `cancel`, `resume`, `wait`,
+ * `watch`, `gates`, `decide`, or `daemon start|status|stop [--json]`.
  *
  * `validate` is offline: it never opens SQLite, starts a daemon or launches workers. The daemon
  * command is loaded dynamically so validation keeps the durable/daemon modules out of its graph.
@@ -24,7 +24,7 @@ import {
 } from "./validate.js";
 
 const USAGE = [
-  "argos v2 development CLI",
+  "argos — durable TypeScript workflows for agents",
   "usage:",
   "  argos validate <file|-> [--json]",
   "  argos run <file|-> [--input-json <json>] [--request-id <id>] [--home <dir>] [--json]",

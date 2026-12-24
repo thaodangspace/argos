@@ -248,8 +248,10 @@ describe("SDK import fence", () => {
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
       private?: boolean;
+      publishConfig?: { readonly access?: string };
     };
-    expect(manifest.private).toBe(true);
+    expect(manifest.private).toBeUndefined();
+    expect(manifest.publishConfig?.access).toBe("public");
     expect(manifest.dependencies ?? {}).toEqual({});
     expect(manifest.devDependencies ?? {}).toEqual({});
   });

@@ -3,7 +3,7 @@
   "version": "0.1.6",
   "private": true,
   "type": "module",
-  "description": "Durable YAML playbook engine for Paseo agents",
+  "description": "Argos v2 programmable workflows for agents (hc-only durable TypeScript workflow engine)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -20,24 +20,17 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "build": "tsc -b",
-    "build:ui": "npm run build -w @thaodangspace/argos-web",
-    "check:ui": "npm run check -w @thaodangspace/argos-web",
-    "dev:ui": "npm run dev -w @thaodangspace/argos-web",
+    "clean": "node scripts/clean-dist.mjs",
+    "build": "node scripts/clean-dist.mjs && tsc -b",
     "postbuild": "node packages/cli/scripts/make-bin-executable.mjs",
     "test": "npm run build && vitest run",
     "test:e2e": "npm run build && vitest run --config vitest.e2e.config.ts",
     "test:v2:hc": "npm run build && vitest run --config vitest.v2-real.config.ts packages/core/test/e2e/v2/hc.real.ts",
     "test:package": "node packages/cli/scripts/package-smoke.mjs",
-    "test:perf": "vitest run --config vitest.perf.config.ts",
-    "bench": "vitest bench --reporter=verbose packages/core/bench",
-    "bench:report": "node scripts/bench-report.mjs",
-    "logo": "node --experimental-strip-types generate-argos-logo.ts",
     "typecheck": "tsc -b && npm run typecheck:tests --workspaces --if-present",
     "version:check": "node scripts/check-version.mjs",
     "version:bump": "node scripts/bump-version.mjs",
-    "release:publish": "npm run build:ui && npm publish -w @thaodangspace/argos-core && npm publish -w @thaodangspace/argos",
-    "local:restart": "bash scripts/local-restart.sh"
+    "release:publish": "node scripts/check-version.mjs --require-v2-release && npm run build && npm publish -w @thaodangspace/argos-sdk && npm publish -w @thaodangspace/argos-core && npm publish -w @thaodangspace/argos"
   },
   "devDependencies": {
     "@types/node": "26.6.6",

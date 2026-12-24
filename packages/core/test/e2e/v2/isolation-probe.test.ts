@@ -51,6 +51,7 @@ import {
   TEST_SDK_TYPES,
   type SyntheticCompileFile,
 } from "./probes/fixtures.js";
+import { PINNED_COMPILER_VERSION } from "../../../src/v2/evaluator/compiler.js";
 import {
   COMPILE_TIMEOUT_MS,
   EVAL_HEAP_LIMIT_MB,
@@ -480,7 +481,7 @@ describe("v2 Phase 1 isolated compilation and evaluation", () => {
       expect(compilation.wallMs).toBeGreaterThan(0);
       expect(compilation.wallMs).toBeLessThan(COMPILE_TIMEOUT_MS);
       expect(compilation.process.exitCode).toBe(0);
-      expect(installedCompilerVersion()).toBe("7.0.2");
+      expect(installedCompilerVersion()).toBe(PINNED_COMPILER_VERSION);
       await assertGone(compilation);
       console.info(
         `[v2-probe] compile metrics platform=${process.platform}` +

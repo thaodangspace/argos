@@ -27,17 +27,49 @@ import {
   type SupportedOperation,
 } from "./bridge.js";
 
-export const PINNED_COMPILER_VERSION = "7.0.2";
-export const PINNED_SDK_VERSION = "0.1.6";
-
 const SDK_TYPES_BYTES_LIMIT = 128 * 1024;
 const SDK_RUNTIME_BYTES_LIMIT = 128 * 1024;
+const EXACT_STABLE_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u;
 
 const evaluatorDir = dirname(fileURLToPath(import.meta.url));
 const coreDir = resolve(evaluatorDir, "../../..");
+const coreManifestPath = join(coreDir, "package.json");
 const assetsDir = join(coreDir, "assets", "v2");
 const sdkTypesPath = join(assetsDir, "argos-sdk.d.ts");
 const sdkRuntimePath = join(assetsDir, "argos-sdk-runtime.js");
+
+/**
+ * Derive the pinned SDK/compiler identities from this package's exact dependency pins, so an
+ * installed core (or a synthetic release fixture) reports the same versions it actually ships and
+ * the durable run identity agrees with the isolated validator.
+ */
+function pinnedDependencyVersion(dependency: string): string {
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(readFileSync(coreManifestPath, "utf8"));
+  } catch {
+    throw new ArgosV2Error("isolation_unavailable", "the core package manifest is unreadable");
+  }
+  if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
+    throw new ArgosV2Error("isolation_unavailable", "the core package manifest is invalid");
+  }
+  const rawDependencies = (manifest as { readonly dependencies?: unknown }).dependencies;
+  const dependencies =
+    typeof rawDependencies === "object" && rawDependencies !== null && !Array.isArray(rawDependencies)
+      ? (rawDependencies as Record<string, unknown>)
+      : undefined;
+  const pin = dependencies?.[dependency];
+  if (typeof pin !== "string" || !EXACT_STABLE_VERSION.test(pin)) {
+    throw new ArgosV2Error(
+      "version_incompatible",
+      `the core package pin for ${dependency} is not an exact stable version`,
+    );
+  }
+  return pin;
+}
+
+export const PINNED_COMPILER_VERSION = pinnedDependencyVersion("typescript");
+export const PINNED_SDK_VERSION = pinnedDependencyVersion("@thaodangspace/argos-sdk");
 
 export interface CompileWorkflowOptions {
   /** Restricted SDK operation set for this compilation phase; omitted permits the full SDK. */
@@ -177,6 +209,7 @@ export async function compileWorkflowIsolated(
     mode: "compile",
     source,
     sdkTypes: assets.sdkTypes,
+    sdkVersion: assets.sdkVersion,
     ...(options.supportedOperations === undefined
       ? {}
       : { supportedOperations: [...options.supportedOperations] }),

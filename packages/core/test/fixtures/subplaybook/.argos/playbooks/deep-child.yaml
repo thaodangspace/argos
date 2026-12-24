@@ -1,4 +1,0 @@
-title: Deep child
-steps:
-  - id: inner
-    use: child

@@ -1,4 +1,0 @@
-title: Unknown role
-steps:
-  - id: a
-    role: { name: ghost, prompt: Do A }

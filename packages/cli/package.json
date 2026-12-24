@@ -2,14 +2,13 @@
   "name": "@thaodangspace/argos",
   "version": "0.1.6",
   "type": "module",
-  "description": "Durable YAML playbook engine CLI for Paseo agents",
+  "description": "Argos v2 CLI: durable TypeScript workflows for agents",
   "license": "MIT",
   "keywords": [
     "argos",
-    "paseo",
-    "playbook",
     "workflow",
-    "orchestration",
+    "durable",
+    "hc",
     "cli"
   ],
   "repository": {
@@ -38,20 +37,17 @@
   },
   "files": [
     "dist",
-    "templates",
-    "ui",
     "!dist/.tsbuildinfo"
   ],
   "scripts": {
-    "build": "tsc -b",
+    "build": "node ../../scripts/clean-dist.mjs cli && tsc -b",
     "postbuild": "node scripts/make-bin-executable.mjs",
-    "prepublishOnly": "npm run build && node scripts/copy-ui.mjs",
+    "prepublishOnly": "node ../../scripts/check-version.mjs --require-v2-release && npm run build",
     "test": "vitest run",
     "typecheck": "tsc -b",
     "typecheck:tests": "tsc --noEmit -p tsconfig.test.json"
   },
   "dependencies": {
-    "@thaodangspace/argos-core": "0.1.6",
-    "zod": "4.6.7"
+    "@thaodangspace/argos-core": "0.1.6"
   }
 }
