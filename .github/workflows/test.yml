@@ -32,6 +32,11 @@ jobs:
       - run: npm audit --audit-level=high
       # Packs the SDK, core and CLI tarballs, installs all three into one throwaway fixture,
       # typechecks the SDK example and runs the installed offline CLI. No UI build exists in v2.
+      - name: Check Linux isolation prerequisites
+        if: runner.os == 'Linux'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/ci-linux-isolation.sh
       - run: npm run test:package
       - run: npm run test:e2e
       # The installed-tarball release checks: default/custom/refused v2 homes, 20 cold clients,

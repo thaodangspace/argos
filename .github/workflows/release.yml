@@ -129,6 +129,11 @@ jobs:
       - name: Dependency audit
         run: npm audit --audit-level=high
 
+      - name: Check Linux isolation prerequisites
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/ci-linux-isolation.sh
+
       - name: Package smoke test
         run: npm run test:package
 

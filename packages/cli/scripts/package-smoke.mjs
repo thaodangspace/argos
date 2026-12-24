@@ -92,6 +92,23 @@ const run = (command, args, options = {}) =>
     ...options,
   });
 
+function validateExample(entrypoint, options) {
+  const result = spawnSync(process.execPath, [entrypoint, "validate", "review.ts", "--json"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+    ...options,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    // Report only the public error code, never arbitrary captured output.
+    let code;
+    try { code = JSON.parse(result.stdout)?.code; } catch { /* no JSON response */ }
+    const reason = typeof code === "string" && /^[a-z_]{1,80}$/.test(code) ? code : "no_error_code";
+    throw new Error(`installed argos validate failed (${result.signal ?? result.status}): ${reason}`);
+  }
+  return result.stdout;
+}
+
 function failIfProblems() {
   if (problems.length > 0) throw new Error(problems.join("\n"));
 }
@@ -523,7 +540,7 @@ try {
   });
   check(installedBinHelp === help, "the installed node_modules/.bin/argos entry differs from the package entry");
 
-  const validate = run(process.execPath, [entrypoint, "validate", "review.ts", "--json"], {
+  const validate = validateExample(entrypoint, {
     cwd: fixture,
     env: privatePaths.env,
   });
@@ -623,7 +640,7 @@ try {
   const syntheticRoot = join(workspace, "synthetic");
   mkdirSync(syntheticRoot, { mode: 0o700 });
   const syntheticPaths = privateEnv(syntheticRoot);
-  const syntheticValidate = run(process.execPath, [entrypoint, "validate", "review.ts", "--json"], {
+  const syntheticValidate = validateExample(entrypoint, {
     cwd: fixture,
     env: syntheticPaths.env,
     timeout: 60_000,
