@@ -56,10 +56,12 @@ export interface WorkflowFailure {
   readonly code: string;
   readonly message: string;
 }
+export type AgentWriteMode = "read-only" | "shared-checkout" | "isolated-worktree";
 export interface AgentOptions<O> {
   readonly role: string;
   readonly prompt: string;
   readonly output: Schema<O>;
+  readonly write?: AgentWriteMode;
 }
 export interface ParallelOptions {
   readonly concurrency?: number;

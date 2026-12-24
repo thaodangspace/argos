@@ -36,6 +36,7 @@ import {
   V2_CONTRACT_VERSION,
   V2_LIMITS,
   V2_PROTOCOL_MAJOR,
+  agentWriteModeOfArgs,
   operationKey,
   schemaDigest,
   validateCommandEnvelope,
@@ -1047,6 +1048,24 @@ function validateEvaluatorOutcome(
   }
   // blocked
   const pendingEntries = history.entries.filter((entry) => entry.status === "pending");
+  for (const entry of pendingEntries) {
+    if (entry.kind !== "agent") continue;
+    let writeMode: string;
+    try {
+      writeMode = agentWriteModeOfArgs(entry.args);
+    } catch {
+      return { ok: false, failure: failure("invalid_run_state", "pending agent intent is invalid") };
+    }
+    if (writeMode !== "read-only") {
+      return {
+        ok: false,
+        failure: failure(
+          "write_mode_unsupported",
+          "writable worker intents are not supported in this release",
+        ),
+      };
+    }
+  }
   const pendingKeys: string[] = [];
   const pendingSeen = new Set<string>();
   for (const key of outcome.pendingKeys) {
@@ -1125,6 +1144,15 @@ function validateEvaluatorOutcome(
       const code = isArgosV2Error(error) ? error.code : "invalid_command";
       const bounded = isV2ErrorCode(code) ? code : "invalid_command";
       return { ok: false, failure: failure(bounded, "evaluator command is invalid") };
+    }
+    if (envelope.kind === "agent" && envelope.args.write !== undefined) {
+      return {
+        ok: false,
+        failure: failure(
+          "write_mode_unsupported",
+          "writable worker intents are not supported in this release",
+        ),
+      };
     }
     if (envelope.runId !== runId || envelope.invocationId !== invocationId) {
       return { ok: false, failure: failure("invalid_command", "command invocation or run identity mismatch") };
@@ -3444,6 +3472,24 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
             context,
           );
           return;
+        }
+        if (entry.kind === "agent") {
+          let writeMode: string;
+          try {
+            writeMode = agentWriteModeOfArgs(entry.args);
+          } catch {
+            await commitFatal(failure("invalid_run_state", "operation intent arguments are invalid"));
+            return;
+          }
+          if (writeMode !== "read-only") {
+            await commitFatal(
+              failure(
+                "write_mode_unsupported",
+                "writable worker intents are not supported in this release",
+              ),
+            );
+            return;
+          }
         }
         const now = services.now();
         if (now >= docs.history.deadlineAt) {

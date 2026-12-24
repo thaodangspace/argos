@@ -23,10 +23,14 @@ export interface WorkflowFailure {
   readonly message: string;
 }
 
+/** Per-call worker write intent; omitted or explicit `read-only` both resolve to a reader. */
+export type AgentWriteMode = "read-only" | "shared-checkout" | "isolated-worktree";
+
 export interface AgentOptions<O> {
   readonly role: string;
   readonly prompt: string;
   readonly output: Schema<O>;
+  readonly write?: AgentWriteMode;
 }
 
 export interface ParallelOptions {

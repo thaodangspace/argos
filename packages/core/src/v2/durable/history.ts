@@ -18,6 +18,7 @@ import {
   BRANCH_PATH_LIMIT,
   FAILURE_MESSAGE_LIMIT,
   V2_LIMITS,
+  normalizeAgentCommandArgs,
   validateSchemaDescriptor,
   type Failure,
   type OperationKind,
@@ -114,7 +115,10 @@ export function historyEntryDigests(entry: {
   readonly args: JsonValue;
   readonly schema: JsonValue | null;
 }): { readonly argDigest: string; readonly schemaDigest: string | null } {
-  const argDigest = canonicalJsonDigest(entry.args, { maxDepth: JSON_MAX_DEPTH });
+  const normalizedArgs = entry.schema === null
+    ? entry.args
+    : (normalizeAgentCommandArgs(entry.args) as unknown as JsonValue);
+  const argDigest = canonicalJsonDigest(normalizedArgs, { maxDepth: JSON_MAX_DEPTH });
   if (entry.schema === null) return { argDigest, schemaDigest: null };
   const descriptor = validateSchemaDescriptor(entry.schema);
   return {
@@ -170,6 +174,14 @@ export function validateHistoryEntry(
   }
   if (isParallel || isWait) {
     if (schemaRaw !== null) invalid(`entries[${String(index)}] ${kind} entry must not carry a schema`);
+  }
+  if (kind === "agent") {
+    try {
+      args = normalizeAgentCommandArgs(args) as unknown as JsonValue;
+    } catch {
+      invalid(`entries[${String(index)}].args is not an agent argument object`);
+    }
+    if (schemaRaw === null) invalid(`entries[${String(index)}] agent entry needs a schema`);
   }
   if (isGate) {
     if (!isRecord(args)) invalid(`entries[${String(index)}].args is not a gate argument object`);
@@ -833,7 +845,10 @@ export interface EvaluatorHistoryEntry {
 
 export function evaluatorHistory(entries: readonly V2HistoryEntryValue[]): EvaluatorHistoryEntry[] {
   return entries.map((entry) => {
-    const argCanonical = canonicalJson(entry.args, { maxDepth: JSON_MAX_DEPTH });
+    const normalizedArgs = entry.kind === "agent"
+      ? (normalizeAgentCommandArgs(entry.args) as unknown as JsonValue)
+      : entry.args;
+    const argCanonical = canonicalJson(normalizedArgs, { maxDepth: JSON_MAX_DEPTH });
     const descriptor = storedSchemaDescriptor(entry.schema);
     const schemaCanonical =
       descriptor === null ? null : canonicalJson(descriptor, { maxDepth: JSON_MAX_DEPTH });
