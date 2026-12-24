@@ -150,8 +150,7 @@ describe("Argos v2 operator policy", () => {
       allowedProjectRoots: [root],
       roles: {
         planner: { executor: "hc", target: "hc/claude-opus-high" },
-        reviewer: { executor: "paseo", target: "paseo/anthropic/claude" },
-        checker: { executor: "rex", target: "rex/reviewer-agent" },
+        reviewer: { executor: "hc", target: "hc/claude-sonnet-medium" },
       },
     });
     writePolicy(home, policy);
@@ -174,9 +173,19 @@ describe("Argos v2 operator policy", () => {
       target: "hc/claude-opus-high",
     });
     expect(requireRoleGrant(loaded, "reviewer")).toEqual({
-      executor: "paseo",
-      target: "paseo/anthropic/claude",
+      executor: "hc",
+      target: "hc/claude-sonnet-medium",
     });
+    // Public operator policy is hc-only; Paseo and Rex grants are refused at load time.
+    for (const forbidden of [
+      { executor: "paseo", target: "paseo/anthropic/claude" },
+      { executor: "rex", target: "rex/reviewer-agent" },
+    ]) {
+      expectCode(
+        () => validateV2Policy(basePolicy({ allowedProjectRoots: [root], roles: { worker: forbidden } })),
+        "policy_invalid",
+      );
+    }
     expectCode(() => requireRoleGrant(loaded, "missing"), "policy_denied");
     for (const inherited of [
       "constructor",
@@ -476,7 +485,8 @@ describe("Argos v2 operator policy", () => {
         roles: { planner: { executor: "paseo", target: "paseo/anthropic/claude" } },
       }),
     );
-    expectCode(() => recheckCurrentGrant(home, frozen), "policy_denied");
+    expectCode(() => recheckCurrentGrant(home, frozen), "policy_invalid");
+    writePolicy(home, valid);
     expectCode(
       () => recheckCurrentGrant(home, { ...frozen, role: "toString" }),
       "policy_denied",

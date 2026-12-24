@@ -351,7 +351,7 @@ function writePolicy(
   home: string,
   roles: Record<string, { readonly executor: string; readonly target: string }> = {
     planner: { executor: "hc", target: "hc/claude-opus-high" },
-    reviewer: { executor: "paseo", target: "paseo/anthropic/claude" },
+    reviewer: { executor: "hc", target: "hc/claude" },
   },
 ): { readonly project: string } {
   const project = join(root, "project");

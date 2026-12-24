@@ -7,6 +7,15 @@ Approved spec: `docs/argos-v2.md`, SHA-256 `9de6ab8a6db713d044bb5051aed597d649ff
 
 Phase 1 verified: commit `714c34b`, 2026-12-23 (macOS 27.0.1 arm64 and Ubuntu 24.04.5 aarch64 Orb `argos-v2`, Node v26.12.1; 8/8 Phase 1 E2E tests passed on both hosts).
 
+**Phase 17 scope note (2026-12-24):** the operator approved user scope change making `hc` the only
+v2 backend; Paseo and Rex ports (Phases 15–16) are deferred. Earlier Phase 4 probe/policy records
+below describe the historical three-executor contract (`hc`/`paseo`/`rex`) used for feasibility
+tests; production public operator policy and runtime target validation are now hc-only (see
+`docs/v2-policy.md` and `docs/v2-security.md`). The generic adapter registry and an explicit
+internal test-only executor seam remain for deterministic test doubles, not operator
+configuration. No Paseo/Rex provisioning, real calls or adapters are part of this release.
+
+
 Round 3 fix (2026-12-23): closed the pre-lock review blockers without weakening any check:
 
 1. **macOS profile is default-deny, not broad-read-plus-denylist.** The old broad

@@ -30,6 +30,21 @@ export const POLICY_MAX_BYTES = 64 * 1024;
 
 export type PolicyExecutorId = "hc" | "paseo" | "rex";
 
+/**
+ * Public operator policy (2026-12-24 scope change) permits hc only. Internal deterministic test
+ * doubles may pass an explicit wider `allowedExecutors` seam; no operator configuration, CLI or
+ * daemon can select another executor.
+ */
+export const V2_PUBLIC_POLICY_EXECUTORS: readonly PolicyExecutorId[] = Object.freeze(["hc"]);
+
+const POLICY_TARGET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/u;
+const HC_TEMPLATE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+
+export interface PolicyValidationOptions {
+  /** Internal test seam; public operator policy defaults to hc only. */
+  readonly allowedExecutors?: readonly PolicyExecutorId[];
+}
+
 export type WorkerWriteMode = "read-only" | "isolated-worktree";
 
 export type RoleGrantValue = {
@@ -125,7 +140,53 @@ function canonicalizeRoot(entry: unknown): string {
   return real;
 }
 
-function validateRoles(raw: unknown): Readonly<Record<string, RoleGrantValue>> {
+function allowedExecutorsOf(options: PolicyValidationOptions = {}): readonly PolicyExecutorId[] {
+  const allowed = options.allowedExecutors ?? V2_PUBLIC_POLICY_EXECUTORS;
+  if (!Array.isArray(allowed) || allowed.length === 0) {
+    policyError("policy_invalid", "allowed executor configuration must be non-empty");
+  }
+  const seen = new Set<string>();
+  for (const executor of allowed) {
+    if (executor !== "hc" && executor !== "paseo" && executor !== "rex") {
+      policyError("policy_invalid", "allowed executor configuration is invalid");
+    }
+    if (seen.has(executor)) {
+      policyError("policy_invalid", "allowed executor configuration contains a duplicate");
+    }
+    seen.add(executor);
+  }
+  return allowed;
+}
+
+function validateRoleTarget(executor: PolicyExecutorId, target: unknown): string {
+  if (
+    typeof target !== "string" ||
+    target.length === 0 ||
+    target.length > 200 ||
+    !POLICY_TARGET_PATTERN.test(target) ||
+    !target.startsWith(`${executor}/`) ||
+    target.length <= `${executor}/`.length
+  ) {
+    policyError("policy_invalid", "role target must be a canonical executor-prefixed target");
+  }
+  const suffix = target.slice(`${executor}/`.length);
+  if (executor === "hc") {
+    if (!HC_TEMPLATE_PATTERN.test(suffix)) {
+      policyError("policy_invalid", "hc role target must be a canonical hc/<template>");
+    }
+  } else {
+    const segments = suffix.split("/");
+    if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+      policyError("policy_invalid", "role target contains an unsafe path segment");
+    }
+  }
+  return target;
+}
+
+function validateRoles(
+  raw: unknown,
+  allowedExecutors: readonly PolicyExecutorId[],
+): Readonly<Record<string, RoleGrantValue>> {
   if (!isPlainRecord(raw)) policyError("policy_invalid", "roles must be an object");
   const names = Object.keys(raw);
   if (names.length === 0 || names.length > 64) {
@@ -142,21 +203,16 @@ function validateRoles(raw: unknown): Readonly<Record<string, RoleGrantValue>> {
     assertExactGrantKeys(rawGrant);
     const executor = rawGrant["executor"];
     const target = rawGrant["target"];
-    if (executor !== "hc" && executor !== "paseo" && executor !== "rex") {
-      policyError("policy_invalid", "role executor must be hc, paseo or rex");
-    }
     if (
-      typeof target !== "string" ||
-      target.length === 0 ||
-      target.length > 200 ||
-      !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/u.test(target) ||
-      !target.startsWith(`${executor}/`) ||
-      target.length <= `${executor}/`.length
+      typeof executor !== "string" ||
+      !(allowedExecutors as readonly string[]).includes(executor)
     ) {
-      policyError("policy_invalid", "role target must be a canonical executor-prefixed target");
+      policyError("policy_invalid", "role executor is not permitted by the current operator configuration");
     }
+    const canonicalExecutor = executor as PolicyExecutorId;
+    const checkedTarget = validateRoleTarget(canonicalExecutor, target);
     Object.defineProperty(roles, role, {
-      value: Object.freeze({ executor, target }),
+      value: Object.freeze({ executor: canonicalExecutor, target: checkedTarget }),
       enumerable: true,
       writable: false,
       configurable: false,
@@ -166,7 +222,7 @@ function validateRoles(raw: unknown): Readonly<Record<string, RoleGrantValue>> {
 }
 
 /** Parse and validate an operator policy value; roots are canonicalized with realpath. */
-export function validateV2Policy(raw: unknown): V2PolicyValue {
+export function validateV2Policy(raw: unknown, options: PolicyValidationOptions = {}): V2PolicyValue {
   if (!isPlainRecord(raw)) policyError("policy_invalid", "policy must be a JSON object");
   assertExactPolicyKeys(raw, ["version", "allowedProjectRoots", "roles", "workers", "approvals", "limits"]);
   if (raw["version"] !== POLICY_VERSION) {
@@ -186,7 +242,7 @@ export function validateV2Policy(raw: unknown): V2PolicyValue {
     roots.push(real);
   }
 
-  const roles = validateRoles(raw["roles"]);
+  const roles = validateRoles(raw["roles"], allowedExecutorsOf(options));
 
   const rawWorkers = raw["workers"];
   if (!isPlainRecord(rawWorkers)) policyError("policy_invalid", "workers must be an object");
@@ -247,9 +303,13 @@ export function validateV2Policy(raw: unknown): V2PolicyValue {
  * Load and validate the current operator policy. The home and policy file are checked on every
  * call (no cache); a missing policy never falls back to a project-local file or an old snapshot.
  */
+export interface LoadPolicyOptions extends PolicyValidationOptions {
+  readonly expectedUid?: number;
+}
+
 export function loadV2Policy(
   home: V2HomeIdentity | string,
-  options: { readonly expectedUid?: number } = {},
+  options: LoadPolicyOptions = {},
 ): V2PolicyValue {
   let homeIdentity: V2HomeIdentity;
   if (typeof home === "string") {
@@ -327,7 +387,10 @@ export function loadV2Policy(
   } catch {
     policyError("policy_invalid", "the operator policy is not valid JSON");
   }
-  return validateV2Policy(parsed);
+  return validateV2Policy(
+    parsed,
+    options.allowedExecutors === undefined ? {} : { allowedExecutors: options.allowedExecutors },
+  );
 }
 
 /** Resolve and authorize a caller cwd against the policy's canonical real project roots. */
@@ -418,12 +481,25 @@ function ownRole(policy: V2PolicyValue, role: unknown): RoleGrantValue {
 }
 
 /** Own-key role resolution; inherited Object.prototype names are never grants unless declared. */
-export function requireRoleGrant(policy: V2PolicyValue, role: unknown): RoleGrantValue {
-  return ownRole(policy, role);
+export function requireRoleGrant(
+  policy: V2PolicyValue,
+  role: unknown,
+  options: PolicyValidationOptions = {},
+): RoleGrantValue {
+  const grant = ownRole(policy, role);
+  const allowed = allowedExecutorsOf(options);
+  if (!(allowed as readonly string[]).includes(grant.executor)) {
+    throw new ArgosV2Error("policy_denied", "the role grant uses an executor not permitted by policy");
+  }
+  return grant;
 }
 
 /** Frozen equivalent of own-key role resolution against the stored policy snapshot. */
-export function requireFrozenRoleGrant(snapshot: PolicySnapshotValue, role: unknown): RoleGrantValue {
+export function requireFrozenRoleGrant(
+  snapshot: PolicySnapshotValue,
+  role: unknown,
+  options: PolicyValidationOptions = {},
+): RoleGrantValue {
   if (typeof role !== "string" || role.length === 0 || !Object.prototype.hasOwnProperty.call(snapshot.roles, role)) {
     throw new ArgosV2Error("policy_denied", "the frozen run has no operator grant for the requested role");
   }
@@ -434,6 +510,11 @@ export function requireFrozenRoleGrant(snapshot: PolicySnapshotValue, role: unkn
   if (grant.executor !== "hc" && grant.executor !== "paseo" && grant.executor !== "rex") {
     throw new ArgosV2Error("policy_denied", "the frozen role grant has an unsupported executor");
   }
+  const allowed = allowedExecutorsOf(options);
+  if (!(allowed as readonly string[]).includes(grant.executor)) {
+    throw new ArgosV2Error("policy_denied", "the frozen role grant uses an executor not permitted by policy");
+  }
+  validateRoleTarget(grant.executor, grant.target);
   return Object.freeze({ executor: grant.executor, target: grant.target }) as RoleGrantValue;
 }
 
@@ -445,19 +526,24 @@ export function requireFrozenRoleGrant(snapshot: PolicySnapshotValue, role: unkn
 export function recheckCurrentGrant(
   home: V2HomeIdentity | string,
   frozen: FrozenGrant,
-  options: { readonly expectedUid?: number } = {},
+  options: LoadPolicyOptions = {},
 ): {
   readonly policy: V2PolicyValue;
   readonly projectRoot: string;
   readonly grant: RoleGrantValue;
   readonly workerWriteMode: WorkerWriteMode;
 } {
+  const allowed = allowedExecutorsOf(options);
+  if (!(allowed as readonly string[]).includes(frozen.executor)) {
+    throw new ArgosV2Error("policy_denied", "the frozen role grant uses an executor not permitted by policy");
+  }
   const policy = loadV2Policy(home, options);
   const project = authorizeFrozenProject(policy, frozen.projectRoot);
   const grant = ownRole(policy, frozen.role);
   if (grant.executor !== frozen.executor || grant.target !== frozen.target) {
     throw new ArgosV2Error("policy_denied", "the frozen role grant no longer matches the current operator policy");
   }
+  validateRoleTarget(frozen.executor as PolicyExecutorId, frozen.target);
   const workerWriteMode = intersectWorkerWriteMode(frozen.write ?? "read-only", policy.workers.write);
   return { policy, projectRoot: project.projectRoot, grant, workerWriteMode };
 }

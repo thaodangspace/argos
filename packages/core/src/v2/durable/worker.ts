@@ -21,7 +21,7 @@ import {
 import type { Failure } from "../contracts.js";
 import { ArgosV2Error, isV2ErrorCode, type V2ErrorCode } from "../errors.js";
 import { validatePolicyLimits, type V2PolicyLimits } from "../limits.js";
-import type { PolicySnapshotValue } from "../policy.js";
+import type { PolicyExecutorId, PolicySnapshotValue } from "../policy.js";
 import {
   assertWorkerAdapterCapabilities,
   deriveWorkerLabels,
@@ -104,6 +104,8 @@ export interface WorkerAttemptDriverInput {
   readonly checkRunStatus: () => Promise<"active" | "cancelled" | "terminal">;
   /** Register the in-flight adapter launch promise so cancellation can reconcile a late reply. */
   readonly trackInflightLaunch?: (launchId: string, launch: Promise<WorkerLaunchResult>) => void;
+  /** Internal test seam matching the host's permitted executor list; public policy is hc only. */
+  readonly allowedExecutors?: readonly PolicyExecutorId[];
 }
 
 function failure(code: V2ErrorCode, message: string): Failure {
@@ -761,7 +763,9 @@ export async function driveWorkerAttempt(
   const pollMs = input.pollMs ?? WORKER_POLL_MS_DEFAULT;
 
   try {
-    assertWorkerAdapterCapabilities(adapter, request);
+    assertWorkerAdapterCapabilities(adapter, request, {
+      ...(input.allowedExecutors === undefined ? {} : { allowedExecutors: input.allowedExecutors }),
+    });
   } catch (error) {
     if (error instanceof ArgosV2Error) {
       return { kind: "fatal", failure: failure(error.code, error.message) };
@@ -895,7 +899,11 @@ export async function driveWorkerAttempt(
       request = rechecked.request;
       let effectiveLimits: V2PolicyLimits;
       try {
-        assertWorkerAdapterCapabilities(adapter, request);
+            assertWorkerAdapterCapabilities(adapter, request, {
+          ...(input.allowedExecutors === undefined
+            ? {}
+            : { allowedExecutors: input.allowedExecutors }),
+        });
         effectiveLimits = request.limits;
       } catch (error) {
         if (error instanceof ArgosV2Error) {

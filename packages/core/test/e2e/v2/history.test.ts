@@ -551,6 +551,7 @@ describe("v2 Phase 9 real-helper history across SIGKILL", () => {
         clock: { now: () => NOW },
         authenticate: () => undefined,
         adapters: { hc: plannerPort },
+        internalTestPolicyExecutors: ["hc", "paseo"],
       });
       openHosts.add(host);
       const admitted = await host.admit({
@@ -573,6 +574,7 @@ describe("v2 Phase 9 real-helper history across SIGKILL", () => {
         clock: { now: () => NOW },
         authenticate: () => undefined,
         adapters: { hc: plannerPort, paseo: reviewerPort },
+        internalTestPolicyExecutors: ["hc", "paseo"],
         engineVersions: { runtime: "v0.0.0-incompatible" },
       });
       openHosts.add(incompatible);
@@ -586,6 +588,7 @@ describe("v2 Phase 9 real-helper history across SIGKILL", () => {
         clock: { now: () => NOW },
         authenticate: () => undefined,
         adapters: { hc: plannerPort, paseo: reviewerPort },
+        internalTestPolicyExecutors: ["hc", "paseo"],
       });
       openHosts.add(repaired);
       await repaired.resume(admitted.runId);

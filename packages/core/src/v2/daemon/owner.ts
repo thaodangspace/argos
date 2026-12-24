@@ -19,7 +19,7 @@ import { createHcClient } from "../../hc/client.js";
 import { normalizeHcRoutingEnv } from "../routing.js";
 import { HC_PROTOCOL_GENERATION } from "../../hc/port.js";
 import { createHcWorkerAdapter } from "../adapters/hc.js";
-import { openV2Home, type V2HomeIdentity } from "../home.js";
+import { ensureV2StorageIdentity, openV2Home, type V2HomeIdentity } from "../home.js";
 import {
   tryAcquireDaemonLock,
   type DaemonLockResult,
@@ -380,6 +380,10 @@ export async function startDaemonOwner(
   };
 
   try {
+    // Verify the existing storage identity (or create the positive marker for a new home) under
+    // the exclusive home lock before inspecting, removing or cleaning any home entry. A foreign
+    // or markerless existing database is refused with every unrelated file/socket preserved.
+    ensureV2StorageIdentity(homeIdentity, homeIdentity.uid);
     const inspection = await inspectDaemonEndpoint(paths);
     if (inspection.kind === "refused") {
       await releaseLock();

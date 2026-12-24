@@ -20,6 +20,63 @@ import type {
 } from "./port.js";
 import { isWorkerAttemptAdapter } from "./port.js";
 
+/** Public operator selection permits hc only; the registry seam still accepts injected test doubles. */
+export const V2_PUBLIC_WORKER_EXECUTORS: readonly PolicyExecutorId[] = Object.freeze(["hc"]);
+const WORKER_TARGET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/u;
+const HC_TEMPLATE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+const WORKER_TARGET_LIMIT = 200;
+
+export interface WorkerTargetValidationOptions {
+  readonly allowedExecutors?: readonly PolicyExecutorId[];
+}
+
+function allowedWorkerExecutorsOf(options: WorkerTargetValidationOptions): readonly PolicyExecutorId[] {
+  const allowed = options.allowedExecutors ?? V2_PUBLIC_WORKER_EXECUTORS;
+  if (!Array.isArray(allowed) || allowed.length === 0) {
+    throw new ArgosV2Error("policy_invalid", "allowed worker executor configuration must be non-empty");
+  }
+  return allowed;
+}
+
+/** Runtime target validation: executor must be an allowed canonical id and the target must match it. */
+export function validateWorkerTarget(
+  executor: unknown,
+  target: unknown,
+  options: WorkerTargetValidationOptions = {},
+): { readonly executor: PolicyExecutorId; readonly target: string } {
+  const allowed = allowedWorkerExecutorsOf(options);
+  if (typeof executor !== "string" || !(allowed as readonly string[]).includes(executor)) {
+    throw new ArgosV2Error(
+      "policy_denied",
+      "the worker executor is not permitted by the current operator configuration",
+    );
+  }
+  if (
+    typeof target !== "string" ||
+    target.length === 0 ||
+    target.length > WORKER_TARGET_LIMIT ||
+    !WORKER_TARGET_PATTERN.test(target)
+  ) {
+    throw new ArgosV2Error("invalid_request", "worker target must be a bounded canonical target");
+  }
+  const prefix = `${executor}/`;
+  if (!target.startsWith(prefix) || target.length <= prefix.length) {
+    throw new ArgosV2Error("invalid_request", "worker target prefix must match its executor");
+  }
+  const suffix = target.slice(prefix.length);
+  if (executor === "hc") {
+    if (!HC_TEMPLATE_PATTERN.test(suffix)) {
+      throw new ArgosV2Error("invalid_request", "hc worker target must be a canonical hc/<template>");
+    }
+  } else {
+    const segments = suffix.split("/");
+    if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+      throw new ArgosV2Error("invalid_request", "worker target contains an unsafe path segment");
+    }
+  }
+  return { executor: executor as PolicyExecutorId, target };
+}
+
 /** hc-compatible bounded worker name: 1..32 of `[a-z0-9-_]`. */
 export const WORKER_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
 export const WORKER_NAME_LIMIT = 32;
@@ -113,7 +170,7 @@ export function validateWorkerLabels(labels: unknown): Readonly<Record<string, s
 /** Freeze the bounded name/labels and required cost-cap flag before external I/O. */
 export function freezeWorkerAttemptIdentity(
   request: WorkerLaunchRequest,
-  options: { readonly requireCostCap?: boolean } = {},
+  options: WorkerTargetValidationOptions & { readonly requireCostCap?: boolean } = {},
 ): WorkerAttemptIdentity {
   if (
     typeof request.runId !== "string" ||
@@ -140,6 +197,9 @@ export function freezeWorkerAttemptIdentity(
   if (typeof request.executor !== "string" || request.executor.length === 0 || request.executor.length > 64) {
     throw new ArgosV2Error("invalid_request", "worker executor is bounded");
   }
+  const validatedTarget = validateWorkerTarget(request.executor, request.target, {
+    ...(options.allowedExecutors === undefined ? {} : { allowedExecutors: options.allowedExecutors }),
+  });
   if (!Number.isInteger(request.attempt) || request.attempt < 1 || request.attempt > 1_000) {
     throw new ArgosV2Error("invalid_request", "worker attempt number is bounded");
   }
@@ -147,6 +207,8 @@ export function freezeWorkerAttemptIdentity(
   const labels = deriveWorkerLabels(request);
   return Object.freeze({
     ...request,
+    executor: validatedTarget.executor,
+    target: validatedTarget.target,
     requireCostCap: options.requireCostCap === true,
     name,
     labels,
@@ -179,7 +241,12 @@ export function resolveWorkerAttemptAdapter(
 export function assertWorkerAdapterCapabilities(
   adapter: WorkerAttemptAdapter,
   request: Pick<WorkerAttemptIdentity, "executor" | "target" | "workerWriteMode" | "requireCostCap" | "name" | "labels">,
+  options: WorkerTargetValidationOptions = {},
 ): WorkerAdapterCapabilities {
+  const validatedTarget = validateWorkerTarget(request.executor, request.target, options);
+  if (validatedTarget.executor !== request.executor) {
+    throw new ArgosV2Error("policy_denied", "the worker executor is not permitted by the current operator configuration");
+  }
   const caps = adapter.capabilities;
   if (adapter.executor !== undefined && adapter.executor !== request.executor) {
     throw new ArgosV2Error(
@@ -225,9 +292,19 @@ export function assertWorkerAdapterCapabilities(
   return caps;
 }
 
-export function adapterTargetExecutor(target: string): PolicyExecutorId | undefined {
+export function adapterTargetExecutor(
+  target: string,
+  options: WorkerTargetValidationOptions = {},
+): PolicyExecutorId | undefined {
+  if (typeof target !== "string") return undefined;
   const slash = target.indexOf("/");
   if (slash <= 0) return undefined;
   const prefix = target.slice(0, slash);
-  return prefix === "hc" || prefix === "paseo" || prefix === "rex" ? prefix : undefined;
+  const allowed = allowedWorkerExecutorsOf(options);
+  if (!(allowed as readonly string[]).includes(prefix)) return undefined;
+  try {
+    return validateWorkerTarget(prefix, target, options).executor;
+  } catch {
+    return undefined;
+  }
 }

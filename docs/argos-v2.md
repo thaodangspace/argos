@@ -2,15 +2,30 @@
 
 2026-12-23 · Draft for review · Breaking release, not a description of the current CLI
 
+**Approved scope change (2026-12-24): `hc` (herdr-core) is the only v2 backend.** Paseo and Rex
+ports (plan Phases 15–16) are deferred, not completed. This release does not provision, probe,
+ship or require a Paseo or Rex daemon, adapter, real call or credential. Public operator policy
+accepts only `hc` roles with canonical `hc/<template>` targets, and runtime target validation
+refuses any other executor; the generic adapter registry remains an internal test seam for
+deterministic doubles only.
+
+**Retention and deletion (Phase 17).** Complete private run data (source, compiled artifact,
+inputs, prompts, results, history, receipts, gate documents and events) is retained for the run
+lifetime with no TTL, automatic purge or public deletion API. Only transient helper directories and
+the native addon temp build directory are reclaimed automatically by their owning process (a
+failed native-directory removal retains the path for exit retry); stale staging files are never
+scavenged by name pattern and remain for the explicit offline deletion of a stopped, verified v2
+home documented in `docs/v2-security.md`.
+
 ## 1. Product contract
 
 An agent writes a TypeScript program, submits it with one CLI call and can then exit. Argos owns the run. The program can discover work, dispatch workers in parallel, inspect typed results and decide what to do next. A different agent or a human can inspect the same run later. No browser, manual server startup or continuously connected orchestrator is required.
 
 **Decided:** TypeScript instead of YAML; CLI first; local auto-daemon; no web UI or TUI; no v1 compatibility requirement. The replay model, transport and initial scope below are proposed engineering decisions, subject to the release gates in §9.
 
-**First release:** external author, durable program, agent calls, bounded fan-out, human decisions, timers, cancellation and inspection. Reuse TypeScript/Node, pi-durable, SQLite and the Paseo, hc and Rex adapters. Deliver one real adapter end to end before porting the others. Do not require a new cloud service.
+**First release:** external author, durable program, agent calls, bounded fan-out, human decisions, timers, cancellation and inspection. Reuse TypeScript/Node, pi-durable, SQLite and the `hc` adapter (the only backend in scope under the 2026-12-24 decision). Do not require a new cloud service.
 
-**Deferred:** managed planner sessions, recursive workflows, arbitrary package imports, scripts, automatic branch integration, cron, MCP and dashboards. No v1 coordination or schedule is activated implicitly. No live mutation of a running program. No claim of exactly-once remote execution.
+**Deferred:** the Paseo and Rex adapters (Phases 15–16), managed planner sessions, recursive workflows, arbitrary package imports, scripts, automatic branch integration, cron, MCP and dashboards. No v1 coordination or schedule is activated implicitly. No live mutation of a running program. No claim of exactly-once remote execution.
 
 ## 2. First user journey
 
@@ -65,7 +80,7 @@ Author / human → CLI → authenticated local RPC → auto-daemon (one per v2 h
 - The CLI resolves the caller's cwd and sends source bytes, input and request ID. It never opens SQLite. The daemon validates the project against operator configuration, not its own startup cwd. Configuration is not taken from the submitted program.
 - Default state: `~/.argos/v2/`, overridable by `ARGOS_V2_HOME`. Private directory (0700), private files (0600) or equivalent ACLs. Never open, migrate, delete or reuse a v1 database, token, lock or pending task. A v1 operator must drain or stop v1 separately.
 - Admission freezes source, compiled artifact, content digest, SDK/compiler/runtime versions, parsed JSON input, project identity, role-to-target mapping and policy snapshot. Artifacts must be durable before referencing them. Commit run, root task and request receipt together. Same request ID and same submitted payload returns the original run; different payload fails `request_conflict`. Retain receipts for the run lifetime.
-- A role resolves to an operator-approved executor and target. Freeze the effective selection per call before launch; do not silently switch on restart. A missing adapter or incompatible runtime parks the run as `suspended` with a reason. Explicit `argos resume` rechecks prerequisites and continues the same history; it cannot bypass a mismatch. Editing a source file affects future submissions only. Changing logic requires a new run.
+- A role resolves to an operator-approved executor and target. Under the hc-only scope the operator policy accepts only `executor: "hc"` and canonical `hc/<template>` targets; Paseo/Rex grants are `policy_invalid` and runtime target validation refuses any non-`hc` executor or mismatched target. Freeze the effective selection per call before launch; do not silently switch on restart, and never switch the executor of an admitted call to recover from failure. A missing adapter or incompatible runtime parks the run as `suspended` with a reason. Explicit `argos resume` rechecks prerequisites and continues the same history; it cannot bypass a mismatch. Editing a source file affects future submissions only. Changing logic requires a new run.
 - Artifact freeze does not freeze the filesystem, remote models or external services. A resumed worker may see changed project files. Do not promise reproducible model output.
 
 ## 4. Auto-daemon lifecycle
@@ -103,11 +118,11 @@ Use pi-durable for task ownership, atomic commits, child waits, checkpoints and 
 
 The workflow source is untrusted. Evaluate and validate it out of process under an enforceable isolation boundary, with CPU, wall-time, memory and message-size limits. Fail closed on unsupported hosts. The daemon validates every command independently. The evaluator never receives the RPC token or direct database access.
 
-The operator configures allowed project roots, roles, executor targets, write access, mandatory approvals, maximum operations, parallel workers, attempts, run deadline and stored bytes. Require finite limits. Count reservations atomically before dispatch across all branches. Program options may narrow limits only. Current operator revocations override frozen grants. Deny missing grants. Dollar caps are not enforceable when adapters do not report usage; reject a required unsupported cap rather than estimate it.
+The operator configures allowed project roots, roles, `hc` executor targets, write access, mandatory approvals, maximum operations, parallel workers, attempts, run deadline and stored bytes. Require finite limits. Count reservations atomically before dispatch across all branches. Program options may narrow limits only. Current operator revocations override frozen grants. Deny missing grants. Dollar caps are not enforceable when adapters do not report usage; reject a required unsupported cap rather than estimate it.
 
-A worker launched through hc, Rex or Paseo can have the operator's local authority. A git worktree is not a security sandbox. Do not claim that role names or post-run git checks restrict that authority. Only trusted workers may run without separate worker isolation. Do not grant the author or worker an approval capability for a mandatory human gate. A shared local account and token cannot prove human identity: require separately controlled approval credentials or refuse that policy. A voluntary SDK gate is not a security control.
+A worker launched through `hc` (the only enabled backend) has the operator's local authority. A git worktree is not a security sandbox. Do not claim that role names or post-run git checks restrict that authority. Only trusted workers may run without separate worker isolation. Do not grant the author or worker an approval capability for a mandatory human gate. A shared local account and token cannot prove human identity: require separately controlled approval credentials or refuse that policy. A voluntary SDK gate is not a security control.
 
-Prompts, source, inputs and results may contain sensitive data. Keep replay material private; omit it from default logs and events. Never persist executor credentials in workflow records. Bound outputs explicitly; reject oversized replay values rather than silently truncating them. Document retention and deletion before release.
+Prompts, source, inputs and results may contain sensitive data. Keep replay material private; omit it from default logs and events. Never persist executor credentials in workflow records. Bound outputs explicitly; reject oversized replay values rather than silently truncating them. Complete run data and receipts are retained for the run lifetime with no automatic deletion or public deletion API; only transient helper data and an owning process's own temporary files are reclaimed automatically, and stale staging files are preserved. Document retention and the explicit offline deletion procedure before release (`docs/v2-security.md`).
 
 ## 7. CLI and observability
 
@@ -120,7 +135,7 @@ All commands support `--json`, except streaming output uses `--jsonl`. Diagnosti
 1. **Feasibility:** prove isolated evaluation, deterministic branch replay, pi-durable atomicity and concurrent daemon startup. Record decisions and unsupported platforms before choosing dependencies.
 2. **Vertical slice:** submit a file or stdin, run two sequential calls through one adapter, inspect and recover after process death, with limits and cancellation enforced.
 3. **Dynamic execution:** typed results, bounded fan-out, failure handling, timers, gates and streaming CLI. Validate the §2 journey end to end.
-4. **Cutover:** port remaining adapters with explicit capability checks. Remove v1 YAML, browser assets, UI build and packaging assumptions from the v2 distribution. Publish a clean-start guide; leave v1 data untouched.
+4. **Cutover:** Paseo and Rex ports are deferred under the 2026-12-24 hc-only decision; no second adapter is required for this release. Remove v1 YAML, browser assets, UI build and packaging assumptions from the v2 distribution. Publish a clean-start guide; leave v1 data untouched.
 
 ## 9. Release gates
 

@@ -1,6 +1,6 @@
 # Argos v2 operator policy contract (`<v2-home>/policy.json`)
 
-2026-12-24 · Phase 4 feasibility contract plus Phase 7 production home/policy/admission · **proposed apart from the approved defaults and operator decision B: approved execution uses the sampled 256 MiB workload-tree RSS monitor (not a hard cap; transient overshoot possible, no guaranteed polling latency); explicit hard-only requirements are refused**
+2026-12-24 · Phase 4 feasibility contract plus Phase 7 production home/policy/admission and Phase 17 hc-only/retention hardening · **proposed apart from the approved defaults and operator decision B: approved execution uses the sampled 256 MiB workload-tree RSS monitor (not a hard cap; transient overshoot possible, no guaranteed polling latency); explicit hard-only requirements are refused**. **Scope change 2026-12-24:** `hc` is the only v2 backend; public operator policy accepts only `hc` and `hc/<template>` targets, while Paseo/Rex ports are deferred. The generic internal adapter registry and an explicit test-only executor seam remain for deterministic test doubles and mixed-access safety coverage only; they cannot be activated through `policy.json`, the CLI or the daemon.
 
 This document specifies the operator-owned configuration that authorizes projects, roles and
 executors for Argos v2. Phase 4 proves the validation and reload/revocation semantics with the
@@ -76,7 +76,7 @@ approved defaults and the operator-approved decision-B sampled monitoring policy
   "allowedProjectRoots": ["/abs/real/project-root"],
   "roles": {
     "planner": { "executor": "hc", "target": "hc/claude-opus-high" },
-    "reviewer": { "executor": "paseo", "target": "paseo/anthropic/claude" }
+    "reviewer": { "executor": "hc", "target": "hc/claude-sonnet-medium" }
   },
   "workers": { "trust": "trusted", "write": "read-only" },
   "approvals": { "mode": "voluntary" },
@@ -132,9 +132,14 @@ the compiler/evaluator and every descendant (not a hard cap).
 
 - Object with 1–64 role names matching `^[a-z][a-z0-9_-]{0,63}$`; each value is a strict
   `{ "executor", "target" }` pair.
-- `executor` is one of `hc`, `paseo`, `rex`. `target` is a canonical executor-prefixed target
-  (`hc/<template>`, `paseo/<provider>/<model>`, `rex/<agent>`), at most 200 characters from
-  `[A-Za-z0-9][A-Za-z0-9._/-]*`; a mismatch between executor and target prefix is `policy_invalid`.
+- **Public operator policy is hc-only (2026-12-24 scope change).** `executor` must be exactly
+  `"hc"`; `"paseo"`, `"rex"` and any other name are `policy_invalid`. `target` must be a canonical
+  `hc/<template>` where `<template>` matches `^[A-Za-z0-9][A-Za-z0-9._-]*$` (no nested slash,
+  dot-only or empty template), at most 200 characters total. Runtime worker target validation in
+  `adapters/registry.ts` repeats the same check (and canonical executor-prefix matching) before
+  any external I/O, so a forged executor/target is refused as well. Internal deterministic test
+  doubles may pass an explicit in-process `allowedExecutors` seam (`policy.ts`/`host.ts`), never
+  operator configuration; the production daemon always uses the hc-only default.
 - A role with no grant or an unknown role is denied `policy_denied`; no project or workflow default
   can fill it in. Role resolution is an **own-key lookup** on a null-prototype map: inherited names
   such as `constructor`, `toString`, `hasOwnProperty` and `__proto__` are denied unless explicitly
@@ -181,8 +186,8 @@ the compiler/evaluator and every descendant (not a hard cap).
   capacity. The reserve is not a grant for extra history.
 - Dollar caps are not enforceable unless an adapter reports usage; a required unsupported cost cap
   (`options.requireCostCap: true`) is refused with `resource_limit_unavailable` before any artifact
-  document, task, receipt or external call rather than estimated. Usage/cost is absent for `hc`/`rex`
-  steps.
+  document, task, receipt or external call rather than estimated. Usage/cost is absent for `hc`
+  steps (and would be absent for the deferred adapters).
 - `runDeadlineMs` is an absolute run deadline including gates and waits; waits never reset or extend
   it. `attemptMs` bounds each attempt; `compileMs`, `evalCpuMs`, `evalWallMs`, `helperMemoryBytes`
   bound the isolated helper. `maxWorkersPerHome` is shared by every run on the daemon.
@@ -446,3 +451,97 @@ and `packages/core/test/e2e/v2/admission.test.ts` (real isolated compiler, temp 
   regular host hc config/state/session, network, privilege, or installation was touched. This does
   not prove Phase 10/11 real hc worker/agent structured-output behavior; the automated metadata-only
   evidence above (and its `workerOutput={exercised:false,bounded:null}`) is retained as distinct.
+
+
+## Phase 17 production hardening (2026-12-24)
+
+Phase 17 enforces the approved hc-only scope and completes privacy, retention, defensive
+validation and recovery evidence. Files in scope: `packages/core/src/v2/{policy,limits}.ts`,
+`packages/core/src/v2/adapters/registry.ts`,
+`packages/core/src/v2/durable/{host,worker,artifacts,budgets,receipts}.ts`,
+`packages/core/src/v2/rpc/{summary,stream}.ts`,
+`packages/core/src/v2/platform/{socket,helper}.ts`,
+`packages/core/src/v2/platform/isolation.ts`, `packages/core/src/v2/durable/root.ts`,
+`packages/core/src/v2/daemon/owner.ts`, tests `packages/core/test/v2/privacy.test.ts`,
+`packages/core/test/e2e/v2/{security,recovery}.test.ts`, and docs
+`docs/{argos-v2,v2-policy,v2-security}.md`.
+
+### hc-only operator configuration and runtime selection
+
+- `V2_PUBLIC_POLICY_EXECUTORS = ["hc"]` and `V2_PUBLIC_WORKER_EXECUTORS = ["hc"]`.
+  `validateV2Policy` and `loadV2Policy` validate every role executor against the public hc-only
+  set and require a canonical `hc/<template>` target; Paseo/Rex grants, mismatched prefixes,
+  nested/unsafe templates and unknown executor names fail `policy_invalid`. Frozen grants and
+  `recheckCurrentGrant` reject non-hc executors (`policy_denied`) even if a hand-edited snapshot
+  names them.
+- Runtime `validateWorkerTarget`/`freezeWorkerAttemptIdentity`/`assertWorkerAdapterCapabilities`
+  enforce the same executor-prefix/canonical-template rule before any external I/O, including at
+  dispatch, worker attempt recheck, identity freeze and capability check. `adapterTargetExecutor`
+  resolves only public permitted prefixes by default. Own-key registry lookup still never selects
+  inherited prototype names.
+- **Generic internal test seam retained:** `V2HostOptions.internalTestPolicyExecutors` (plus an
+  explicit `allowedExecutors` option on the policy/registry helpers) lets deterministic in-process
+  test doubles use extra executor ids for existing lifecycle/mixed-access safety coverage. The
+  CLI, daemon owner, default host open and operator policy never set this seam; it is not read
+  from any file or environment variable.
+
+### Privacy, bounds and refusal behavior
+
+- Sentinel values in source, input, prompt, result and transport configuration are absent from
+  default CLI output, public `run.status`/`run.list` projections, watch events, error paths,
+  daemon metadata, token file, policy file, identity marker and fake launch ledger; the complete
+  private replay values remain only in the `0600` SQLite store (`0700` home). The explicit
+  terminal `run.wait` result carries the terminal value by contract. Transport/credential
+  environment variables outside the hc routing allowlist are stripped from the detached daemon
+  spawn specification and are never persisted.
+- Every adopted limit is validated at, below and above its ceiling (policy validation,
+  `narrowLimits`, `tightenLimits`) and enforced at exact boundaries: `maxSourceBytes`,
+  `maxJsonValueBytes`, `maxFrameBytes`, `maxResultBytes`, `maxReplayBytesPerRun`,
+  `schemaDepth`/`schemaNodes`/`schemaBytes`, `eventBytes`, `queuedEvents`, `pendingGates`,
+  `attemptMs`/`runDeadlineMs`, `evalCpuMs`/`evalWallMs`/`compileMs` and the sampled
+  `helperMemoryBytes` monitor. `TERMINAL_FAILURE_RESERVE_BYTES` (4,096) and
+  `TERMINAL_FAILURE_RESERVE_EVENTS` (1) are reserved before dispatch so a terminal failure can
+  always be recorded; oversized values are rejected rather than truncated.
+- Operator event retention is bounded independently (`queuedEvents` minus the terminal reserve
+  for ordinary events); complete history remains authoritative so a long-lived run replays and
+  completes after old events expire (`cursor_expired` requires a fresh snapshot). No automatic
+  run deletion or v1 purge path exists; complete run data and receipts survive reopen.
+- Defensive validation covers forged role/target/attempt fields, wrong invocation/run identities,
+  revoked grants, malformed IPC frames, stale/expired event cursors and cancellation fencing.
+  `argos.step` remains fenced against cancellation; the isolated replay helper now receives the
+  root task's cancellation signal and kills its confined process group on cancellation, and late
+  evaluator/worker results cannot change a terminal run.
+- The daemon verifies the existing v2 storage identity marker under the exclusive home lock
+  before inspecting, replacing or cleaning any home entry; a refused foreign/markerless database
+  leaves matching files, metadata and sockets untouched. It does not scavenge staging files or
+  temporary sockets by filename pattern: only transient helper work directories and the native
+  addon temp directory are removed by their owning process (a failed native removal retains the
+  path for exit retry), and an owning process removes its own token/metadata staging file on its
+  own failure path. Unrecognized files, symlinks, stale staging names and sockets are preserved
+  for explicit offline deletion.
+
+### Retention and explicit offline deletion
+
+Retain complete run data (frozen artifact source/compiled bytes/input schema, run/input/options,
+history including prompts/results/digests/failed attempts/unresolved workers, gate documents and
+receipts, bounded events, index) and receipts for the run lifetime. No TTL, purge command, `rm`
+route or automatic cleanup is added for v2 runs in this phase; deleting a stopped verified v2
+home is documented in `docs/v2-security.md` and is an explicit operator action. Backups,
+filesystem snapshots and copy-on-write storage may retain deleted copies outside Argos' control;
+unresolved remote `hc` workers must be reconciled while an owner can still answer, before the
+final stop and fresh passive owner/lock verification immediately before deletion (see
+`docs/v2-security.md`). No auto-starting command runs after that final stop. v1 state is never
+read, changed or deleted by v2.
+
+### Verification record
+
+`npx vitest run --project core packages/core/test/v2/privacy.test.ts` and
+`npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/security.test.ts
+packages/core/test/e2e/v2/recovery.test.ts` pass on macOS 27.0.1 arm64, Node v26.12.1 (see
+`docs/v2-security.md` for the evidence matrix). The §9 hc kill matrix is repeated with an
+independent launch ledger: kill after intent (0 launches, then exactly 2), after remote creation
+before reply (1 recorded launch adopted, exactly 2 total, no duplicate creation) and after first
+settlement (stored result replayed with no relaunch, exactly 2 total). Edited source, missing
+runtime, restored runtime, revoked role and unavailable executor across reopen keep the original
+frozen artifact and refuse resume until prerequisites are restored; suspension never bypasses a
+mismatch.

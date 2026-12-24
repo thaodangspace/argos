@@ -132,6 +132,7 @@ async function openHost(
     authenticate: () => undefined,
     artifactProvider: options.provider ?? artifactProvider(),
     adapters: options.adapters ?? {},
+    internalTestPolicyExecutors: ["hc", "paseo"],
     workflowEvaluator: options.evaluator,
     ...(options.hooks === undefined ? {} : { workflowHooks: options.hooks }),
     ...(options.engineVersions === undefined ? {} : { engineVersions: options.engineVersions }),

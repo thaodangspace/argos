@@ -208,6 +208,8 @@ export interface V2EvaluateRequest {
   /** Effective parallel limits frozen/tightened for this evaluation. */
   readonly maxFanout?: number;
   readonly maxConcurrentWorkersPerRun?: number;
+  /** Cancellation signal; the isolated helper process group is killed when aborted. */
+  readonly signal?: AbortSignal;
 }
 
 export type V2EvaluateResult =
@@ -1504,6 +1506,7 @@ export function createWorkflowRootTaskDefinition(
           wallMs: Math.max(1, Math.min(limits.evalWallMs, Math.floor(remainingEvalMs))),
           maxFanout: limits.maxFanout,
           maxConcurrentWorkersPerRun: limits.maxConcurrentWorkersPerRun,
+          signal: runtime.signal,
         };
         let evalResult: V2EvaluateResult;
         try {
@@ -1511,6 +1514,10 @@ export function createWorkflowRootTaskDefinition(
         } catch (error) {
           const code = isArgosV2Error(error) && isV2ErrorCode(error.code) ? error.code : "workflow_error";
           evalResult = { ok: false, failure: failure(code, publicEvaluatorFailureMessage(code)) };
+        }
+        if (runtime.signal.aborted) {
+          await rootRuntime.commit(() => responselessAbort(), context);
+          return;
         }
         if (!evalResult.ok) {
           const code = isV2ErrorCode(evalResult.failure.code) ? evalResult.failure.code : "workflow_error";
@@ -3643,7 +3650,11 @@ export function createIsolatedWorkflowEvaluator(options: {
     const requestFrame = encodeHelperRequestFrame(frame);
     let execution;
     try {
-      execution = await runIsolatedHelper({ mode: "replay", requestFrame });
+      execution = await runIsolatedHelper({
+        mode: "replay",
+        requestFrame,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
     } catch (error) {
       if (isArgosV2Error(error)) return { ok: false, failure: failure(error.code, error.message) };
       return { ok: false, failure: failure("workflow_error", "isolated evaluator failed") };

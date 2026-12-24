@@ -89,6 +89,8 @@ export interface IsolatedHelperLaunch {
   readonly mode: IsolatedHelperMode;
   readonly requestFrame: Uint8Array;
   readonly compiler?: CompilerConfinementAsset;
+  /** Optional cancellation; aborts the confined helper process group. */
+  readonly signal?: AbortSignal;
 }
 
 export interface IsolatedHelperExecution {
@@ -237,10 +239,10 @@ export function cleanupNativeMonitorCache(): void {
   if (cachedMonitorDir !== undefined) {
     try {
       rmSync(cachedMonitorDir, { recursive: true, force: true });
+      cachedMonitorDir = undefined;
     } catch {
-      // Best effort.
+      // Retain the directory path so the registered exit cleanup can retry.
     }
-    cachedMonitorDir = undefined;
   }
   cachedMonitorAddon = undefined;
 }
@@ -259,12 +261,13 @@ function nativeMonitorAddon(): NativeAddonApi {
     const loaded = loadNativeMonitorAddon(built);
     try {
       // The addon is mapped into this process once loaded; unlink the private temp artifact so a
-      // terminated process cannot leave a native file behind.
+      // terminated process cannot leave a native file behind. A transient failure retains the
+      // cached path so the registered exit cleanup retries it.
       rmSync(directory, { recursive: true, force: true });
+      cachedMonitorDir = undefined;
     } catch {
-      // The exit hook still cleans the directory if unlink failed.
+      // Keep cachedMonitorDir for the exit retry.
     }
-    cachedMonitorDir = undefined;
     cachedMonitorAddon = loaded;
     return loaded;
   } catch (error) {
@@ -780,6 +783,9 @@ export function interpretManagedChildResult(
   mode: IsolatedHelperMode,
   result: ManagedChildResult,
 ): IsolatedHelperExecution {
+  if (result.aborted === true) {
+    throw new ArgosV2Error("operation_failed", "the isolated helper was cancelled");
+  }
   if (result.spawnError !== null) {
     throw new ArgosV2Error("isolation_unavailable", "the isolated helper could not be started");
   }
@@ -894,6 +900,7 @@ async function runMacIsolated(input: IsolatedHelperLaunch, addon: NativeMonitorA
       requestFrame: input.requestFrame,
       requestFd: 0,
       timeoutMs: input.mode === "compile" ? COMPILE_PARENT_TIMEOUT_MS : EVAL_PARENT_WATCHDOG_MS,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
       monitor: {
         addon,
         memoryLimitBytes: V2_LIMITS.helperMemoryBytes,
@@ -940,6 +947,7 @@ async function runLinuxIsolated(input: IsolatedHelperLaunch, addon: NativeMonito
       requestFrame: input.requestFrame,
       requestFd: 3,
       timeoutMs: input.mode === "compile" ? COMPILE_PARENT_TIMEOUT_MS : EVAL_PARENT_WATCHDOG_MS,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
       monitor: {
         addon,
         memoryLimitBytes: V2_LIMITS.helperMemoryBytes,

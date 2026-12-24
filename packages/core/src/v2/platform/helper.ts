@@ -70,6 +70,8 @@ export interface ManagedChildOptions {
   readonly requestFd: 0 | 3;
   readonly timeoutMs: number;
   readonly monitor: ManagedChildMonitorOptions;
+  /** Optional cancellation; aborts the whole process group and reports `aborted`. */
+  readonly signal?: AbortSignal;
 }
 
 export interface ManagedChildResult {
@@ -82,6 +84,7 @@ export interface ManagedChildResult {
   readonly spawnError: Error | null;
   readonly wallMs: number;
   readonly pid?: number;
+  readonly aborted?: boolean;
   readonly monitor: ManagedChildMonitorResult;
 }
 
@@ -145,10 +148,17 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
       }
     };
 
+    const clearAbort = (): void => {
+      if (options.signal !== undefined && onAbort !== undefined) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+    };
+    let onAbort: (() => void) | undefined;
     const finish = (result: ManagedChildResult): void => {
       if (settled) return;
       settled = true;
       clearTimers();
+      clearAbort();
       resolvePromise(result);
     };
 
@@ -170,6 +180,7 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
         timedOut: false,
         spawnError: error instanceof Error ? error : new Error(String(error)),
         wallMs: Date.now() - started,
+        aborted: false,
         monitor: snapshotManagedMonitor(state),
       });
       return;
@@ -198,6 +209,7 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
     let timedOut = false;
     let spawnError: Error | null = null;
     let childExited = false;
+    let aborted = false;
 
     const rootExitVerified = (): boolean => {
       if (childExited || child.exitCode !== null || child.signalCode !== null) return true;
@@ -214,10 +226,23 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
       childExited = true;
     });
 
-    watchdogTimer = setTimeout(() => {
-      timedOut = true;
+    onAbort = (): void => {
+      if (settled || aborted) return;
+      aborted = true;
+      clearTimers();
       killGroup();
-    }, options.timeoutMs);
+    };
+    if (options.signal !== undefined) {
+      if (options.signal.aborted) onAbort();
+      else options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    if (!aborted) {
+      watchdogTimer = setTimeout(() => {
+        timedOut = true;
+        killGroup();
+      }, options.timeoutMs);
+    }
 
     const stopMonitor = (): void => {
       if (monitorTimer !== undefined) {
@@ -290,8 +315,10 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
         killGroup();
       }
     };
-    sample();
-    monitorTimer = setInterval(sample, options.monitor.sampleIntervalMs);
+    if (!aborted) {
+      sample();
+      monitorTimer = setInterval(sample, options.monitor.sampleIntervalMs);
+    }
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (stdoutOverflow) return;
@@ -323,6 +350,7 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
         timedOut: false,
         spawnError,
         wallMs: Date.now() - started,
+        aborted,
         ...(typeof pid === "number" ? { pid } : {}),
         monitor: snapshotManagedMonitor(state),
       });
@@ -364,6 +392,7 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
         timedOut,
         spawnError,
         wallMs: Date.now() - started,
+        aborted,
         ...(typeof pid === "number" ? { pid } : {}),
         monitor: snapshotManagedMonitor(state),
       });

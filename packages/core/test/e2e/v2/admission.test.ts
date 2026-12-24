@@ -39,7 +39,7 @@ const reviewSource = readFileSync(join(repoRoot, "packages/sdk/examples/review.t
 const NOW = 1_700_000_000_000;
 const DEFAULT_ROLES = {
   planner: { executor: "hc", target: "hc/claude-opus-high" },
-  reviewer: { executor: "paseo", target: "paseo/anthropic/claude" },
+  reviewer: { executor: "hc", target: "hc/reviewer" },
 };
 
 const tempDirs: string[] = [];
@@ -363,7 +363,7 @@ describe("Argos v2 E2E admission with the real isolated compiler", () => {
       writeAttemptPolicy(fx, {
         roles: {
           planner: DEFAULT_ROLES.planner,
-          reviewer: { executor: "paseo", target: "paseo/anthropic/other" },
+          reviewer: { executor: "hc", target: "hc/reviewer-other" },
         },
       });
       await expectReject(host.recheckDispatch(base.runId, "reviewer"), "policy_denied");

@@ -235,6 +235,11 @@ export interface V2HostOptions {
   readonly mode?: "admission" | "workflow";
   /** Executor adapter ports keyed by canonical executor id. */
   readonly adapters?: WorkerPortRegistry;
+  /**
+   * Internal test-only seam for deterministic in-process test doubles with additional executor ids.
+   * The production daemon never sets this; public operator policy permits hc only.
+   */
+  readonly internalTestPolicyExecutors?: readonly PolicyExecutorId[];
   /** In-process evaluator seam; the production default is the isolated replay helper. */
   readonly workflowEvaluator?: V2WorkflowEvaluator;
   /** Engine version labels checked against frozen artifacts; defaults to the pinned versions. */
@@ -410,6 +415,7 @@ export class V2Host {
   readonly #rootConversationId: ConversationId;
   readonly #workflowMode: boolean;
   readonly #adapters: WorkerPortRegistry;
+  readonly #policyExecutors: readonly PolicyExecutorId[];
   readonly #engineVersions: ArtifactVersions;
   readonly #fence = new RunLaunchFence();
   readonly #inflightLaunches = new Map<string, Map<string, Promise<WorkerLaunchResult>>>();
@@ -432,6 +438,7 @@ export class V2Host {
     rootConversationId: ConversationId;
     workflowMode: boolean;
     adapters: WorkerPortRegistry;
+    policyExecutors: readonly PolicyExecutorId[];
     engineVersions: ArtifactVersions;
     onWorkChanged?: () => void;
     workerPollMs?: number;
@@ -449,6 +456,7 @@ export class V2Host {
     this.#rootConversationId = init.rootConversationId;
     this.#workflowMode = init.workflowMode;
     this.#adapters = init.adapters;
+    this.#policyExecutors = init.policyExecutors;
     this.#engineVersions = init.engineVersions;
     this.#workChangedListener = init.onWorkChanged;
     this.#workerPollMs = init.workerPollMs ?? WORKER_POLL_MS_DEFAULT;
@@ -465,6 +473,11 @@ export class V2Host {
           options.workflowEvaluator !== undefined ||
           options.workflowHooks !== undefined));
     const adapters: WorkerPortRegistry = options.adapters ?? Object.create(null);
+    const policyExecutors: readonly PolicyExecutorId[] = Object.freeze(
+      options.internalTestPolicyExecutors === undefined
+        ? ["hc"]
+        : [...options.internalTestPolicyExecutors],
+    );
     const engineVersions: ArtifactVersions = {
       sdk: options.engineVersions?.sdk ?? PINNED_SDK_VERSION,
       compiler: options.engineVersions?.compiler ?? PINNED_COMPILER_VERSION,
@@ -588,6 +601,7 @@ export class V2Host {
       rootConversationId,
       workflowMode,
       adapters,
+      policyExecutors,
       engineVersions,
       ...(options.onWorkChanged === undefined ? {} : { onWorkChanged: options.onWorkChanged }),
       ...(options.workerPollMs === undefined ? {} : { workerPollMs: options.workerPollMs }),
@@ -867,7 +881,7 @@ export class V2Host {
     this.#assertOpen();
     await this.#authenticateRequest(request);
     const homeIdentity = this.#home.identity;
-    const initialPolicy: V2PolicyValue = loadV2Policy(this.#home);
+    const initialPolicy: V2PolicyValue = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
     const initialProject = authorizeAdmissionProject(initialPolicy, request.cwd);
     const prepared = prepareAdmissionRequest({
       request,
@@ -906,7 +920,7 @@ export class V2Host {
         await this.#authenticateRequest(request);
         // Revalidate authentication, current policy, exact project identity, limits and grants
         // after the asynchronous artifact compile and before any durable write.
-        const currentPolicy: V2PolicyValue = loadV2Policy(this.#home);
+        const currentPolicy: V2PolicyValue = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
         const currentProject = authorizeAdmissionProject(currentPolicy, request.cwd);
         if (currentProject.projectRoot !== prepared.projectRoot) {
           throw new ArgosV2Error(
@@ -1094,11 +1108,11 @@ export class V2Host {
       throw new ArgosV2Error("run_unknown", `unknown run ${runId}`);
     }
     const snapshot = run.policy as PolicySnapshotValue;
-    const frozenGrant = requireFrozenRoleGrant(snapshot, role);
+    const frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
     const frozenLimits = validatePolicyLimits(snapshot.limits);
-    const policy = loadV2Policy(this.#home);
+    const policy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
     const project = authorizeFrozenProject(policy, run.projectRoot);
-    const currentGrant = requireRoleGrant(policy, role);
+    const currentGrant = requireRoleGrant(policy, role, { allowedExecutors: this.#policyExecutors });
     if (currentGrant.executor !== frozenGrant.executor || currentGrant.target !== frozenGrant.target) {
       throw new ArgosV2Error(
         "policy_denied",
@@ -1223,7 +1237,7 @@ export class V2Host {
     }
     let currentPolicy: V2PolicyValue;
     try {
-      currentPolicy = loadV2Policy(this.#home);
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
       authorizeFrozenProject(currentPolicy, run.projectRoot);
     } catch (error) {
       if (error instanceof ArgosV2Error) {
@@ -1352,7 +1366,7 @@ export class V2Host {
       const role = command.args.role;
       let frozenGrant: RoleGrantValue;
       try {
-        frozenGrant = requireFrozenRoleGrant(snapshot, role);
+        frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
       } catch {
         return {
           ok: false,
@@ -1364,7 +1378,7 @@ export class V2Host {
       }
       let currentGrant: RoleGrantValue;
       try {
-        currentGrant = requireRoleGrant(currentPolicy, role);
+        currentGrant = requireRoleGrant(currentPolicy, role, { allowedExecutors: this.#policyExecutors });
       } catch {
         return {
           ok: false,
@@ -1429,14 +1443,18 @@ export class V2Host {
           workerWriteMode,
         });
         try {
-          assertWorkerAdapterCapabilities(port, {
-            executor,
-            target: frozenGrant.target,
-            workerWriteMode,
-            requireCostCap: requireCostCapOf(run),
-            name: deriveWorkerName(launchId),
-            labels,
-          });
+          assertWorkerAdapterCapabilities(
+            port,
+            {
+              executor,
+              target: frozenGrant.target,
+              workerWriteMode,
+              requireCostCap: requireCostCapOf(run),
+              name: deriveWorkerName(launchId),
+              labels,
+            },
+            { allowedExecutors: this.#policyExecutors },
+          );
         } catch (error) {
           if (error instanceof ArgosV2Error && error.code === "resource_limit_unavailable") {
             return { ok: false, fatal: { code: error.code, message: error.message } };
@@ -1595,7 +1613,7 @@ export class V2Host {
     }
     let frozenGrant: RoleGrantValue;
     try {
-      frozenGrant = requireFrozenRoleGrant(snapshot, role);
+      frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
     } catch {
       return fatal(silentFailure("policy_denied", "the workflow requested a role that was not frozen at admission"));
     }
@@ -1605,7 +1623,7 @@ export class V2Host {
     let currentPolicy: V2PolicyValue;
     let project: { readonly projectRoot: string; readonly matchedRoot: string };
     try {
-      currentPolicy = loadV2Policy(this.#home);
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
       project = authorizeFrozenProject(currentPolicy, run.projectRoot);
     } catch (error) {
       if (error instanceof ArgosV2Error) {
@@ -1615,7 +1633,7 @@ export class V2Host {
     }
     let currentGrant: RoleGrantValue;
     try {
-      currentGrant = requireRoleGrant(currentPolicy, role);
+      currentGrant = requireRoleGrant(currentPolicy, role, { allowedExecutors: this.#policyExecutors });
     } catch {
       return suspend(
         `policy_denied: role ${role} is not granted by the current operator policy`,
@@ -1697,8 +1715,11 @@ export class V2Host {
       try {
         identity = freezeWorkerAttemptIdentity(launchRequest, {
           requireCostCap: requireCostCapOf(run),
+          allowedExecutors: this.#policyExecutors,
         });
-        assertWorkerAdapterCapabilities(port, identity);
+        assertWorkerAdapterCapabilities(port, identity, {
+          allowedExecutors: this.#policyExecutors,
+        });
       } catch (error) {
         if (error instanceof ArgosV2Error && isV2ErrorCode(error.code)) {
           return fatal(silentFailure(error.code, error.message));
@@ -1717,6 +1738,7 @@ export class V2Host {
         request: identity,
         ...(params.signal === undefined ? {} : { signal: params.signal }),
         pollMs: this.#workerPollMs,
+        allowedExecutors: this.#policyExecutors,
         recheck: () => this.#recheckWorkerAttempt(identity, port, params),
         withLaunchFence: (runId, fn) => this.#fence.run(runId, fn),
         checkRunStatus: () => this.#checkRunStatus(history.runId),
@@ -1915,7 +1937,7 @@ export class V2Host {
     }
     let frozenGrant: RoleGrantValue;
     try {
-      frozenGrant = requireFrozenRoleGrant(snapshot, identity.role);
+      frozenGrant = requireFrozenRoleGrant(snapshot, identity.role, { allowedExecutors: this.#policyExecutors });
     } catch {
       return fatal("policy_denied", "the workflow requested a role that was not frozen at admission");
     }
@@ -1925,7 +1947,7 @@ export class V2Host {
     let currentPolicy: V2PolicyValue;
     let project: { readonly projectRoot: string; readonly matchedRoot: string };
     try {
-      currentPolicy = loadV2Policy(this.#home);
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
       project = authorizeFrozenProject(currentPolicy, run.projectRoot);
     } catch (error) {
       if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
@@ -1933,7 +1955,7 @@ export class V2Host {
     }
     let currentGrant: RoleGrantValue;
     try {
-      currentGrant = requireRoleGrant(currentPolicy, identity.role);
+      currentGrant = requireRoleGrant(currentPolicy, identity.role, { allowedExecutors: this.#policyExecutors });
     } catch {
       return suspend(
         `policy_denied: role ${identity.role} is not granted by the current operator policy`,
@@ -1984,7 +2006,9 @@ export class V2Host {
       requireCostCap: requireCostCapOf(run),
     };
     try {
-      assertWorkerAdapterCapabilities(adapter, updated);
+      assertWorkerAdapterCapabilities(adapter, updated, {
+        allowedExecutors: this.#policyExecutors,
+      });
     } catch (error) {
       if (error instanceof ArgosV2Error) {
         return fatal(error.code, error.message);
@@ -2231,12 +2255,12 @@ export class V2Host {
         "the frozen artifact or engine version is incompatible with this runtime",
       );
     }
-    const currentPolicy = loadV2Policy(this.#home);
+    const currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
     authorizeFrozenProject(currentPolicy, run.projectRoot);
     const snapshot = run.policy as PolicySnapshotValue;
     for (const role of Object.keys(snapshot.roles).sort()) {
-      const frozenGrant = requireFrozenRoleGrant(snapshot, role);
-      const currentGrant = requireRoleGrant(currentPolicy, role);
+      const frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
+      const currentGrant = requireRoleGrant(currentPolicy, role, { allowedExecutors: this.#policyExecutors });
       if (currentGrant.executor !== frozenGrant.executor || currentGrant.target !== frozenGrant.target) {
         throw new ArgosV2Error(
           "policy_denied",

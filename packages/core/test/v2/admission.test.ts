@@ -138,7 +138,7 @@ interface FixturePolicyOverrides {
 
 const DEFAULT_ROLES = {
   planner: { executor: "hc", target: "hc/claude-opus-high" },
-  reviewer: { executor: "paseo", target: "paseo/anthropic/claude" },
+  reviewer: { executor: "hc", target: "hc/reviewer" },
 };
 
 function writeFixturePolicy(fx: Fixture, overrides: FixturePolicyOverrides = {}): string {
@@ -618,7 +618,7 @@ describe("Argos v2 atomic admission", () => {
     writeFixturePolicy(fx, {
       roles: {
         planner: DEFAULT_ROLES.planner,
-        reviewer: { executor: "paseo", target: "paseo/anthropic/other" },
+        reviewer: { executor: "hc", target: "hc/reviewer-other" },
       },
     });
     await expectReject(host.recheckDispatch(admitted.runId, "reviewer"), "policy_denied");
