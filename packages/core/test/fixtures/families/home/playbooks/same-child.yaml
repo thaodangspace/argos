@@ -1,5 +1,0 @@
-title: Same Child
-steps:
-  - id: check
-    prompt: Check the change
-    role: same-reviewer

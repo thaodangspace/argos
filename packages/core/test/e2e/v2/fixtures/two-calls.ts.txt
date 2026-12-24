@@ -1,0 +1,18 @@
+import { workflow, z } from '@thaodangspace/argos-sdk';
+
+export default workflow({
+  input: z.object({ goal: z.string() }),
+  async run(ctx, { goal }) {
+    const first = await ctx.agent({
+      role: 'worker',
+      prompt: `Call one for ${goal}`,
+      output: z.object({ step: z.number(), ok: z.boolean() }),
+    });
+    const second = await ctx.agent({
+      role: 'worker',
+      prompt: `Call two after ${first.step} for ${goal}`,
+      output: z.object({ step: z.number(), ok: z.boolean() }),
+    });
+    return { first, second, goal };
+  },
+});

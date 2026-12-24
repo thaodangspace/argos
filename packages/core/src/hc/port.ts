@@ -4,7 +4,7 @@
  * The `hc` step executor (Phase 6), the catalog, and every test speak only this interface, so no
  * test opens a socket and the durable layer never depends on the client. The production
  * implementation is `client.ts`; it is the **only** file in the repository allowed to import
- * `node:net` (enforced by `test/hc/isolation.test.ts`).
+ * `node:net` (enforced by `test/v2/import-graph.test.ts`).
  *
  * `hc` is a JSON-RPC 2.0 terminal host (protocol generation 1, `hc` 0.1.21): plain mode is one
  * JSON object per line, params by name. Values here keep hc's own field names (`exit_code`,
@@ -24,8 +24,6 @@
  * | `HcTransportError`   | `executor_unreachable`                    | connect/read/write/timeout/closed     |
  * | `HcKindError`        | `classifyHcKind(kind)` (table below)      | a JSON-RPC error with `data.kind`     |
  */
-
-import type { ArgosErrorCode } from "../errors.js";
 
 /** The protocol generation this client speaks. `hello().generation` says what the core speaks. */
 export const HC_PROTOCOL_GENERATION = 1;
@@ -226,6 +224,12 @@ export interface HcKillResult {
 // ------------------------------------------------------------------ the port
 
 export interface HcPort {
+  /**
+   * Nonsecret digest of the effective endpoint/session this port is bound to. Absent means the
+   * transport route is unverified (deterministic test doubles or legacy ports) and live worker
+   * attempts must not cross or be reconciled without one.
+   */
+  readonly routingIdentity?: string;
   /** FR27/FR9: protocol generation, versions, methods, and features. */
   hello(): Promise<HcHello>;
   serverStatus(): Promise<HcServerStatus>;
@@ -280,7 +284,7 @@ export class HcKindError extends Error {
   /** The JSON-RPC method that failed. Never a parameter value. */
   readonly method: string;
   /** The stable Argos code for this kind (FR25), precomputed from the one table. */
-  readonly argosCode: ArgosErrorCode;
+  readonly argosCode: HcFailureCode;
 
   constructor(kind: HcErrorKind, method: string, options: { readonly cause?: unknown } = {}) {
     super(
@@ -356,7 +360,15 @@ export function normalizeHcKind(value: unknown): HcErrorKind {
  * - everything else (`blocked`, `status_mismatch`, `finished`, `live`, `invalid_params`,
  *   `spawn_failed`, `conflict`) is a failure of this attempt → `step_failed`.
  */
-const HC_KIND_CODES: Readonly<Record<HcErrorKind, ArgosErrorCode>> = {
+export type HcFailureCode =
+  | "agent_missing"
+  | "launch_uncertain"
+  | "invalid_output"
+  | "step_failed"
+  | "executor_unavailable"
+  | "executor_unreachable";
+
+const HC_KIND_CODES: Readonly<Record<HcErrorKind, HcFailureCode>> = {
   not_found: "agent_missing",
   machine_unknown: "agent_missing",
   name_taken: "launch_uncertain",
@@ -377,7 +389,7 @@ const HC_KIND_CODES: Readonly<Record<HcErrorKind, ArgosErrorCode>> = {
 };
 
 /** The stable Argos code for one hc `kind` (FR25). */
-export function classifyHcKind(kind: HcErrorKind): ArgosErrorCode {
+export function classifyHcKind(kind: HcErrorKind): HcFailureCode {
   return HC_KIND_CODES[kind];
 }
 
@@ -388,8 +400,8 @@ export function classifyHcKind(kind: HcErrorKind): ArgosErrorCode {
  */
 export function hcFailureCode(
   error: unknown,
-  fallback: ArgosErrorCode = "step_failed",
-): ArgosErrorCode {
+  fallback: HcFailureCode = "step_failed",
+): HcFailureCode {
   if (isHcKindError(error)) return error.argosCode;
   if (isHcTransportError(error)) return "executor_unreachable";
   return fallback;

@@ -1,0 +1,100 @@
+/**
+ * Author-facing workflow context and failure types.
+ *
+ * Operations cross the durable boundary as commands identified by `(runId, branchPath, ordinal)`;
+ * only finite JSON values cross the boundary. Failed operations raise a `WorkflowOperationError`
+ * (a typed, catchable operation failure); `parallel` settles every branch and, when branches fail,
+ * raises one `WorkflowAggregateError` whose `errors` are ordered by input index.
+ */
+
+import type { Schema } from "./schema.js";
+
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
+/** The workflow's terminal result must be a finite JSON value. */
+export type TerminalJson = JsonValue;
+
+/** Sleep durations are supplied in integer milliseconds (`ctx.sleep(ms)`). */
+export const SLEEP_UNIT = "ms" as const;
+export type SleepMilliseconds = number;
+
+export interface WorkflowFailure {
+  readonly code: string;
+  readonly message: string;
+}
+
+export interface AgentOptions<O> {
+  readonly role: string;
+  readonly prompt: string;
+  readonly output: Schema<O>;
+}
+
+export interface ParallelOptions {
+  readonly concurrency?: number;
+}
+
+/** Voluntary gate options: bounded non-empty question and 1..16 unique bounded choices. */
+export interface GateOptions<C extends string> {
+  readonly question: string;
+  readonly choices: readonly C[];
+}
+
+export interface WorkflowContext {
+  agent<O>(options: AgentOptions<O>): Promise<O>;
+  parallel<T, R>(
+    items: readonly T[],
+    run: (item: T, index: number) => Promise<R> | R,
+    options?: ParallelOptions,
+  ): Promise<R[]>;
+  /** Ask a voluntary human decision; resolves with the first committed choice. */
+  gate<C extends string>(options: GateOptions<C>): Promise<C>;
+  /**
+   * Pause this branch for `ms` milliseconds. Non-negative safe integer milliseconds only. The
+   * duration is resolved once into an absolute wake instant; recovery reuses that instant.
+   */
+  sleep(ms: SleepMilliseconds): Promise<void>;
+}
+
+export const AGGREGATE_FAILURE_CODE = "parallel_failed" as const;
+export const FAILURE_MESSAGE_LIMIT = 500;
+
+/** A catchable, typed failure raised by one SDK operation. */
+export class WorkflowOperationError extends Error {
+  readonly code: string;
+  readonly failure: WorkflowFailure;
+
+  constructor(failure: WorkflowFailure) {
+    const code = failure.code.length > 0 ? failure.code : "operation_failed";
+    const message = failure.message.slice(0, FAILURE_MESSAGE_LIMIT);
+    super(message);
+    this.name = "WorkflowOperationError";
+    this.code = code;
+    this.failure = Object.freeze({ code, message });
+  }
+}
+
+/**
+ * One aggregate failure for a parallel call whose branches failed after settling. `errors` and
+ * `failures` preserve input order (the caller/evaluator orders them by branch index).
+ */
+export class WorkflowAggregateError extends WorkflowOperationError {
+  readonly errors: readonly WorkflowOperationError[];
+  readonly failures: readonly WorkflowFailure[];
+
+  constructor(errors: readonly WorkflowOperationError[]) {
+    if (errors.length === 0) {
+      throw new Error("invalid_aggregate_errors");
+    }
+    for (const error of errors) {
+      if (!(error instanceof WorkflowOperationError)) {
+        throw new Error("invalid_aggregate_errors");
+      }
+    }
+    const ordered = Object.freeze([...errors]);
+    const summary = ordered.map((error) => `${error.code}: ${error.message}`).join("; ");
+    super({ code: AGGREGATE_FAILURE_CODE, message: summary });
+    this.name = "WorkflowAggregateError";
+    this.errors = ordered;
+    this.failures = Object.freeze(ordered.map((error) => error.failure));
+  }
+}

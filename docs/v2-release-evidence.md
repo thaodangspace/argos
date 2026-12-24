@@ -1,0 +1,179 @@
+# Argos v2 Phase 19 release evidence
+
+2026-12-24 · Candidate baseline commit `a63d97bdf03bbb8e464ed1226c22ad97608b5aed` plus uncommitted
+Phase 19 working-tree changes (no commit, stage, push, tag, version bump or publish was performed).
+Tracked+untracked non-ignored source snapshot checked by the commands below had SHA-256
+`ca46989d483c54cb1312bb6f2850e4fb37ebaa7632cb682bd8e293f69d81f0ce` (this evidence document was added
+after the runs; no code or test changed after the final matrix except the documentation files in
+this file set). `scripts/local-restart.sh` remained unmodified. No user installation, user home,
+real v1 home, default hc session/socket or real v1 database was accessed; all fixtures, temporary
+homes, Node downloads and npm caches were disposable and were removed after evidence collection.
+
+**Scope:** approved hc-only v2 distribution (Paseo/Rex Phases 15–16 deferred). **No release is
+authorized by this record.**
+
+## Commands exercised in every configuration
+
+Exact gate sequence (run from the repository root, or from the fresh VM-local copy on Orb):
+
+```sh
+npm ci
+npm run version:check
+npm test
+npm run typecheck
+npm audit --audit-level=high
+npm run test:e2e
+npm run test:package
+npm run test:v2:release
+HC_BIN=<absolute hc 0.1.23 path> npm run test:v2:hc
+```
+
+`test:v2:release` runs the installed-tarball project (`vitest.v2-release.config.ts`): its global
+setup packs the three built local tarballs and installs them into one disposable fixture with an
+isolated npm cache, then runs `installed.test.ts`, `cold-start.test.ts` and `coexistence.test.ts`.
+`test:v2:hc` is the opt-in real-adapter suite and was passed an explicit `HC_BIN`:
+`/Users/dt/.local/bin/hc` on macOS and `/home/dt/.local/bin/hc` on Linux Orb `argos-v2`; both report
+`hc 0.1.23`.
+
+## Platform matrix and observed results
+
+All six combinations passed every gate. `npm ci` completed with 0 vulnerabilities, `npm audit
+--audit-level=high` reported `found 0 vulnerabilities`, `npm run version:check` printed
+`version:check: @thaodangspace/argos-sdk@0.1.6 + @thaodangspace/argos-core@0.1.6 +
+@thaodangspace/argos@0.1.6 ok`, `npm run typecheck` had no diagnostics, and `npm run test:package`
+printed `package-smoke: @thaodangspace/argos-sdk, @thaodangspace/argos-core and @thaodangspace/argos
+pack, install, typecheck and run from local tarballs`.
+
+| Platform / OS | Node | npm | `npm test` | `npm run test:e2e` | `npm run test:v2:release` | `HC_BIN=... npm run test:v2:hc` |
+|---|---|---|---|---|---|---|
+| macOS 27.0.1 arm64 (`Darwin 27.0.0`, host checkout) | v26.12.1 | 11.20.0 | 24 files / 224 tests, 3.24 s | 19 files / 214 tests, 590.66 s | 3 files / 6 tests, 47.14 s | 1 file / 1 test, 46.20 s |
+| macOS 27.0.1 arm64 (disposable Node 22.19.0) | v22.19.0 | 10.9.3 | 24 / 224, 2.18 s | 19 / 214, 234.37 s | 3 / 6, 22.53 s | 1 / 1, 31.95 s |
+| macOS 27.0.1 arm64 (disposable Node 22.24.0) | v22.24.0 | 10.9.9 | 24 / 224, 1.93 s | 19 / 214, 213.40 s | 3 / 6, 18.20 s | 1 / 1, 30.29 s |
+| Linux Orb `argos-v2` aarch64 (`7.2.12-orbstack`, VM-local copy) | v26.12.1 | 11.20.0 | 24 / 224, 4.23 s | 19 / 214, 218.39 s | 3 / 6, 18.50 s | 1 / 1, 35.22 s |
+| Linux Orb `argos-v2` (disposable Node 22.19.0) | v22.19.0 | 10.9.3 | 24 / 224, 6.61 s | 19 / 214, 228.88 s | 3 / 6, 20.13 s | 1 / 1, 30.72 s |
+| Linux Orb `argos-v2` (disposable Node 22.24.0) | v22.24.0 | 10.9.9 | 24 / 224, 6.01 s | 19 / 214, 226.66 s | 3 / 6, 24.92 s | 1 / 1, 30.21 s |
+
+- **Supported Node floor (`22.19.0`) and CI line (`22` → `22.24.0`)** were verified in disposable
+  environments on both platforms, not via global installs: checksum-verified official
+  `nodejs.org` `darwin-arm64`/`linux-arm64` tarballs extracted under fresh temp directories with
+  isolated `HOME`, `TMPDIR`, npm cache/userconfig and fresh source snapshots.
+- **Linux Orb isolation:** `git ls-files -z --cached --others --exclude-standard` was archived and
+  transferred into a **new VM-local `mktemp -d "$HOME/argos-p19-…"`** before install/build on every
+  run (`/home/dt/argos-p19-26-Hod0KD`, `/home/dt/argos-p19-22190-OgDSPX`,
+  `/home/dt/argos-p19-22190-dhfb1T`). `/home/dt/argos` was never overwritten; its observed mtime
+  stayed `2026-12-24 08:41:57 +0700` before and after. Temporary copies were removed afterwards.
+- **Deviation fixed during verification:** the first Node 22.19.0/22.24.0 runs on macOS failed
+  helper startup (`helper_exited`, code 1) because official Node 22 binaries read
+  `/System/Library/OpenSSL/openssl.cnf` during startup and the Seatbelt default-deny profile did
+  not allow that system file. `packages/core/src/v2/platform/isolation.ts` (and the Phase 1 probe
+  copy `packages/core/test/e2e/v2/probes/isolation.ts`) now grants that one read-only literal when
+  present, without widening `/System` access. After this fix the full six-configuration matrix above
+  passed; Node 26.12.1 behavior was re-verified too. No other code changed after the final matrix.
+- **Raw command logs** (redacted summaries only, no source/prompt/result credentials) were kept
+  locally at `/tmp/argos-p19-macos.log`, `/tmp/argos-p19-mac-22190.log`,
+  `/tmp/argos-p19-mac-22240.log`, `/tmp/argos-p19-orb.log`, `/tmp/argos-p19-orb-22190.log` and
+  `/tmp/argos-p19-orb-22240.log`; this document is the committed/text evidence summary.
+
+## Phase 19 installed-tarball release suite observations
+
+All observations below are assertions or measured behavior of `npm run test:v2:release` (3 files,
+6 tests) passing on every row of the matrix; automatic tests use deterministic worker-free
+workflows and no real hc service.
+
+- **`installed.test.ts`:** packs/installs all three candidate tarballs; verifies exact installed
+  package versions, assets, dependency allowlist/no forbidden v1/UI packages, executable shebang
+  bin, installed SDK typecheck of `review.ts` and installed SDK runtime import. Runs the installed
+  `argos` bin on default `$HOME/.argos/v2`, custom `ARGOS_V2_HOME` and explicit `--home`: passive
+  `daemon status` reports not running without creating `daemon.json`/`argos.sqlite`, the author
+  exits after admission, a fresh client `wait` returns the terminal result, and `daemon stop` ends
+  the owner/socket. Files are `0600` inside the `0700` home; `daemon.token` is absent from
+  `daemon.json`.
+- **`cold-start.test.ts`:** 20 simultaneous cold installed CLI clients per round. Round 1 (10
+  distinct request IDs, each duplicated twice) admitted exactly 10 runs with one run ID per distinct
+  request and one live owner (`daemon.json` pid equals `daemon status` pid and the sole `__serve`
+  process for that home). Same request ID with changed payload returned `request_conflict` (exit 2)
+  and no new run; a new client retrieved `{goal:"goal-0"}`. After graceful stop, round 2 repeated
+  20 cold clients for 5 new request IDs (4 duplicates each), admitted exactly 5 additional runs
+  (15 total), returned the original run ID when replaying the old `race-0` request after cold
+  restart, kept one owner, and stopped cleanly.
+- **`coexistence.test.ts`:** disposable synthetic v1 home contains `token`, `serve.pid`, a real
+  SQLite `argos.sqlite` with pending run and due schedule documents, `-wal`/`-shm` sentinel files,
+  a worktree marker and pending-run/schedule sentinel files. Before/after snapshots (paths, modes,
+  contents/SHA-256) are identical outside the dedicated v2 subtree. Default v2 is the conventional
+  `.argos/v2` child; custom v2 home leaves the v1 sentinel and `$HOME/.argos` untouched; refused
+  aliases (exact v1 home, non-dedicated v1 descendant, deeper descendant under v1/v2, ancestor of
+  v1, default v1 home, existing home containing a v1 token marker, symlinked home, non-private
+  0755 home) failed with `home_invalid`/`home_permissions` (exit 3), created no storage and spawned
+  no owner. Retired v1 commands (`serve`, `schedule`, `doctor`, `chart`, `hc`, `rex`, `worktree`,
+  `db`, `fork`, `retry`, `rm`) returned exit 2 `unknown v2 command` with no state change. While the
+  v2 owner ran, its only listener was the private Unix socket inside the v2 home; TCP listener query
+  (`lsof` on macOS, `/proc/<pid>/fd` + `/proc/net/tcp*` on Linux) returned empty and no process
+  referenced the fake v1 home. The past-due sentinel schedule never fired.
+
+## §9 release evidence matrix
+
+Each row was executed within the full `npm test` (224 tests), `npm run test:e2e` (214 tests) and
+`npm run test:v2:release` (6 tests) runs on all six matrix configurations above; all passed.
+
+| §9 | Scenario | Primary evidence (all passed) |
+|---|---|---|
+| 1 | 20 simultaneous cold clients | `packages/core/test/e2e/v2/cold-start.test.ts` (installed CLI, two rounds × 20 clients, one owner, 10+5 runs, duplicate IDs, `request_conflict`, cold-restart receipt replay), `packages/core/test/e2e/v2/vertical.test.ts` (20 real CLI clients), `packages/core/test/v2/history.test.ts`/`lifecycle.test.ts` |
+| 2 | Author exits immediately | `packages/core/test/e2e/v2/installed.test.ts` (default/custom/`--home` + new client `wait`), `packages/core/test/e2e/v2/journey.test.ts`, `vertical.test.ts`, `hc.real.ts` (real hc smoke, daemon death/new client) |
+| 3 | Kill after intent, launch before reply, settlement | `packages/core/test/e2e/v2/recovery.test.ts` (hc kill matrix with independent ledger, 0/1/2 launches and adoption/no relaunch), `vertical.test.ts` (three crash windows), `hc.real.ts` (repeat across daemon death), `packages/core/test/v2/worker.test.ts`/`hc.test.ts` |
+| 4 | Reverse-order parallel completion across restart | `packages/core/test/v2/parallel.test.ts` and `packages/core/test/e2e/v2/parallel.test.ts` (reverse completions, stable branch paths/input order, bounded counters, restart at capacity, no duplicate work), `journey.test.ts` review fan-out |
+| 5 | Edit waiting source and change SDK | `packages/core/test/e2e/v2/recovery.test.ts` (edited source never replaces frozen artifact; missing/incompatible runtime/SDK/revoked role refuse resume; restore resumes original history), `history.test.ts`, `lifecycle.test.ts`, `privacy.test.ts` |
+| 6 | Gate race, overdue timer, cancellation during fan-out | `packages/core/test/v2/waits.test.ts`, `packages/core/test/e2e/v2/waits.test.ts`, `journey.test.ts`, `parallel.test.ts` (one winning decision, original wake instant, cancellation fence/no post-fence launch, unresolved cleanup), `hc.real.ts` review gate accept/reject/zero areas |
+| 7 | Forbidden import, runaway loop, oversized result, forged command | `packages/core/test/v2/privacy.test.ts`, `packages/core/test/e2e/v2/security.test.ts`, `isolation-probe.test.ts`, `limits-probe.test.ts` (bounded rejection/termination, no prohibited effect, sentinel privacy, healthy control run/daemon, exact limit boundaries, sampled 256 MiB monitor) |
+| 8 | Install beside v1 | `packages/core/test/e2e/v2/installed.test.ts` and `coexistence.test.ts` (installed CLI/SDK without UI or manual server startup; disposable fake v1 sentinel snapshot/modes unchanged; dedicated v2 subtree only; refused aliases; no v1 command/timer/TCP listener), `npm run test:package`, `packages/cli/test/publish.test.ts` |
+
+### Real hc smoke (`npm run test:v2:hc`) details
+
+Each matrix row ran the single opt-in real hc suite against a fresh private
+`/tmp/argos-v2-hc-real-*` root with isolated `HOME`/`XDG_*`/`HC_SESSION`/socket; the test verifies
+the endpoint is under the temp root and did not pre-exist before touching any terminal. It uses the
+copied deterministic local fixture template `hc-worker.mjs` and no model, external agent, network,
+user template or host hc daemon; owned daemons, isolated core/socket and temp root are cleaned. The
+suite passed on macOS and Linux Orb for every Node tested (1 file / 1 test each; 30–46 s).
+
+## Offline release resolution and CI guards
+
+- `packages/cli/test/release-resolve.test.ts` (8 tests, part of `npm test`) verifies present, absent,
+  partial publication, repair, dry-run, three packages and fail-closed auth/transport/malformed/
+  unexpected registry replies; only explicit npm E404/ETARGET not-found counts as absent. Delayed
+  registry reads are tested both through `waitForPublishedVersion` (bounded retries/sleeps/transient
+  error) and by executing `scripts/release-resolve.mjs --verify-published` against a stub `npm`
+  (all three packages readable on attempt 3 after two delayed failures; unreadable fails closed
+  after the configured attempts with exit 1). `scripts/release-resolve.mjs` uses `--prefer-online`
+  and defaults to 40 × 15 s per package.
+- `packages/cli/test/publish.test.ts` (35 tests, part of `npm run test:e2e`) verifies lockstep
+  manifests/pins/Node floor, exact tarball allowlists and assets, no v1/UI packages, publish order
+  SDK → core → CLI, version/provenance/human-approval (`npm-publish` environment) guards,
+  `--require-v2-release` before build/publish, partial/repair/dry-run handling, and the CI configuration:
+  `.github/workflows/test.yml` now uses one `ubuntu-latest` job on Node `22.19.0` and runs all gates including `test:package`, `test:e2e` and
+  `test:v2:release`; `release.yml` runs the installed release checks and offline resolver before
+  any publish path. No test performs a real publication, tag or bump.
+
+## Limitations, red/blocked gates and honest caveats
+
+- **All requested local gates passed** on all six platform/Node configurations; no gate is red or
+  blocked. Missing evidence was not substituted by a skip.
+- **CI workflow execution scope:** the GitHub Actions workflow matrix itself was validated offline
+  (`publish.test.ts` structure assertions and resolver stub tests) and its matrix was executed as
+  the local equivalent above; no remote GitHub-hosted Actions run was triggered from this
+  environment. That is a limitation of this evidence collection, not a substitute for CI once
+  enabled.
+- **No release authorization:** candidate version remains `0.1.6`; `--require-v2-release` refuses
+  release/publish until an explicitly authorized stable `>= 2.0.0` version. No publish, bump, tag,
+  stage, commit or push occurred. Paseo/Rex remain deferred; `hc` is the only backend.
+- **Fixture scope:** automatic tests use worker-free workflows or deterministic in-process hc
+  fakes; no external models, paid calls or network services are used. Real hc evidence uses only the
+  isolated local fixture and deterministic template; host hc state/config was not touched.
+- **Inherited security limits (see `docs/v2-security.md`):** sampled 256 MiB workload-tree RSS is a
+  monitor, not a hard cap; macOS Seatbelt is deprecated and Linux confinement is namespaces +
+  chroot + seccomp process-creation filtering rather than a full syscall allow-list; hc workers have
+  operator authority and read-only/worktree isolation is trusted-worker intent; there is no
+  exactly-once remote execution claim; retention has no automatic deletion and ordinary deletion
+  is not secure erasure; `0600` files are not encryption at rest. A host missing confinement tools,
+  native compiler/headers or accounting fails closed.
+- **Audit snapshot:** `npm audit --audit-level=high` reported 0 vulnerabilities on the run date
+  (2026-12-24); registry advisory state can change later.

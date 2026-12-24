@@ -1,0 +1,2981 @@
+/**
+ * Argos v2 durable admission host (Phase 7 test fixture; not exposed over RPC/CLI yet).
+ *
+ * One verified private v2 home owns one file-backed pi-durable SQLite store (or an injected
+ * storage for process-free tests). `admit` authenticates first, reloads the operator policy,
+ * authorizes the real project, validates submitted input/options, matches a home-scoped receipt,
+ * invokes the isolated artifact provider for a new request, and commits the artifact document,
+ * run document, root task, initial event, run index and receipt atomically. The root task is held
+ * at a durable barrier with no production workflow handler; it never succeeds and never launches
+ * an executor. No source, compiled bytes, input values or credentials are logged or placed in
+ * events/receipts/errors.
+ */
+
+import { randomBytes } from "node:crypto";
+
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { Models } from "@earendil-works/pi-ai/models";
+import {
+  Harness,
+  createRegistry,
+  defineExtension,
+  type ConversationId,
+  type Cursor,
+  type DocumentRecord,
+  type Storage,
+  type TaskId,
+  type TaskRecord,
+  type Tx,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+
+import {
+  GATE_CHOICE_LIMIT,
+  GATE_ID_LIMIT,
+  TERMINAL_FAILURE_RESERVE_BYTES,
+  operationKey,
+  schemaDigest,
+  validateEventSequence,
+  validateResultEnvelope,
+  validateRunStateEnvelope,
+  type ArtifactEnvelope,
+  type ArtifactVersions,
+  type EventEnvelope,
+  type Failure,
+  type ResultEnvelope,
+} from "../contracts.js";
+import { ArgosV2Error, isArgosV2Error, isV2ErrorCode, type V2ErrorCode } from "../errors.js";
+import {
+  assertV2StoragePathsSafe,
+  enforceV2StorageModes,
+  ensureV2StorageIdentity,
+  openV2Home,
+  v2DatabasePath,
+  type V2HomeIdentity,
+} from "../home.js";
+import {
+  tightenLimits,
+  validatePolicyLimits,
+  type V2PolicyLimits,
+} from "../limits.js";
+import {
+  canonicalJsonDigest,
+  JSON_MAX_DEPTH,
+  validateJsonValue,
+  type JsonValue,
+} from "../json.js";
+import {
+  authorizeFrozenProject,
+  createPolicySnapshot,
+  intersectWorkerWriteMode,
+  loadV2Policy,
+  requireFrozenRoleGrant,
+  requireRoleGrant,
+  type PolicyExecutorId,
+  type PolicySnapshotValue,
+  type RoleGrantValue,
+  type V2PolicyValue,
+  type WorkerWriteMode,
+} from "../policy.js";
+import { validateWorkflowSource } from "../evaluator/supervisor.js";
+import { PINNED_COMPILER_VERSION, PINNED_SDK_VERSION } from "../evaluator/compiler.js";
+import {
+  isRecoverableOperationFailure,
+  isWorkerAttemptAdapter,
+  isWorkerExecutePort,
+  type WorkerAttemptAdapter,
+  type WorkerAttemptIdentity,
+  type WorkerLaunchRequest,
+  type WorkerLaunchResult,
+  type WorkerPortRegistry,
+} from "../adapters/port.js";
+import { decideSharedWorkerAccess } from "../adapters/access.js";
+import {
+  assertWorkerAdapterCapabilities,
+  deriveWorkerLabels,
+  deriveWorkerName,
+  freezeWorkerAttemptIdentity,
+  resolveWorkerAdapter,
+  resolveWorkerAttemptAdapter,
+} from "../adapters/registry.js";
+import {
+  driveWorkerAttempt,
+  reconcileWorkerCleanup,
+  WORKER_POLL_MS_DEFAULT,
+  type WorkerAttemptEnvironment,
+  type WorkerLaunchRecheck,
+} from "./worker.js";
+import { workerAttemptRequestFromHistory } from "./attempts.js";
+import { reconcileCancelledRun, RunLaunchFence } from "./cancel.js";
+import {
+  releaseTerminalActiveWorkers,
+  setHomeCapacityState,
+} from "./parallel.js";
+import {
+  checkSchemaValue,
+  copyHistoryDocument,
+  historyDocumentBytes,
+  storedSchemaDescriptor,
+  validateHistoryDocument,
+} from "./history.js";
+import {
+  V2_GATE_DECISION_SIGNAL,
+  gateDecisionDigest,
+  gateDocumentKey,
+  validateGateDocument,
+  validateGateHistoryConsistency,
+  validateGateReceiptAgainstGate,
+  validateGateReceiptDocument,
+  type GateDecisionRecord,
+  type GateDecisionRequestOptions,
+} from "./gates.js";
+import {
+  V2_OPERATION_RESUME_SIGNAL,
+  V2_ROOT_RESUME_SIGNAL,
+  createIsolatedWorkflowEvaluator,
+  createWorkflowOperationTaskDefinition,
+  createWorkflowRootTaskDefinition,
+  type V2DispatchAuthorizationEntry,
+  type V2DispatchCheckResult,
+  type V2OperationExecutionResult,
+  type V2OperationTaskParams,
+  type V2RootTaskServices,
+  type V2WorkflowEvaluator,
+  type V2WorkflowHooks,
+} from "./root.js";
+import {
+  appendRunEvent,
+  deriveActiveRunStatus,
+  isTerminalStatus,
+  markRunCancelled,
+  markRunFailed,
+  markRunResumed,
+  projectHistoryOntoRun,
+} from "./transitions.js";
+import { validateRetainedEvents } from "./events.js";
+import {
+  authorizeAdmissionProject,
+  createInitialAdmissionEvent,
+  prepareAdmissionRequest,
+  resolveNewAdmissionLimits,
+  validateAdmissionInput,
+  verifyArtifactSource,
+  type AdmitWorkflowRequest,
+  type AdmittedRun,
+  type AdmissionAuthenticator,
+  type ArtifactProvider,
+} from "./admission.js";
+import {
+  artifactDigestOf,
+  hydrateArtifactDocument,
+  persistArtifactInTx,
+  validateArtifactForAdmission,
+} from "./artifacts.js";
+import {
+  ArtifactDocumentFamily,
+  EventsDocumentFamily,
+  GateDocumentFamily,
+  GateReceiptDocumentFamily,
+  HistoryDocumentFamily,
+  ReceiptDocumentFamily,
+  RunDocumentFamily,
+  RunsIndexDoc,
+  V2_EXTENSION_NAME,
+  V2_ROOT_TASK_NAME,
+  createV2RootTaskDefinition,
+  emptyArtifactDocSeed,
+  emptyEventsDocSeed,
+  emptyGateDocSeed,
+  emptyGateReceiptDocSeed,
+  emptyHistoryDocSeed,
+  emptyReceiptDocSeed,
+  emptyRunDocSeed,
+  type ArtifactDocumentValue,
+  type EventsDocumentValue,
+  type GateDocumentValue,
+  type GateReceiptDocumentValue,
+  type ReceiptDocumentValue,
+  type RunDocumentValue,
+  type V2HistoryDocumentValue,
+} from "./documents.js";
+import {
+  assertReceiptPayload,
+  copyReceipt,
+  gateReceiptKey,
+  readReceiptSnapshot,
+  receiptKey,
+  validateReceiptDocument,
+  verifyReceiptTrustedRecord,
+} from "./receipts.js";
+
+export interface V2Clock {
+  now(): number;
+  setTimer?(
+    callback: () => void,
+    delayMs: number,
+    options: { readonly background: boolean },
+  ): (() => void) | undefined;
+}
+
+export interface V2HostOptions {
+  /** Explicit v2 home path; otherwise `ARGOS_V2_HOME` or `~/.argos/v2/`. */
+  readonly home?: string;
+  /** Environment used to resolve the home and v1 override; defaults to `process.env`. */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Test seam for ownership checks; defaults to the effective uid. */
+  readonly expectedUid?: number;
+  readonly clock?: V2Clock;
+  /** Injected durable storage (unit tests); defaults to the private `argos.sqlite` file. */
+  readonly storage?: Storage;
+  /** Artifact producer; defaults to the isolated compiler/schema supervisor. */
+  readonly artifactProvider?: ArtifactProvider;
+  /** Required authentication gate called before any authorization/prior-receipt lookup. */
+  readonly authenticate: AdmissionAuthenticator;
+  /** Workflow execution mode; defaults to `admission` (Phase 7 hold fixture) unless workflow seams are supplied. */
+  readonly mode?: "admission" | "workflow";
+  /** Executor adapter ports keyed by canonical executor id. */
+  readonly adapters?: WorkerPortRegistry;
+  /**
+   * Internal test-only seam for deterministic in-process test doubles with additional executor ids.
+   * The production daemon never sets this; public operator policy permits hc only.
+   */
+  readonly internalTestPolicyExecutors?: readonly PolicyExecutorId[];
+  /** In-process evaluator seam; the production default is the isolated replay helper. */
+  readonly workflowEvaluator?: V2WorkflowEvaluator;
+  /** Engine version labels checked against frozen artifacts; defaults to the pinned versions. */
+  readonly engineVersions?: Partial<ArtifactVersions>;
+  /** Process-free test barriers around durable workflow commits. */
+  readonly workflowHooks?: V2WorkflowHooks;
+  /** Optional work-state callback (daemon idle-exit notification). */
+  readonly onWorkChanged?: () => void;
+  /** Poll interval for Phase 10 worker status checks; default `WORKER_POLL_MS_DEFAULT`. */
+  readonly workerPollMs?: number;
+}
+
+export interface AdmissionTaskCount {
+  readonly kind: string;
+  readonly total: number;
+  readonly live: number;
+}
+
+export interface AdmissionCounts {
+  readonly tasks: {
+    readonly total: number;
+    readonly live: number;
+    readonly root: number;
+    readonly byKind: readonly AdmissionTaskCount[];
+  };
+  readonly documents: {
+    readonly runs: number;
+    readonly artifacts: number;
+    readonly receipts: number;
+    readonly events: number;
+    readonly indexes: number;
+  };
+  readonly indexRunIds: readonly string[];
+}
+
+export interface DispatchAuthorization {
+  readonly runId: string;
+  readonly role: string;
+  readonly projectRoot: string;
+  readonly matchedRoot: string;
+  readonly grant: RoleGrantValue;
+  readonly workerWriteMode: WorkerWriteMode;
+  readonly limits: V2PolicyLimits;
+}
+
+// ------------------------------------------------------------------ run id (ULID-like, local to v2)
+
+const ULID_ENCODING = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+let lastRunIdTime = -1;
+let lastRunIdRandom: Uint8Array | undefined;
+
+function encodeBase32(value: bigint, length: number): string {
+  let remaining = value;
+  let output = "";
+  for (let index = 0; index < length; index += 1) {
+    const digit = Number(remaining % 32n);
+    output = `${ULID_ENCODING[digit] ?? "0"}${output}`;
+    remaining /= 32n;
+  }
+  return output;
+}
+
+function incrementRandom(bytes: Uint8Array): Uint8Array {
+  const next = Uint8Array.from(bytes);
+  for (let index = next.length - 1; index >= 0; index -= 1) {
+    const current = next[index] ?? 0;
+    if (current < 255) {
+      next[index] = current + 1;
+      return next;
+    }
+    next[index] = 0;
+  }
+  return next;
+}
+
+function randomValue(bytes: Uint8Array): bigint {
+  let value = 0n;
+  for (const byte of bytes) value = (value << 8n) | BigInt(byte);
+  return value;
+}
+
+function generateRunId(now: number): string {
+  let time = Math.floor(now);
+  if (lastRunIdRandom === undefined || time > lastRunIdTime) {
+    lastRunIdRandom = Uint8Array.from(randomBytes(10));
+  } else {
+    time = lastRunIdTime;
+    lastRunIdRandom = incrementRandom(lastRunIdRandom);
+  }
+  lastRunIdTime = time;
+  return `${encodeBase32(BigInt(time), 10)}${encodeBase32(randomValue(lastRunIdRandom), 16)}`;
+}
+
+function runStateEnvelopeFor(
+  run: RunDocumentValue,
+  history?: V2HistoryDocumentValue,
+): import("../contracts.js").RunStateEnvelope {
+  if (history === undefined) {
+    return validateRunStateEnvelope({
+      protocol: 1,
+      version: 1,
+      type: "run_state",
+      runId: run.runId,
+      status: run.status,
+      cursor: run.cursor,
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+      result: null,
+      failure: null,
+      suspensionReason: null,
+    });
+  }
+  return validateRunStateEnvelope({
+    protocol: 1,
+    version: 1,
+    type: "run_state",
+    runId: history.runId,
+    status: history.status,
+    cursor: history.cursor,
+    createdAt: history.createdAt,
+    updatedAt: history.updatedAt,
+    result: history.status === "completed" ? { value: history.result as JsonValue } : null,
+    failure: history.status === "failed" ? history.failure : null,
+    suspensionReason:
+      history.status === "suspended" ? (history.suspension?.reason ?? "suspended") : null,
+  });
+}
+
+// ------------------------------------------------------------------ model stub (no model in control flow)
+
+function createV2StubModels(): Models {
+  const message = "argos v2: admission never consults a model";
+  const touched = (): never => {
+    throw new Error(message);
+  };
+  return new Proxy(
+    {},
+    {
+      get(_target, property) {
+        if (typeof property === "symbol" || property === "then" || property === "toJSON") {
+          return undefined;
+        }
+        if (property === "getAuth") return touched;
+        throw new Error(message);
+      },
+      has: () => false,
+    },
+  ) as unknown as Models;
+}
+
+function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean {
+  const options = run.submittedOptions;
+  if (typeof options !== "object" || options === null || Array.isArray(options)) return false;
+  return (options as Record<string, unknown>)["requireCostCap"] === true;
+}
+
+/** SDK operations supported by the Phase 13 workflow evaluator. */
+const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "parallel", "gate", "sleep"] as const;
+
+// ------------------------------------------------------------------ host
+
+export class V2Host {
+  readonly #harness: Harness;
+  readonly #context: Context;
+  readonly #home: V2HomeIdentity;
+  readonly #storage: Storage;
+  readonly #dbPath: string | undefined;
+  readonly #clock: V2Clock;
+  readonly #authenticate: AdmissionAuthenticator;
+  readonly #artifactProvider: ArtifactProvider;
+  readonly #rootTask: ReturnType<typeof createV2RootTaskDefinition>;
+  readonly #workflowRootTask: ReturnType<typeof createWorkflowRootTaskDefinition> | undefined;
+  readonly #rootConversationId: ConversationId;
+  readonly #workflowMode: boolean;
+  readonly #adapters: WorkerPortRegistry;
+  readonly #policyExecutors: readonly PolicyExecutorId[];
+  readonly #engineVersions: ArtifactVersions;
+  readonly #fence = new RunLaunchFence();
+  readonly #inflightLaunches = new Map<string, Map<string, Promise<WorkerLaunchResult>>>();
+  readonly #workerPollMs: number;
+  #workChangedListener: (() => void) | undefined;
+  readonly #workSubscribers = new Set<() => void>();
+  #closed = false;
+
+  private constructor(init: {
+    harness: Harness;
+    context: Context;
+    home: V2HomeIdentity;
+    storage: Storage;
+    dbPath?: string;
+    clock: V2Clock;
+    authenticate: AdmissionAuthenticator;
+    artifactProvider: ArtifactProvider;
+    rootTask: ReturnType<typeof createV2RootTaskDefinition>;
+    workflowRootTask?: ReturnType<typeof createWorkflowRootTaskDefinition>;
+    rootConversationId: ConversationId;
+    workflowMode: boolean;
+    adapters: WorkerPortRegistry;
+    policyExecutors: readonly PolicyExecutorId[];
+    engineVersions: ArtifactVersions;
+    onWorkChanged?: () => void;
+    workerPollMs?: number;
+  }) {
+    this.#harness = init.harness;
+    this.#context = init.context;
+    this.#home = init.home;
+    this.#storage = init.storage;
+    if (init.dbPath !== undefined) this.#dbPath = init.dbPath;
+    this.#clock = init.clock;
+    this.#authenticate = init.authenticate;
+    this.#artifactProvider = init.artifactProvider;
+    this.#rootTask = init.rootTask;
+    this.#workflowRootTask = init.workflowRootTask;
+    this.#rootConversationId = init.rootConversationId;
+    this.#workflowMode = init.workflowMode;
+    this.#adapters = init.adapters;
+    this.#policyExecutors = init.policyExecutors;
+    this.#engineVersions = init.engineVersions;
+    this.#workChangedListener = init.onWorkChanged;
+    this.#workerPollMs = init.workerPollMs ?? WORKER_POLL_MS_DEFAULT;
+  }
+
+  static async open(options: V2HostOptions): Promise<V2Host> {
+    if (typeof options.authenticate !== "function") {
+      throw new ArgosV2Error("invalid_request", "a v2 host requires an authentication gate");
+    }
+    const workflowMode =
+      options.mode === "workflow" ||
+      (options.mode === undefined &&
+        (options.adapters !== undefined ||
+          options.workflowEvaluator !== undefined ||
+          options.workflowHooks !== undefined));
+    const adapters: WorkerPortRegistry = options.adapters ?? Object.create(null);
+    const policyExecutors: readonly PolicyExecutorId[] = Object.freeze(
+      options.internalTestPolicyExecutors === undefined
+        ? ["hc"]
+        : [...options.internalTestPolicyExecutors],
+    );
+    const engineVersions: ArtifactVersions = {
+      sdk: options.engineVersions?.sdk ?? PINNED_SDK_VERSION,
+      compiler: options.engineVersions?.compiler ?? PINNED_COMPILER_VERSION,
+      runtime: options.engineVersions?.runtime ?? process.version,
+    };
+    const home = openV2Home({
+      ...(options.home === undefined ? {} : { home: options.home }),
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.expectedUid === undefined ? {} : { expectedUid: options.expectedUid }),
+      create: true,
+    });
+    let storage: Storage;
+    let dbPath: string | undefined;
+    if (options.storage !== undefined) {
+      storage = options.storage;
+    } else {
+      const path = v2DatabasePath(home);
+      assertV2StoragePathsSafe(path, home.uid);
+      ensureV2StorageIdentity(home, home.uid);
+      const opened = await openNodeSqliteStorage(path);
+      try {
+        enforceV2StorageModes(path, home.uid);
+      } catch (error) {
+        try {
+          await opened.close(BACKGROUND_CONTEXT);
+        } catch {
+          // Preserve the mode refusal.
+        }
+        throw error;
+      }
+      storage = opened;
+      dbPath = path;
+    }
+
+    const rootTask = createV2RootTaskDefinition();
+    const registry = createRegistry();
+    const clock: V2Clock = options.clock ?? { now: () => Date.now() };
+    let hostRef: V2Host | undefined;
+    let workflowRootTask: ReturnType<typeof createWorkflowRootTaskDefinition> | undefined;
+    if (workflowMode) {
+      const services: V2RootTaskServices = {
+        now: () => clock.now(),
+        engineVersions,
+        evaluate: options.workflowEvaluator ?? createIsolatedWorkflowEvaluator({ engineVersions }),
+        dispatchAuthorization: (run, history, commands) => {
+          if (hostRef === undefined) {
+            throw new ArgosV2Error("internal_error", "the v2 host is not ready");
+          }
+          return hostRef.authorizeWorkflowDispatch(run, history, commands);
+        },
+        runOperation: (params) => {
+          if (hostRef === undefined) {
+            throw new ArgosV2Error("internal_error", "the v2 host is not ready");
+          }
+          return hostRef.executeWorkflowOperation(params);
+        },
+        cleanupWorkerAttempts: (runId, launchIds) => {
+          if (hostRef === undefined) {
+            throw new ArgosV2Error("internal_error", "the v2 host is not ready");
+          }
+          return hostRef.cleanupWorkerAttempts(runId, launchIds);
+        },
+        ...(options.workflowHooks === undefined ? {} : { hooks: options.workflowHooks }),
+        notifyWorkChanged: () => {
+          hostRef?.notifyWorkChanged();
+        },
+      };
+      const operationTask = createWorkflowOperationTaskDefinition(services);
+      workflowRootTask = createWorkflowRootTaskDefinition(services, operationTask);
+      registry.install(
+        defineExtension({
+          name: V2_EXTENSION_NAME,
+          tasks: [workflowRootTask, operationTask],
+        }),
+      );
+    } else {
+      registry.install(defineExtension({ name: V2_EXTENSION_NAME, tasks: [rootTask] }));
+    }
+    const harnessOptions = {
+      models: createV2StubModels(),
+      registry,
+      now: () => clock.now(),
+      ...(clock.setTimer === undefined
+        ? {}
+        : { setTimer: clock.setTimer.bind(clock) }),
+      onReport: () => undefined,
+    };
+    const context = BACKGROUND_CONTEXT;
+    let harness: Harness;
+    let rootConversationId: ConversationId;
+    try {
+      harness = await Harness.open(storage, harnessOptions, context);
+      const root = await harness.root(context);
+      rootConversationId = root.id;
+      if (dbPath !== undefined) enforceV2StorageModes(dbPath, home.uid);
+    } catch (error) {
+      try {
+        await storage.close(context);
+      } catch {
+        // Opening may already have closed the storage.
+      }
+      throw error;
+    }
+    const provider: ArtifactProvider =
+      options.artifactProvider ??
+      ((source: string) =>
+        workflowMode
+          ? validateWorkflowSource(source, { supportedOperations: WORKFLOW_SUPPORTED_OPERATIONS })
+          : validateWorkflowSource(source));
+    const host = new V2Host({
+      harness,
+      context,
+      home,
+      storage,
+      ...(dbPath === undefined ? {} : { dbPath }),
+      clock,
+      authenticate: options.authenticate,
+      artifactProvider: provider,
+      rootTask,
+      ...(workflowRootTask === undefined ? {} : { workflowRootTask }),
+      rootConversationId,
+      workflowMode,
+      adapters,
+      policyExecutors,
+      engineVersions,
+      ...(options.onWorkChanged === undefined ? {} : { onWorkChanged: options.onWorkChanged }),
+      ...(options.workerPollMs === undefined ? {} : { workerPollMs: options.workerPollMs }),
+    });
+    hostRef = host;
+    if (workflowMode) {
+      try {
+        await host.#ensureHomeCapacity();
+        await host.#reconcileRecoveredAttempts();
+      } catch (error) {
+        try {
+          await host.close();
+        } catch {
+          // Preserve the fail-closed startup refusal.
+        }
+        throw error;
+      }
+      host.#harness.resume();
+    }
+    return host;
+  }
+
+  get home(): V2HomeIdentity {
+    return this.#home;
+  }
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  #assertOpen(): void {
+    if (this.#closed) {
+      throw new ArgosV2Error("lock_unavailable", "the argos v2 host is closed");
+    }
+  }
+
+  /**
+   * Rebuild the shared home worker/checkout capacity from the authoritative per-run histories in
+   * one serialized transaction. Every indexed history must be readable and valid (fail closed,
+   * never silently dropping a live reservation), and the rebuild cannot race a dispatch commit.
+   */
+  async #ensureHomeCapacity(): Promise<void> {
+    try {
+      await this.#harness.commit(async (tx: Tx) => {
+        const index = (await tx.doc(RunsIndexDoc)) as unknown as { readonly ids: unknown[] };
+        const ids = index.ids.filter((id): id is string => typeof id === "string");
+        let active = 0;
+        const checkoutWorkers: Record<string, number> = {};
+        const exclusiveCheckouts: Record<string, string> = {};
+        for (const runId of ids) {
+          const raw = await tx.doc(HistoryDocumentFamily, runId, emptyHistoryDocSeed(runId));
+          let history;
+          try {
+            history = validateHistoryDocument(raw, runId);
+          } catch (error) {
+            throw new ArgosV2Error(
+              "invalid_run_state",
+              `home capacity rebuild could not validate history for run ${runId}`,
+              { cause: error },
+            );
+          }
+          active += history.reservations.activeWorkers;
+          for (const attempt of history.workerAttempts) {
+            if (!attempt.checkoutHeld) continue;
+            const root = attempt.projectRoot;
+            checkoutWorkers[root] = (checkoutWorkers[root] ?? 0) + 1;
+            if (attempt.exclusiveCheckout) {
+              const holder = exclusiveCheckouts[root];
+              if (holder !== undefined && holder !== attempt.launchId) {
+                throw new ArgosV2Error(
+                  "invalid_run_state",
+                  "home capacity rebuild found two conflicting exclusive checkout holders",
+                );
+              }
+              exclusiveCheckouts[root] = attempt.launchId;
+            }
+          }
+        }
+        await setHomeCapacityState(tx, {
+          activeWorkers: active,
+          checkoutWorkers,
+          exclusiveCheckouts,
+        });
+      }, this.#context);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) throw error;
+      throw new ArgosV2Error("invalid_run_state", "home capacity rebuild failed", { cause: error });
+    }
+  }
+
+  async #authenticateRequest(request: AdmitWorkflowRequest): Promise<void> {
+    try {
+      await this.#authenticate(request);
+    } catch {
+      throw new ArgosV2Error("unauthorized", "admission is not authorized");
+    }
+  }
+
+  async #obtainArtifact(source: string): Promise<ArtifactEnvelope> {
+    try {
+      return await this.#artifactProvider(source);
+    } catch (error) {
+      if (isArgosV2Error(error)) throw error;
+      throw new ArgosV2Error("internal_error", "artifact creation failed");
+    }
+  }
+
+  async #verifyReceiptTrusted(
+    receipt: Readonly<ReceiptDocumentValue>,
+    runRaw: Readonly<RunDocumentValue> | undefined,
+    artifactRaw: Readonly<ArtifactDocumentValue> | undefined,
+  ): Promise<RunDocumentValue> {
+    if (runRaw === undefined || runRaw.runId === "") {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt references a missing run");
+    }
+    const run = JSON.parse(JSON.stringify(runRaw)) as RunDocumentValue;
+    if (
+      run.runId !== receipt.runId ||
+      typeof run.status !== "string" ||
+      run.rootTaskId !== receipt.rootTaskId ||
+      run.requestId !== receipt.requestId ||
+      run.requestDigest !== receipt.requestDigest ||
+      run.homeIdentity !== receipt.homeIdentity ||
+      run.artifactDigest !== receipt.artifactDigest ||
+      typeof run.projectRoot !== "string"
+    ) {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt does not match its trusted run record");
+    }
+    if (artifactRaw === undefined || artifactRaw.artifactDigest === "") {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt references a missing artifact");
+    }
+    let artifact;
+    try {
+      artifact = hydrateArtifactDocument(
+        JSON.parse(JSON.stringify(artifactRaw)) as unknown as ArtifactDocumentValue,
+        receipt.artifactDigest,
+      );
+    } catch {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt references an invalid artifact document");
+    }
+    try {
+      verifyReceiptTrustedRecord({
+        receipt,
+        run: {
+          runId: run.runId,
+          rootTaskId: run.rootTaskId,
+          requestId: run.requestId,
+          requestDigest: run.requestDigest,
+          homeIdentity: run.homeIdentity,
+          artifactDigest: run.artifactDigest,
+          projectRoot: run.projectRoot,
+          input: run.input,
+          submittedOptions: run.submittedOptions,
+        },
+        sourceSha256: artifact.source.sha256,
+      });
+    } catch {
+      throw new ArgosV2Error("invalid_run_state", "stored receipt payload digest does not match its trusted run record");
+    }
+    return run;
+  }
+
+  async #trustedReceiptRun(receipt: Readonly<ReceiptDocumentValue>): Promise<RunDocumentValue> {
+    const runRaw = await this.#harness.snapshot(RunDocumentFamily, receipt.runId, this.#context);
+    const artifactRaw = await this.#harness.snapshot(
+      ArtifactDocumentFamily,
+      receipt.artifactDigest,
+      this.#context,
+    );
+    return await this.#verifyReceiptTrusted(receipt, runRaw, artifactRaw);
+  }
+
+  async #priorResult(receipt: Readonly<ReceiptDocumentValue>): Promise<AdmittedRun> {
+    const run = await this.#trustedReceiptRun(receipt);
+    return { runId: receipt.runId, status: run.status };
+  }
+
+  async #loadGateReceiptTrustedInTx(
+    tx: Tx,
+    requestId: string,
+  ): Promise<GateReceiptDocumentValue | undefined> {
+    const homeIdentity = this.#home.identity;
+    const raw = (await tx.doc(
+      GateReceiptDocumentFamily,
+      gateReceiptKey(homeIdentity, requestId),
+      emptyGateReceiptDocSeed(),
+    )) as unknown as GateReceiptDocumentValue;
+    if (raw.requestId === "") return undefined;
+    const receipt = validateGateReceiptDocument(
+      JSON.parse(JSON.stringify(raw)) as unknown,
+      { requestId, homeIdentity },
+    );
+    const gateRaw = (await tx.doc(
+      GateDocumentFamily,
+      gateDocumentKey(receipt.runId, receipt.gateId),
+      emptyGateDocSeed(),
+    )) as unknown as GateDocumentValue;
+    if (gateRaw.runId === "" || gateRaw.gateId === "") {
+      throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt references a missing gate document");
+    }
+    const gateDoc = validateGateDocument(
+      JSON.parse(JSON.stringify(gateRaw)) as unknown,
+      { runId: receipt.runId, gateId: receipt.gateId },
+    );
+    const historyRaw = (await tx.doc(
+      HistoryDocumentFamily,
+      receipt.runId,
+      emptyHistoryDocSeed(""),
+    )) as unknown as V2HistoryDocumentValue;
+    if (historyRaw.runId === "") {
+      throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt references a missing history");
+    }
+    const history = validateHistoryDocument(
+      JSON.parse(JSON.stringify(historyRaw)) as unknown,
+      receipt.runId,
+    );
+    const entry = history.entries.find((candidate) => candidate.key === receipt.operationKey);
+    if (entry === undefined) {
+      throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt has no committed history outcome");
+    }
+    validateGateReceiptAgainstGate(receipt, gateDoc, entry);
+    return receipt;
+  }
+
+  async #gateDocumentsInTx(
+    tx: Tx,
+    runId: string,
+    includeDecided: boolean,
+  ): Promise<GateDocumentValue[]> {
+    const historyRaw = (await tx.doc(
+      HistoryDocumentFamily,
+      runId,
+      emptyHistoryDocSeed(""),
+    )) as unknown as V2HistoryDocumentValue;
+    if (historyRaw.runId === "") return [];
+    const history = validateHistoryDocument(
+      JSON.parse(JSON.stringify(historyRaw)) as unknown,
+      runId,
+    );
+    if (!includeDecided && (isTerminalStatus(history.status) || history.fence.cancelled)) {
+      return [];
+    }
+    const gates: GateDocumentValue[] = [];
+    for (const entry of history.entries) {
+      if (entry.kind !== "gate" || entry.gateId === null) continue;
+      if (!includeDecided && entry.status !== "pending") continue;
+      const raw = (await tx.doc(
+        GateDocumentFamily,
+        gateDocumentKey(runId, entry.gateId),
+        emptyGateDocSeed(),
+      )) as unknown as GateDocumentValue;
+      if (raw.runId === "" || raw.runId === undefined || raw.gateId === undefined || raw.gateId === "") {
+        throw new ArgosV2Error("invalid_run_state", "a gate history entry has no gate document");
+      }
+      const doc = validateGateDocument(
+        JSON.parse(JSON.stringify(raw)) as unknown,
+        { runId, gateId: entry.gateId },
+      );
+      validateGateHistoryConsistency(doc, entry);
+      gates.push(doc);
+    }
+    gates.sort((left, right) =>
+      left.createdAt !== right.createdAt
+        ? left.createdAt - right.createdAt
+        : left.gateId.localeCompare(right.gateId),
+    );
+    return gates;
+  }
+
+  /**
+   * Admit one frozen root for a request id. Authentication and current policy authorization run
+   * before any prior receipt is returned; a new request compiles through the isolated provider,
+   * validates input against the frozen schema, and commits every durable document atomically.
+   * Returns only `{runId, status}` and only after the commit resolves.
+   */
+  async admit(request: AdmitWorkflowRequest): Promise<AdmittedRun> {
+    this.#assertOpen();
+    await this.#authenticateRequest(request);
+    const homeIdentity = this.#home.identity;
+    const initialPolicy: V2PolicyValue = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+    const initialProject = authorizeAdmissionProject(initialPolicy, request.cwd);
+    const prepared = prepareAdmissionRequest({
+      request,
+      project: initialProject,
+      homeIdentity,
+    });
+
+    const existing = await readReceiptSnapshot(
+      this.#harness,
+      this.#context,
+      homeIdentity,
+      prepared.requestId,
+    );
+    if (existing !== undefined) {
+      assertReceiptPayload(existing, homeIdentity, prepared.requestDigest);
+      return this.#priorResult(existing);
+    }
+    const initialLimits = resolveNewAdmissionLimits(prepared, initialPolicy);
+    const rawArtifact = await this.#obtainArtifact(prepared.source);
+    const artifact = validateArtifactForAdmission(rawArtifact, initialLimits);
+    verifyArtifactSource(artifact, prepared.source);
+    validateAdmissionInput(prepared.input, artifact.inputSchema);
+    const artifactDigest = artifactDigestOf(artifact);
+    const now = this.#clock.now();
+    const runId = generateRunId(now);
+    createInitialAdmissionEvent(runId, now, initialLimits);
+    const versions = {
+      sdk: artifact.versions.sdk,
+      compiler: artifact.versions.compiler,
+      runtime: artifact.versions.runtime,
+    };
+
+    let result: AdmittedRun;
+    try {
+      result = await this.#harness.commit(async (tx: Tx) => {
+        await this.#authenticateRequest(request);
+        // Revalidate authentication, current policy, exact project identity, limits and grants
+        // after the asynchronous artifact compile and before any durable write.
+        const currentPolicy: V2PolicyValue = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+        const currentProject = authorizeAdmissionProject(currentPolicy, request.cwd);
+        if (currentProject.projectRoot !== prepared.projectRoot) {
+          throw new ArgosV2Error(
+            "project_not_allowed",
+            "the canonical project identity changed during admission",
+          );
+        }
+
+        const key = receiptKey(homeIdentity, prepared.requestId);
+        const existingReceipt = await tx.doc(ReceiptDocumentFamily, key, emptyReceiptDocSeed());
+        if (existingReceipt.runId !== "") {
+          const validatedReceipt = validateReceiptDocument(
+            JSON.parse(JSON.stringify(existingReceipt)) as unknown,
+            { requestId: prepared.requestId, homeIdentity },
+          );
+          const existingRunRaw = (await tx.doc(
+            RunDocumentFamily,
+            validatedReceipt.runId,
+            emptyRunDocSeed(),
+          )) as unknown as RunDocumentValue;
+          const artifactRaw = (await tx.doc(
+            ArtifactDocumentFamily,
+            validatedReceipt.artifactDigest,
+            emptyArtifactDocSeed(),
+          )) as unknown as ArtifactDocumentValue;
+          const existingRun = await this.#verifyReceiptTrusted(
+            validatedReceipt,
+            existingRunRaw,
+            artifactRaw,
+          );
+          assertReceiptPayload(validatedReceipt, homeIdentity, prepared.requestDigest);
+          return { runId: validatedReceipt.runId, status: existingRun.status };
+        }
+
+        const currentLimits = resolveNewAdmissionLimits(prepared, currentPolicy);
+        const currentArtifact = validateArtifactForAdmission(artifact, currentLimits);
+        verifyArtifactSource(currentArtifact, prepared.source);
+        const currentInput = validateAdmissionInput(prepared.input, currentArtifact.inputSchema);
+        if (artifactDigestOf(currentArtifact) !== artifactDigest) {
+          throw new ArgosV2Error("internal_error", "the validated artifact digest changed");
+        }
+        const currentEvent = createInitialAdmissionEvent(runId, now, currentLimits);
+        const policySnapshot = createPolicySnapshot(currentPolicy, currentProject, currentLimits);
+
+        // Artifact document is written in the same transaction; any later failure rolls it back.
+        await persistArtifactInTx(tx, currentArtifact, currentLimits, now);
+        const deadlineAt = now + currentLimits.runDeadlineMs;
+        let taskId: TaskId;
+        if (this.#workflowMode) {
+          if (this.#workflowRootTask === undefined) {
+            throw new ArgosV2Error("internal_error", "workflow root task definition is missing");
+          }
+          taskId = await tx.createTask(
+            this.#workflowRootTask,
+            {
+              runId,
+              requestId: prepared.requestId,
+              artifactDigest,
+              requestDigest: prepared.requestDigest,
+              createdAt: now,
+              mode: "workflow" as const,
+              deadlineAt,
+            },
+            { ownership: { kind: "conversation" }, conversationId: this.#rootConversationId },
+          );
+        } else {
+          taskId = await tx.createTask(
+            this.#rootTask,
+            {
+              runId,
+              requestId: prepared.requestId,
+              artifactDigest,
+              requestDigest: prepared.requestDigest,
+              createdAt: now,
+            },
+            { ownership: { kind: "conversation" }, conversationId: this.#rootConversationId },
+          );
+        }
+        const rootTaskId = String(taskId);
+
+        const runDoc = await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed());
+        if (runDoc.runId !== "") {
+          throw new ArgosV2Error("internal_error", "run id already exists");
+        }
+        runDoc.runId = runId;
+        runDoc.rootTaskId = rootTaskId;
+        runDoc.status = "queued";
+        runDoc.cursor = 1;
+        runDoc.createdAt = now;
+        runDoc.updatedAt = now;
+        runDoc.artifactDigest = artifactDigest;
+        runDoc.requestId = prepared.requestId;
+        runDoc.requestDigest = prepared.requestDigest;
+        runDoc.homeIdentity = homeIdentity;
+        runDoc.projectRoot = currentProject.projectRoot;
+        runDoc.projectMatchedRoot = currentProject.matchedRoot;
+        runDoc.input = currentInput as unknown as RunDocumentValue["input"];
+        runDoc.submittedOptions = prepared.submittedOptions as unknown as RunDocumentValue["submittedOptions"];
+        runDoc.policy = policySnapshot;
+        runDoc.versions = versions;
+        if (this.#workflowMode) {
+          runDoc.deadlineAt = deadlineAt;
+          runDoc.suspensionReason = null;
+          runDoc.result = null;
+          runDoc.failure = null;
+          const historyDoc = await tx.doc(
+            HistoryDocumentFamily,
+            runId,
+            emptyHistoryDocSeed(runId),
+          );
+          if (historyDoc.createdAt !== 0 || historyDoc.entries.length !== 0 || historyDoc.artifactDigest !== "") {
+            throw new ArgosV2Error("internal_error", "history document already exists");
+          }
+          historyDoc.version = 1;
+          historyDoc.runId = runId;
+          historyDoc.status = "queued";
+          historyDoc.cursor = 1;
+          historyDoc.createdAt = now;
+          historyDoc.updatedAt = now;
+          historyDoc.deadlineAt = deadlineAt;
+          historyDoc.artifactDigest = artifactDigest;
+          historyDoc.versions = { ...versions };
+          historyDoc.started = false;
+          historyDoc.entries = [];
+          historyDoc.reservations = { operations: 0, workers: 0, attempts: 0, activeWorkers: 0 };
+          historyDoc.result = null;
+          historyDoc.failure = null;
+          historyDoc.fence = { cancelled: false, at: null };
+          historyDoc.suspension = null;
+          const historyBytes = historyDocumentBytes(
+            validateHistoryDocument(JSON.parse(JSON.stringify(historyDoc)) as unknown, runId),
+          );
+          const historyCap = currentLimits.maxReplayBytesPerRun - TERMINAL_FAILURE_RESERVE_BYTES;
+          if (historyBytes > historyCap) {
+            throw new ArgosV2Error(
+              "replay_limit",
+              `replay data is ${String(historyBytes)} bytes; cap is ${String(historyCap)}`,
+            );
+          }
+        }
+
+        const eventsDoc = await tx.doc(EventsDocumentFamily, runId, emptyEventsDocSeed(runId));
+        if (eventsDoc.runId !== runId || eventsDoc.events.length !== 0) {
+          throw new ArgosV2Error("internal_error", "event document already exists");
+        }
+        eventsDoc.events = [currentEvent as unknown as JsonValue];
+
+        const index = await tx.doc(RunsIndexDoc);
+        if (!index.ids.some((id) => id === runId)) index.ids.push(runId);
+
+        // Re-acquire and fill the receipt draft after the table write, mirroring the v1 host.
+        const receipt = await tx.doc(ReceiptDocumentFamily, key, emptyReceiptDocSeed());
+        receipt.requestId = prepared.requestId;
+        receipt.homeIdentity = homeIdentity;
+        receipt.requestDigest = prepared.requestDigest;
+        receipt.runId = runId;
+        receipt.rootTaskId = rootTaskId;
+        receipt.artifactDigest = artifactDigest;
+        receipt.createdAt = now;
+
+        return { runId, status: "queued" };
+      }, this.#context);
+    } catch (error) {
+      if (isArgosV2Error(error)) throw error;
+      throw new ArgosV2Error("internal_error", "admission commit failed", { cause: error });
+    }
+    if (this.#dbPath !== undefined) enforceV2StorageModes(this.#dbPath, this.#home.uid);
+    if (this.#workflowMode) {
+      this.#harness.resume();
+      this.notifyWorkChanged();
+    }
+    return result;
+  }
+
+  /**
+   * Recheck current policy restrictions against one frozen run before future dispatch. The
+   * frozen role mapping must exist in the snapshot (a later grant cannot widen a frozen run),
+   * current policy must still allow the project and keep the exact same executor/target, and
+   * current limits can only tighten the frozen effective limits.
+   */
+  async recheckDispatch(runId: string, role: string): Promise<DispatchAuthorization> {
+    this.#assertOpen();
+    const run = await this.#harness.snapshot(RunDocumentFamily, runId, this.#context);
+    if (run === undefined || run.runId === "") {
+      throw new ArgosV2Error("run_unknown", `unknown run ${runId}`);
+    }
+    const snapshot = run.policy as PolicySnapshotValue;
+    const frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
+    const frozenLimits = validatePolicyLimits(snapshot.limits);
+    const policy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+    const project = authorizeFrozenProject(policy, run.projectRoot);
+    const currentGrant = requireRoleGrant(policy, role, { allowedExecutors: this.#policyExecutors });
+    if (currentGrant.executor !== frozenGrant.executor || currentGrant.target !== frozenGrant.target) {
+      throw new ArgosV2Error(
+        "policy_denied",
+        "the frozen role grant no longer matches the current operator policy",
+      );
+    }
+    if (snapshot.workers?.trust !== "trusted") {
+      throw new ArgosV2Error("policy_denied", "the frozen worker trust mode is invalid");
+    }
+    const workerWriteMode = intersectWorkerWriteMode(snapshot.workers.write, policy.workers.write);
+    return Object.freeze({
+      runId,
+      role,
+      projectRoot: project.projectRoot,
+      matchedRoot: project.matchedRoot,
+      grant: frozenGrant,
+      workerWriteMode,
+      limits: tightenLimits(frozenLimits, policy.limits),
+    });
+  }
+
+  /** Register or clear the optional daemon work-state listener. */
+  setWorkChangedListener(listener: (() => void) | undefined): void {
+    this.#workChangedListener = listener;
+  }
+
+  /**
+   * Subscribe to durable work-state notifications (used by `run.wait`). Returns an unsubscribe
+   * function; a listener throw never fails a durable transition.
+   */
+  subscribeWork(listener: () => void): () => void {
+    if (typeof listener !== "function") {
+      throw new ArgosV2Error("invalid_request", "a work-state listener must be a function");
+    }
+    this.#workSubscribers.add(listener);
+    return () => {
+      this.#workSubscribers.delete(listener);
+    };
+  }
+
+  notifyWorkChanged(): void {
+    for (const listener of [...this.#workSubscribers]) {
+      try {
+        listener();
+      } catch {
+        // A wait subscriber must never fail a durable transition.
+      }
+    }
+    try {
+      this.#workChangedListener?.();
+    } catch {
+      // A notification listener must never fail a durable transition.
+    }
+  }
+
+  async recover(): Promise<void> {
+    this.#assertOpen();
+    await this.#ensureHomeCapacity();
+    await this.#reconcileRecoveredAttempts();
+    this.#harness.resume();
+    this.notifyWorkChanged();
+  }
+
+  /** Internal workflow dispatch authorization; called inside the dispatch commit. */
+  authorizeWorkflowDispatch(
+    run: RunDocumentValue,
+    history: V2HistoryDocumentValue,
+    commands: readonly import("../contracts.js").CommandEnvelope[],
+  ): V2DispatchCheckResult {
+    if (
+      run.runId !== history.runId ||
+      run.artifactDigest !== history.artifactDigest ||
+      run.versions.sdk !== history.versions.sdk ||
+      run.versions.compiler !== history.versions.compiler ||
+      run.versions.runtime !== history.versions.runtime
+    ) {
+      return {
+        ok: false,
+        fatal: { code: "invalid_run_state", message: "the frozen run and history identity disagree" },
+      };
+    }
+    if (
+      run.versions.sdk !== this.#engineVersions.sdk ||
+      run.versions.compiler !== this.#engineVersions.compiler ||
+      run.versions.runtime !== this.#engineVersions.runtime
+    ) {
+      return {
+        ok: false,
+        suspend: {
+          reason: "version_incompatible: the frozen artifact versions do not match this runtime",
+          code: "version_incompatible",
+        },
+      };
+    }
+    const snapshot = run.policy as PolicySnapshotValue;
+    let frozenLimits: V2PolicyLimits;
+    try {
+      frozenLimits = validatePolicyLimits(snapshot.limits);
+    } catch {
+      return {
+        ok: false,
+        fatal: { code: "invalid_run_state", message: "the frozen policy snapshot is invalid" },
+      };
+    }
+    if (snapshot.workers?.trust !== "trusted") {
+      return {
+        ok: false,
+        suspend: {
+          reason: "policy_denied: frozen worker trust is not trusted",
+          code: "policy_denied",
+        },
+      };
+    }
+    if (snapshot.approvals?.mode !== "voluntary") {
+      return {
+        ok: false,
+        fatal: {
+          code: "mandatory_approval_unsupported",
+          message: "only voluntary gates are allowed; mandatory human approval is unsupported",
+        },
+      };
+    }
+    let currentPolicy: V2PolicyValue;
+    try {
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+      authorizeFrozenProject(currentPolicy, run.projectRoot);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) {
+        return {
+          ok: false,
+          suspend: {
+            reason: `${error.code}: ${error.message}`.replaceAll("\0", " ").slice(0, 500),
+            code: error.code,
+          },
+        };
+      }
+      return {
+        ok: false,
+        suspend: { reason: "policy_invalid: the current operator policy is invalid", code: "policy_invalid" },
+      };
+    }
+    let workerWriteMode: WorkerWriteMode;
+    try {
+      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
+    } catch {
+      return {
+        ok: false,
+        suspend: { reason: "policy_denied: worker write mode is invalid", code: "policy_denied" },
+      };
+    }
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const accessFor = (
+      executor: string,
+      branchConcurrent: boolean,
+    ): ReturnType<typeof decideSharedWorkerAccess> => {
+      const port = resolveWorkerAdapter(this.#adapters, executor);
+      const capabilities =
+        port !== undefined && isWorkerAttemptAdapter(port) ? port.capabilities : undefined;
+      return decideSharedWorkerAccess({
+        workerWriteMode,
+        ...(capabilities === undefined ? {} : { capabilities }),
+        branchConcurrent,
+        verifiedCheckout: false,
+        maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+      });
+    };
+    let sharedCap = effectiveLimits.maxConcurrentWorkersPerRun;
+    let anyExclusive = false;
+    for (const entry of history.entries) {
+      if (entry.status !== "pending" || entry.kind !== "agent" || entry.executor === null) continue;
+      const entryAccess = accessFor(entry.executor, entry.branchPath !== "");
+      if (!entryAccess.ok) {
+        return {
+          ok: false,
+          suspend: {
+            reason: `${entryAccess.code}: ${entryAccess.message}`,
+            code: entryAccess.code,
+          },
+        };
+      }
+      sharedCap = Math.min(sharedCap, entryAccess.maxConcurrentWorkers);
+      if (entryAccess.mode !== "enforced-read-only" || entry.exclusiveCheckout) anyExclusive = true;
+    }
+    const draftAuthorizations: Array<
+      Omit<V2DispatchAuthorizationEntry, "maxConcurrentWorkers"> & {
+        readonly maxConcurrentWorkers: number;
+      }
+    > = [];
+    for (const command of commands) {
+      if (command.kind === "parallel") {
+        if (command.branchCount > effectiveLimits.maxFanout) {
+          return {
+            ok: false,
+            fatal: {
+              code: "fanout_limit",
+              message: `parallel fanout ${String(command.branchCount)} exceeds ${String(effectiveLimits.maxFanout)}`,
+            },
+          };
+        }
+        if (command.concurrency > effectiveLimits.maxConcurrentWorkersPerRun) {
+          return {
+            ok: false,
+            fatal: {
+              code: "worker_limit",
+              message: `parallel concurrency ${String(command.concurrency)} exceeds ${String(effectiveLimits.maxConcurrentWorkersPerRun)}`,
+            },
+          };
+        }
+        if (workerWriteMode === "isolated-worktree" && command.branchCount > 0) {
+          return {
+            ok: false,
+            suspend: {
+              reason:
+                "write_mode_unsupported: isolated-worktree parallel work requires a verified per-branch checkout",
+              code: "write_mode_unsupported",
+            },
+          };
+        }
+        draftAuthorizations.push({
+          role: "",
+          executor: "",
+          target: "",
+          limits: effectiveLimits,
+          workerWriteMode,
+          maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
+          exclusiveCheckout: false,
+        });
+        continue;
+      }
+      if (command.kind === "gate" || command.kind === "sleep") {
+        draftAuthorizations.push({
+          role: "",
+          executor: "",
+          target: "",
+          limits: effectiveLimits,
+          workerWriteMode,
+          maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
+          exclusiveCheckout: false,
+        });
+        continue;
+      }
+      if (command.kind !== "agent") {
+        return {
+          ok: false,
+          fatal: {
+            code: "invalid_command",
+            message: "operation kind is not supported by this workflow engine",
+          },
+        };
+      }
+      const role = command.args.role;
+      let frozenGrant: RoleGrantValue;
+      try {
+        frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
+      } catch {
+        return {
+          ok: false,
+          fatal: {
+            code: "policy_denied",
+            message: "the workflow requested a role that was not frozen at admission",
+          },
+        };
+      }
+      let currentGrant: RoleGrantValue;
+      try {
+        currentGrant = requireRoleGrant(currentPolicy, role, { allowedExecutors: this.#policyExecutors });
+      } catch {
+        return {
+          ok: false,
+          suspend: {
+            reason: `policy_denied: role ${role} is not granted by the current operator policy`,
+            code: "policy_denied",
+          },
+        };
+      }
+      if (currentGrant.executor !== frozenGrant.executor || currentGrant.target !== frozenGrant.target) {
+        return {
+          ok: false,
+          suspend: {
+            reason: `policy_denied: role ${role} grant no longer matches the frozen grant`,
+            code: "policy_denied",
+          },
+        };
+      }
+      const executor = frozenGrant.executor;
+      const port = resolveWorkerAdapter(this.#adapters, executor);
+      if (port === undefined) {
+        return {
+          ok: false,
+          suspend: {
+            reason: `adapter_missing: executor ${executor} is not registered`,
+            code: "version_incompatible",
+          },
+        };
+      }
+      if (port.isCompatible !== undefined) {
+        let compatible = false;
+        try {
+          compatible = port.isCompatible({
+            sdk: run.versions.sdk,
+            compiler: run.versions.compiler,
+            runtime: run.versions.runtime,
+          });
+        } catch {
+          compatible = false;
+        }
+        if (!compatible) {
+          return {
+            ok: false,
+            suspend: {
+              reason: `adapter_incompatible: executor ${executor} is incompatible with the frozen artifact`,
+              code: "version_incompatible",
+            },
+          };
+        }
+      }
+      if (isWorkerAttemptAdapter(port)) {
+        const commandKey = operationKey(command);
+        const launchId = `${commandKey}#1`;
+        const labels = deriveWorkerLabels({
+          runId: run.runId,
+          operationKey: commandKey,
+          attempt: 1,
+          launchId,
+          executor,
+          target: frozenGrant.target,
+          projectRoot: run.projectRoot,
+          workerWriteMode,
+        });
+        try {
+          assertWorkerAdapterCapabilities(
+            port,
+            {
+              executor,
+              target: frozenGrant.target,
+              workerWriteMode,
+              requireCostCap: requireCostCapOf(run),
+              name: deriveWorkerName(launchId),
+              labels,
+            },
+            { allowedExecutors: this.#policyExecutors },
+          );
+        } catch (error) {
+          if (error instanceof ArgosV2Error && error.code === "resource_limit_unavailable") {
+            return { ok: false, fatal: { code: error.code, message: error.message } };
+          }
+          return {
+            ok: false,
+            suspend: {
+              reason: `${error instanceof ArgosV2Error ? error.code : "invalid_run_state"}: worker adapter capability refusal`,
+              code: error instanceof ArgosV2Error ? error.code : "invalid_run_state",
+            },
+          };
+        }
+      }
+      const branchConcurrent = command.branchPath !== "";
+      const access = accessFor(executor, branchConcurrent);
+      if (!access.ok) {
+        return {
+          ok: false,
+          suspend: {
+            reason: `${access.code}: ${access.message}`,
+            code: access.code,
+          },
+        };
+      }
+      sharedCap = Math.min(sharedCap, access.maxConcurrentWorkers);
+      const exclusiveCheckout = access.mode !== "enforced-read-only";
+      if (exclusiveCheckout) anyExclusive = true;
+      draftAuthorizations.push({
+        role,
+        executor,
+        target: frozenGrant.target,
+        limits: effectiveLimits,
+        workerWriteMode,
+        maxConcurrentWorkers: access.maxConcurrentWorkers,
+        exclusiveCheckout,
+      });
+    }
+    const finalCap = anyExclusive ? 1 : sharedCap;
+    const authorizations: V2DispatchAuthorizationEntry[] = draftAuthorizations.map((entry) => ({
+      ...entry,
+      maxConcurrentWorkers: entry.executor === "" ? entry.maxConcurrentWorkers : finalCap,
+    }));
+    return { ok: true, authorizations };
+  }
+
+  /**
+   * Internal workflow operation execution. Revalidates the frozen intent identity, runtime and
+   * adapter compatibility, current project/role grants, intersected write mode and tightened
+   * limits immediately before the worker call, passes those effective constraints, and
+   * classifies thrown and returned worker failures before anything is journaled.
+   */
+  async executeWorkflowOperation(params: V2OperationTaskParams): Promise<V2OperationExecutionResult> {
+    const { entry, run, history } = params;
+    const base = {
+      protocol: 1 as const,
+      version: 1 as const,
+      type: "result" as const,
+      invocationId: entry.invocationId,
+      runId: history.runId,
+      branchPath: entry.branchPath,
+      ordinal: entry.ordinal,
+      kind: entry.kind,
+      argDigest: entry.argDigest,
+      schemaDigest: entry.schemaDigest,
+    };
+    const silentFailure = (code: V2ErrorCode, message: string): Failure => ({
+      code,
+      message: message.replaceAll("\0", " ").slice(0, 500) || code,
+    });
+    const fatal = (fail: Failure): V2OperationExecutionResult => ({ kind: "fatal", failure: fail });
+    const resultFailed = (
+      fail: Failure,
+      retryEligible?: boolean,
+    ): V2OperationExecutionResult => ({
+      kind: "result",
+      envelope: validateResultEnvelope({ ...base, status: "failed", failure: fail }),
+      ...(retryEligible === undefined ? {} : { retryEligible }),
+    });
+    const suspend = (reason: string, code: V2ErrorCode): V2OperationExecutionResult => ({
+      kind: "suspend",
+      suspension: {
+        reason: reason.replaceAll("\0", " ").slice(0, 500),
+        code,
+      },
+    });
+    if (entry.kind !== "agent" || entry.executor === null || entry.target === null) {
+      return fatal(silentFailure("invalid_run_state", "operation intent is incomplete"));
+    }
+    if (
+      run.runId !== history.runId ||
+      run.runId !== params.input.runId ||
+      history.artifactDigest !== run.artifactDigest ||
+      run.versions.sdk !== history.versions.sdk ||
+      run.versions.compiler !== history.versions.compiler ||
+      run.versions.runtime !== history.versions.runtime
+    ) {
+      return fatal(silentFailure("invalid_run_state", "the frozen run and history identity disagree"));
+    }
+    let expectedKey: string;
+    try {
+      expectedKey = operationKey({
+        runId: run.runId,
+        branchPath: entry.branchPath,
+        ordinal: entry.ordinal,
+      });
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "operation intent identity is invalid"));
+    }
+    if (expectedKey !== entry.key) {
+      return fatal(silentFailure("invalid_run_state", "operation intent key does not match its identity"));
+    }
+    let recomputedArgDigest: string;
+    try {
+      recomputedArgDigest = canonicalJsonDigest(entry.args, { maxDepth: JSON_MAX_DEPTH });
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "operation intent arguments are not finite JSON"));
+    }
+    if (recomputedArgDigest !== entry.argDigest) {
+      return fatal(silentFailure("digest_mismatch", "operation intent argument digest changed"));
+    }
+    const descriptor = storedSchemaDescriptor(entry.schema);
+    if (descriptor === null || entry.schemaDigest === null) {
+      return fatal(silentFailure("invalid_run_state", "agent operation intent has no schema"));
+    }
+    if (schemaDigest(descriptor) !== entry.schemaDigest) {
+      return fatal(silentFailure("digest_mismatch", "operation intent schema digest changed"));
+    }
+    if (typeof entry.args !== "object" || entry.args === null || Array.isArray(entry.args)) {
+      return fatal(silentFailure("invalid_run_state", "agent operation arguments are invalid"));
+    }
+    const argsRecord = entry.args as Record<string, JsonValue>;
+    const role = argsRecord["role"];
+    const prompt = argsRecord["prompt"];
+    if (typeof role !== "string" || typeof prompt !== "string") {
+      return fatal(silentFailure("invalid_run_state", "agent operation arguments are invalid"));
+    }
+    if (
+      run.versions.sdk !== this.#engineVersions.sdk ||
+      run.versions.compiler !== this.#engineVersions.compiler ||
+      run.versions.runtime !== this.#engineVersions.runtime
+    ) {
+      return suspend(
+        "version_incompatible: the frozen artifact versions do not match this runtime",
+        "version_incompatible",
+      );
+    }
+    const snapshot = run.policy as PolicySnapshotValue;
+    let frozenLimits: V2PolicyLimits;
+    try {
+      frozenLimits = validatePolicyLimits(snapshot.limits);
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "the frozen policy snapshot is invalid"));
+    }
+    if (snapshot.workers?.trust !== "trusted") {
+      return suspend("policy_denied: frozen worker trust is not trusted", "policy_denied");
+    }
+    let frozenGrant: RoleGrantValue;
+    try {
+      frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
+    } catch {
+      return fatal(silentFailure("policy_denied", "the workflow requested a role that was not frozen at admission"));
+    }
+    if (frozenGrant.executor !== entry.executor || frozenGrant.target !== entry.target) {
+      return fatal(silentFailure("invalid_run_state", "operation intent does not match the frozen role grant"));
+    }
+    let currentPolicy: V2PolicyValue;
+    let project: { readonly projectRoot: string; readonly matchedRoot: string };
+    try {
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+      project = authorizeFrozenProject(currentPolicy, run.projectRoot);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) {
+        return suspend(`${error.code}: ${error.message}`, error.code);
+      }
+      return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
+    }
+    let currentGrant: RoleGrantValue;
+    try {
+      currentGrant = requireRoleGrant(currentPolicy, role, { allowedExecutors: this.#policyExecutors });
+    } catch {
+      return suspend(
+        `policy_denied: role ${role} is not granted by the current operator policy`,
+        "policy_denied",
+      );
+    }
+    if (
+      currentGrant.executor !== frozenGrant.executor ||
+      currentGrant.target !== frozenGrant.target ||
+      currentGrant.executor !== entry.executor ||
+      currentGrant.target !== entry.target
+    ) {
+      return suspend(
+        `policy_denied: role ${role} grant no longer matches the frozen grant`,
+        "policy_denied",
+      );
+    }
+    let workerWriteMode: WorkerWriteMode;
+    try {
+      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
+    } catch {
+      return suspend("policy_denied: worker write mode is invalid", "policy_denied");
+    }
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const executor = entry.executor as PolicyExecutorId;
+    const port = resolveWorkerAdapter(this.#adapters, executor);
+    if (port === undefined) {
+      return suspend(
+        `adapter_missing: executor ${executor} is not registered`,
+        "version_incompatible",
+      );
+    }
+    if (port.isCompatible !== undefined) {
+      let compatible = false;
+      try {
+        compatible = port.isCompatible({
+          sdk: run.versions.sdk,
+          compiler: run.versions.compiler,
+          runtime: run.versions.runtime,
+        });
+      } catch {
+        compatible = false;
+      }
+      if (!compatible) {
+        return suspend(
+          `adapter_incompatible: executor ${executor} is incompatible with the frozen artifact`,
+          "version_incompatible",
+        );
+      }
+    }
+    const launchRequest: WorkerLaunchRequest = {
+      runId: history.runId,
+      operationKey: entry.key,
+      invocationId: entry.invocationId,
+      branchPath: entry.branchPath,
+      ordinal: entry.ordinal,
+      kind: entry.kind,
+      attempt: entry.attempt,
+      launchId: entry.launchIds[entry.launchIds.length - 1] ?? `${entry.key}#${String(entry.attempt)}`,
+      executor,
+      target: entry.target,
+      role,
+      args: entry.args,
+      schema: descriptor,
+      argDigest: entry.argDigest,
+      schemaDigest: entry.schemaDigest,
+      projectRoot: project.projectRoot,
+      projectMatchedRoot: project.matchedRoot,
+      workerWriteMode,
+      exclusiveCheckout: entry.exclusiveCheckout,
+      limits: effectiveLimits,
+      deadlineAt: history.deadlineAt,
+      requireCostCap: requireCostCapOf(run),
+    };
+    let result: unknown;
+    let attemptRetryEligible: boolean | undefined;
+    if (isWorkerAttemptAdapter(port)) {
+      let identity: WorkerAttemptIdentity;
+      try {
+        identity = freezeWorkerAttemptIdentity(launchRequest, {
+          requireCostCap: requireCostCapOf(run),
+          allowedExecutors: this.#policyExecutors,
+        });
+        assertWorkerAdapterCapabilities(port, identity, {
+          allowedExecutors: this.#policyExecutors,
+        });
+      } catch (error) {
+        if (error instanceof ArgosV2Error && isV2ErrorCode(error.code)) {
+          return fatal(silentFailure(error.code, error.message));
+        }
+        return fatal(silentFailure("invalid_run_state", "worker attempt identity or capability check failed"));
+      }
+      const environment: WorkerAttemptEnvironment = {
+        harness: this.#harness,
+        context: this.#context,
+        now: () => this.#clock.now(),
+        sleep: (ms, signal) => this.#sleep(ms, signal),
+      };
+      const driverResult = await driveWorkerAttempt({
+        environment,
+        adapter: port,
+        request: identity,
+        ...(params.signal === undefined ? {} : { signal: params.signal }),
+        pollMs: this.#workerPollMs,
+        allowedExecutors: this.#policyExecutors,
+        recheck: () => this.#recheckWorkerAttempt(identity, port, params),
+        withLaunchFence: (runId, fn) => this.#fence.run(runId, fn),
+        checkRunStatus: () => this.#checkRunStatus(history.runId),
+        trackInflightLaunch: (launchId, launch) => {
+          this.#trackInflightLaunch(history.runId, launchId, launch);
+        },
+      });
+      if (driverResult.kind === "aborted") {
+        return { kind: "aborted" };
+      }
+      if (driverResult.kind === "suspend") {
+        return suspend(driverResult.suspension.reason, driverResult.suspension.code as V2ErrorCode);
+      }
+      if (driverResult.kind === "fatal") {
+        return fatal(driverResult.failure);
+      }
+      result = driverResult.result;
+      attemptRetryEligible =
+        driverResult.result.status === "failed"
+          ? driverResult.result.confirmed === true &&
+            driverResult.result.retryable === true &&
+            isRecoverableOperationFailure(driverResult.result.failure.code)
+          : false;
+    } else if (isWorkerExecutePort(port)) {
+      try {
+        result = await port.execute(launchRequest);
+      } catch (error) {
+        if (isArgosV2Error(error) && isV2ErrorCode(error.code)) {
+          const message =
+            error.message.length > 0 && error.message.length <= 500 && !error.message.includes("\0")
+              ? error.message
+              : "worker operation failed";
+          if (isRecoverableOperationFailure(error.code)) {
+            return resultFailed({ code: error.code, message });
+          }
+          return fatal(silentFailure(error.code, "operation failed"));
+        }
+        return resultFailed({ code: "operation_failed", message: "worker operation failed" });
+      }
+    } else {
+      return fatal(silentFailure("invalid_run_state", "executor adapter has no usable execution contract"));
+    }
+    if (typeof result !== "object" || result === null || Array.isArray(result)) {
+      return fatal(silentFailure("invalid_result", "worker returned an invalid typed result"));
+    }
+    const resultRecord = result as Record<string, unknown>;
+    if (resultRecord["status"] === "settled") {
+      let value: JsonValue;
+      try {
+        value = validateJsonValue(resultRecord["value"], {
+          maxDepth: JSON_MAX_DEPTH,
+          maxBytes: Math.min(effectiveLimits.maxResultBytes, 65_536),
+        });
+      } catch (error) {
+        const code = isArgosV2Error(error) && isV2ErrorCode(error.code) ? error.code : "invalid_output";
+        if (isRecoverableOperationFailure(code)) {
+          return resultFailed({ code, message: "worker result exceeded the frozen result bound" }, false);
+        }
+        return fatal(silentFailure(code, "worker result violated the frozen output bounds"));
+      }
+      if (checkSchemaValue(value, descriptor) !== null) {
+        return resultFailed(
+          {
+            code: "invalid_output",
+            message: "worker result does not match the frozen schema",
+          },
+          false,
+        );
+      }
+      return {
+        kind: "result",
+        envelope: validateResultEnvelope({ ...base, status: "settled", value }),
+        retryEligible: false,
+      };
+    }
+    if (resultRecord["status"] === "failed") {
+      const rawFailure = resultRecord["failure"];
+      if (
+        typeof rawFailure !== "object" ||
+        rawFailure === null ||
+        Array.isArray(rawFailure) ||
+        !isV2ErrorCode((rawFailure as Record<string, unknown>)["code"])
+      ) {
+        return fatal(silentFailure("invalid_result", "worker reported an invalid typed failure"));
+      }
+      const message = (rawFailure as Record<string, unknown>)["message"];
+      if (
+        typeof message !== "string" ||
+        message.length === 0 ||
+        message.length > 500 ||
+        message.includes("\0")
+      ) {
+        return fatal(silentFailure("invalid_result", "worker reported an invalid typed failure"));
+      }
+      const fail: Failure = {
+        code: (rawFailure as Record<string, unknown>)["code"] as V2ErrorCode,
+        message,
+      };
+      if (isRecoverableOperationFailure(fail.code)) {
+        return resultFailed(fail, attemptRetryEligible === true);
+      }
+      return fatal(fail);
+    }
+    return fatal(silentFailure("invalid_result", "worker returned an invalid status"));
+  }
+
+  #workerEnvironment(): WorkerAttemptEnvironment {
+    return {
+      harness: this.#harness,
+      context: this.#context,
+      now: () => this.#clock.now(),
+      sleep: (ms, signal) => this.#sleep(ms, signal),
+    };
+  }
+
+  #sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted === true) return Promise.reject(new Error("aborted"));
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let cancel: (() => void) | undefined;
+      const cleanup = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cancel?.();
+        cleanup();
+        reject(new Error("aborted"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const delay = Math.max(0, ms);
+      if (this.#clock.setTimer !== undefined) {
+        const cancelTimer = this.#clock.setTimer(finish, delay, { background: false });
+        cancel =
+          cancelTimer ??
+          (() => {
+            // A timer whose clock has no cancellation seam is left to fire harmlessly after abort.
+          });
+      } else {
+        const timer = setTimeout(finish, delay);
+        timer.unref?.();
+        cancel = () => clearTimeout(timer);
+      }
+    });
+  }
+
+  async #checkRunStatus(runId: string): Promise<"active" | "cancelled" | "terminal"> {
+    const historyRaw = await this.#harness.snapshot(HistoryDocumentFamily, runId, this.#context);
+    if (historyRaw === undefined || historyRaw.runId === "") return "terminal";
+    const record = historyRaw as unknown as V2HistoryDocumentValue;
+    if (record.fence?.cancelled === true || record.status === "cancelled") return "cancelled";
+    if (record.fence?.fatal !== undefined || isTerminalStatus(record.status)) return "terminal";
+    return "active";
+  }
+
+  async #recheckWorkerAttempt(
+    identity: WorkerAttemptIdentity,
+    adapter: WorkerAttemptAdapter,
+    params: V2OperationTaskParams,
+  ): Promise<WorkerLaunchRecheck> {
+    const { entry, run, history } = params;
+    const suspend = (reason: string, code: string): WorkerLaunchRecheck => ({
+      kind: "suspend",
+      suspension: { reason: reason.replaceAll("\0", " ").slice(0, 500), code },
+    });
+    const fatal = (code: V2ErrorCode, message: string): WorkerLaunchRecheck => ({
+      kind: "fatal",
+      failure: { code, message: message.replaceAll("\0", " ").slice(0, 500) || code },
+    });
+    if (
+      run.versions.sdk !== this.#engineVersions.sdk ||
+      run.versions.compiler !== this.#engineVersions.compiler ||
+      run.versions.runtime !== this.#engineVersions.runtime
+    ) {
+      return suspend(
+        "version_incompatible: the frozen artifact versions do not match this runtime",
+        "version_incompatible",
+      );
+    }
+    const snapshot = run.policy as PolicySnapshotValue;
+    let frozenLimits: V2PolicyLimits;
+    try {
+      frozenLimits = validatePolicyLimits(snapshot.limits);
+    } catch {
+      return fatal("invalid_run_state", "the frozen policy snapshot is invalid");
+    }
+    if (snapshot.workers?.trust !== "trusted") {
+      return suspend("policy_denied: frozen worker trust is not trusted", "policy_denied");
+    }
+    let frozenGrant: RoleGrantValue;
+    try {
+      frozenGrant = requireFrozenRoleGrant(snapshot, identity.role, { allowedExecutors: this.#policyExecutors });
+    } catch {
+      return fatal("policy_denied", "the workflow requested a role that was not frozen at admission");
+    }
+    if (frozenGrant.executor !== entry.executor || frozenGrant.target !== entry.target) {
+      return fatal("invalid_run_state", "worker attempt does not match the frozen role grant");
+    }
+    let currentPolicy: V2PolicyValue;
+    let project: { readonly projectRoot: string; readonly matchedRoot: string };
+    try {
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+      project = authorizeFrozenProject(currentPolicy, run.projectRoot);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
+      return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
+    }
+    let currentGrant: RoleGrantValue;
+    try {
+      currentGrant = requireRoleGrant(currentPolicy, identity.role, { allowedExecutors: this.#policyExecutors });
+    } catch {
+      return suspend(
+        `policy_denied: role ${identity.role} is not granted by the current operator policy`,
+        "policy_denied",
+      );
+    }
+    if (
+      currentGrant.executor !== frozenGrant.executor ||
+      currentGrant.target !== frozenGrant.target ||
+      currentGrant.executor !== entry.executor ||
+      currentGrant.target !== entry.target
+    ) {
+      return suspend(
+        `policy_denied: role ${identity.role} grant no longer matches the frozen grant`,
+        "policy_denied",
+      );
+    }
+    let workerWriteMode: WorkerWriteMode;
+    try {
+      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
+    } catch {
+      return suspend("policy_denied: worker write mode is invalid", "policy_denied");
+    }
+    if (adapter.isCompatible !== undefined) {
+      let compatible = false;
+      try {
+        compatible = adapter.isCompatible({
+          sdk: run.versions.sdk,
+          compiler: run.versions.compiler,
+          runtime: run.versions.runtime,
+        });
+      } catch {
+        compatible = false;
+      }
+      if (!compatible) {
+        return suspend(
+          "adapter_incompatible: executor is incompatible with the frozen artifact",
+          "version_incompatible",
+        );
+      }
+    }
+    const updated: WorkerAttemptIdentity = {
+      ...identity,
+      projectRoot: project.projectRoot,
+      projectMatchedRoot: project.matchedRoot,
+      workerWriteMode,
+      limits: tightenLimits(frozenLimits, currentPolicy.limits),
+      requireCostCap: requireCostCapOf(run),
+    };
+    try {
+      assertWorkerAdapterCapabilities(adapter, updated, {
+        allowedExecutors: this.#policyExecutors,
+      });
+    } catch (error) {
+      if (error instanceof ArgosV2Error) {
+        return fatal(error.code, error.message);
+      }
+      return fatal("invalid_run_state", "worker adapter capability check failed");
+    }
+    void history;
+    return { kind: "ok", request: updated };
+  }
+
+  #trackInflightLaunch(runId: string, launchId: string, launch: Promise<WorkerLaunchResult>): void {
+    let map = this.#inflightLaunches.get(runId);
+    if (map === undefined) {
+      map = new Map<string, Promise<WorkerLaunchResult>>();
+      this.#inflightLaunches.set(runId, map);
+    }
+    map.set(launchId, launch);
+    const settle = (): void => {
+      const current = this.#inflightLaunches.get(runId);
+      if (current === undefined) return;
+      current.delete(launchId);
+      if (current.size === 0) this.#inflightLaunches.delete(runId);
+      void (async () => {
+        try {
+          const status = await this.#checkRunStatus(runId);
+          if (status !== "active") {
+            await this.cleanupWorkerAttempts(runId, [launchId]);
+          }
+        } catch {
+          // A late-reply cleanup failure stays visible through the history/unresolved record.
+        }
+      })();
+    };
+    launch.then(settle, settle);
+  }
+
+  /** Reconcile pending or terminal worker cleanup after durable settlement/cancellation/recovery. */
+  async cleanupWorkerAttempts(runId: string, launchIds?: readonly string[]): Promise<void> {
+    if (this.#closed) return;
+    await reconcileWorkerCleanup({
+      environment: this.#workerEnvironment(),
+      runId,
+      adapterFor: (executor) => resolveWorkerAttemptAdapter(this.#adapters, executor),
+      requestFor: (run, history, attempt) => workerAttemptRequestFromHistory(run, history, attempt),
+      includeActive: false,
+      ...(launchIds === undefined ? {} : { onlyLaunchIds: launchIds }),
+      withLaunchFence: (id, fn) => this.#fence.run(id, fn),
+      isLaunchInFlight: (launchId) => this.#inflightLaunches.get(runId)?.has(launchId) === true,
+    });
+  }
+
+  async #reconcileRecoveredAttempts(): Promise<void> {
+    const ids = await this.listRunIds();
+    for (const runId of ids) {
+      try {
+        const historyRaw = await this.#harness.snapshot(HistoryDocumentFamily, runId, this.#context);
+        if (historyRaw === undefined || historyRaw.runId === "") continue;
+        const history = validateHistoryDocument(historyRaw, runId);
+        if (history.workerAttempts.length === 0) continue;
+        const terminal = isTerminalStatus(history.status);
+        const needsCleanup =
+          terminal ||
+          history.workerAttempts.some(
+            (attempt) =>
+              attempt.cleanup === "pending" ||
+              attempt.phase === "failed" ||
+              attempt.phase === "settled",
+          );
+        if (!needsCleanup) continue;
+        await this.cleanupWorkerAttempts(runId);
+      } catch {
+        // Recovery of one run must not prevent other runs from resuming; next recovery retries.
+      }
+    }
+  }
+
+  async getUnresolvedWorkers(runId: string): Promise<readonly import("./documents.js").V2UnresolvedWorker[]> {
+    this.#assertOpen();
+    const historyRaw = await this.#harness.snapshot(HistoryDocumentFamily, runId, this.#context);
+    if (historyRaw === undefined || historyRaw.runId === "") return [];
+    return validateHistoryDocument(historyRaw, runId).unresolvedWorkers;
+  }
+
+  async getRunState(runId: string): Promise<import("../contracts.js").RunStateEnvelope | undefined> {
+    this.#assertOpen();
+    return await this.#harness.commit(async (tx: Tx) => {
+      const runRaw = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+      if (runRaw.runId === "") return undefined;
+      const run = JSON.parse(JSON.stringify(runRaw)) as RunDocumentValue;
+      const historyRaw = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(""),
+      )) as unknown as V2HistoryDocumentValue;
+      if (historyRaw.runId === "") return runStateEnvelopeFor(run);
+      const history = validateHistoryDocument(
+        JSON.parse(JSON.stringify(historyRaw)) as unknown,
+        runId,
+      );
+      return runStateEnvelopeFor(run, history);
+    }, this.#context);
+  }
+
+  /** Consistent multi-document read for run status: run, history, state and all gates in one snapshot. */
+  async inspectRun(runId: string): Promise<{
+    readonly run: RunDocumentValue | undefined;
+    readonly history: V2HistoryDocumentValue | undefined;
+    readonly state: import("../contracts.js").RunStateEnvelope | undefined;
+    readonly gates: GateDocumentValue[];
+    readonly events: EventEnvelope[];
+  }> {
+    this.#assertOpen();
+    return await this.#harness.commit(async (tx: Tx) => {
+      const runRaw = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+      const run =
+        runRaw.runId === ""
+          ? undefined
+          : (JSON.parse(JSON.stringify(runRaw)) as RunDocumentValue);
+      const historyRaw = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(""),
+      )) as unknown as V2HistoryDocumentValue;
+      const history =
+        historyRaw.runId === ""
+          ? undefined
+          : validateHistoryDocument(JSON.parse(JSON.stringify(historyRaw)) as unknown, runId);
+      const eventsRaw = (await tx.doc(
+        EventsDocumentFamily,
+        runId,
+        emptyEventsDocSeed(""),
+      )) as unknown as EventsDocumentValue;
+      let events: EventEnvelope[];
+      if (eventsRaw.runId === "") {
+        events = [];
+      } else {
+        try {
+          events = validateRetainedEvents({
+            runId: eventsRaw.runId,
+            events: eventsRaw.events,
+          });
+        } catch {
+          throw new ArgosV2Error("internal_error", "the stored event document is invalid");
+        }
+      }
+      const state = run === undefined ? undefined : runStateEnvelopeFor(run, history);
+      const gates =
+        history === undefined ? [] : await this.#gateDocumentsInTx(tx, runId, true);
+      return { run, history, state, gates, events };
+    }, this.#context);
+  }
+
+  async getHistory(runId: string): Promise<V2HistoryDocumentValue | undefined> {
+    this.#assertOpen();
+    const value = await this.#harness.snapshot(HistoryDocumentFamily, runId, this.#context);
+    if (value === undefined || value.runId === "") return undefined;
+    const validated = validateHistoryDocument(value, runId);
+    return copyHistoryDocument(validated);
+  }
+
+  async resume(runId: string): Promise<AdmittedRun> {
+    return this.resumeRun(runId);
+  }
+
+  async resumeRun(runId: string): Promise<AdmittedRun> {
+    this.#assertOpen();
+    const runRaw = await this.#harness.snapshot(RunDocumentFamily, runId, this.#context);
+    if (runRaw === undefined || runRaw.runId === "") {
+      throw new ArgosV2Error("run_unknown", `unknown run ${runId}`);
+    }
+    const run = runRaw as RunDocumentValue;
+    const historyRaw = await this.#harness.snapshot(HistoryDocumentFamily, runId, this.#context);
+    if (historyRaw === undefined || historyRaw.runId === "") {
+      throw new ArgosV2Error("invalid_run_state", "the run has no workflow history to resume");
+    }
+    const history = validateHistoryDocument(historyRaw, runId);
+    if (isTerminalStatus(history.status)) {
+      throw new ArgosV2Error("run_terminal", "the run is already terminal");
+    }
+    if (history.status !== "suspended") {
+      throw new ArgosV2Error("invalid_request", "the run is not suspended");
+    }
+    const now = this.#clock.now();
+    const frozenLimits = validatePolicyLimits((run.policy as PolicySnapshotValue).limits);
+    if (now >= history.deadlineAt) {
+      await this.#harness.commit(async (tx: Tx) => {
+        const runDraft = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+        const historyDraft = (await tx.doc(
+          HistoryDocumentFamily,
+          runId,
+          emptyHistoryDocSeed(runId),
+        )) as unknown as V2HistoryDocumentValue;
+        const eventsDraft = (await tx.doc(
+          EventsDocumentFamily,
+          runId,
+          emptyEventsDocSeed(runId),
+        )) as unknown as EventsDocumentValue;
+        validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, runId);
+        if (isTerminalStatus(historyDraft.status)) return;
+        markRunFailed(
+          historyDraft,
+          runDraft,
+          eventsDraft,
+          { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+          now,
+          frozenLimits,
+        );
+        await releaseTerminalActiveWorkers(tx, historyDraft);
+      }, this.#context);
+      this.notifyWorkChanged();
+      throw new ArgosV2Error("run_deadline_exceeded", "the run deadline elapsed");
+    }
+    const artifactRaw = await this.#harness.snapshot(
+      ArtifactDocumentFamily,
+      run.artifactDigest,
+      this.#context,
+    );
+    if (artifactRaw === undefined) {
+      throw new ArgosV2Error("invalid_artifact", "the frozen artifact document is missing");
+    }
+    let artifact: ArtifactEnvelope;
+    try {
+      artifact = hydrateArtifactDocument(
+        artifactRaw as unknown as ArtifactDocumentValue,
+        run.artifactDigest,
+      );
+    } catch {
+      throw new ArgosV2Error("invalid_artifact", "the frozen artifact document is invalid");
+    }
+    if (artifactDigestOf(artifact) !== history.artifactDigest) {
+      throw new ArgosV2Error("digest_mismatch", "the frozen artifact digest does not match the run history");
+    }
+    const frozenVersions = history.versions;
+    if (
+      frozenVersions.sdk !== this.#engineVersions.sdk ||
+      frozenVersions.compiler !== this.#engineVersions.compiler ||
+      frozenVersions.runtime !== this.#engineVersions.runtime ||
+      artifact.versions.sdk !== this.#engineVersions.sdk ||
+      artifact.versions.compiler !== this.#engineVersions.compiler ||
+      artifact.versions.runtime !== this.#engineVersions.runtime
+    ) {
+      throw new ArgosV2Error(
+        "version_incompatible",
+        "the frozen artifact or engine version is incompatible with this runtime",
+      );
+    }
+    const currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+    authorizeFrozenProject(currentPolicy, run.projectRoot);
+    const snapshot = run.policy as PolicySnapshotValue;
+    for (const role of Object.keys(snapshot.roles).sort()) {
+      const frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
+      const currentGrant = requireRoleGrant(currentPolicy, role, { allowedExecutors: this.#policyExecutors });
+      if (currentGrant.executor !== frozenGrant.executor || currentGrant.target !== frozenGrant.target) {
+        throw new ArgosV2Error(
+          "policy_denied",
+          "a frozen role grant no longer matches the current operator policy",
+        );
+      }
+      const port = resolveWorkerAdapter(this.#adapters, frozenGrant.executor);
+      if (port === undefined) {
+        throw new ArgosV2Error(
+          "version_incompatible",
+          `adapter_missing: executor ${frozenGrant.executor} is not registered`,
+        );
+      }
+      if (port.isCompatible !== undefined) {
+        let compatible = false;
+        try {
+          compatible = port.isCompatible(artifact.versions);
+        } catch {
+          compatible = false;
+        }
+        if (!compatible) {
+          throw new ArgosV2Error(
+            "version_incompatible",
+            `adapter_incompatible: executor ${frozenGrant.executor} is incompatible with the frozen artifact`,
+          );
+        }
+      }
+    }
+    let expiredInsideCommit = false;
+    await this.#harness.commit(async (tx: Tx) => {
+      const runDraft = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+      const historyDraft = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(runId),
+      )) as unknown as V2HistoryDocumentValue;
+      const eventsDraft = (await tx.doc(
+        EventsDocumentFamily,
+        runId,
+        emptyEventsDocSeed(runId),
+      )) as unknown as EventsDocumentValue;
+      validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, runId);
+      if (isTerminalStatus(historyDraft.status)) {
+        throw new ArgosV2Error("run_terminal", "the run is already terminal");
+      }
+      if (historyDraft.status !== "suspended") {
+        throw new ArgosV2Error("invalid_request", "the run is not suspended");
+      }
+      const commitNow = this.#clock.now();
+      if (commitNow >= historyDraft.deadlineAt) {
+        const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
+        markRunFailed(
+          historyDraft,
+          runDraft,
+          eventsDraft,
+          { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+          commitNow,
+          limits,
+        );
+        await releaseTerminalActiveWorkers(tx, historyDraft);
+        expiredInsideCommit = true;
+        return;
+      }
+      const rootTaskId = Number(runDraft.rootTaskId);
+      if (!Number.isInteger(rootTaskId)) {
+        throw new ArgosV2Error("invalid_run_state", "the run has no numeric root task id");
+      }
+      const rootRecord = await tx.task(rootTaskId as TaskId);
+      let resumedSignalSent = false;
+      if (rootRecord?.state.status === "sleeping") {
+        const signalResult = await tx.signal(
+          rootTaskId as TaskId,
+          V2_ROOT_RESUME_SIGNAL,
+          runId,
+          {},
+        );
+        if (signalResult !== "delivered" && signalResult !== "duplicate") {
+          throw new ArgosV2Error("invalid_run_state", "the suspended root task cannot be resumed");
+        }
+        resumedSignalSent = true;
+      }
+      if (!resumedSignalSent) {
+        const pendingEntries = historyDraft.entries.filter(
+          (entry) => entry.status === "pending" && entry.childTaskId !== null,
+        );
+        for (const entry of pendingEntries) {
+          const childNumeric = Number(entry.childTaskId);
+          if (!Number.isInteger(childNumeric) || childNumeric <= 0) continue;
+          const childTaskId = childNumeric as TaskId;
+          const childRecord = await tx.task(childTaskId);
+          if (childRecord?.state.status !== "sleeping") continue;
+          for (const signalKey of childRecord.state.signals ?? []) {
+            if (signalKey.signal !== V2_OPERATION_RESUME_SIGNAL.name) continue;
+            const signalResult = await tx.signal(
+              childTaskId,
+              V2_OPERATION_RESUME_SIGNAL,
+              signalKey.key,
+              {},
+            );
+            if (signalResult !== "delivered" && signalResult !== "duplicate") {
+              throw new ArgosV2Error(
+                "invalid_run_state",
+                "the suspended operation task cannot be resumed",
+              );
+            }
+            resumedSignalSent = true;
+          }
+        }
+      }
+      if (!resumedSignalSent) {
+        const signalResult = await tx.signal(
+          rootTaskId as TaskId,
+          V2_ROOT_RESUME_SIGNAL,
+          runId,
+          {},
+        );
+        if (signalResult !== "delivered" && signalResult !== "duplicate") {
+          throw new ArgosV2Error("invalid_run_state", "the suspended root task cannot be resumed");
+        }
+      }
+      const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
+      markRunResumed(historyDraft, runDraft, eventsDraft, commitNow, limits);
+    }, this.#context);
+    if (expiredInsideCommit) {
+      const rootId = Number(run.rootTaskId);
+      if (Number.isInteger(rootId)) {
+        void this.#harness.abortTask(rootId as TaskId, this.#context).catch(() => undefined);
+      }
+      this.notifyWorkChanged();
+      throw new ArgosV2Error("run_deadline_exceeded", "the run deadline elapsed");
+    }
+    this.#harness.resume();
+    this.notifyWorkChanged();
+    return { runId, status: "running" };
+  }
+
+  async cancel(runId: string): Promise<AdmittedRun> {
+    return this.cancelRun(runId);
+  }
+
+  async cancelRun(runId: string): Promise<AdmittedRun> {
+    this.#assertOpen();
+    const runRaw = await this.#harness.snapshot(RunDocumentFamily, runId, this.#context);
+    if (runRaw === undefined || runRaw.runId === "") {
+      throw new ArgosV2Error("run_unknown", `unknown run ${runId}`);
+    }
+    const historyRaw = await this.#harness.snapshot(HistoryDocumentFamily, runId, this.#context);
+    if (historyRaw === undefined || historyRaw.runId === "") {
+      throw new ArgosV2Error("invalid_run_state", "the run has no workflow history to cancel");
+    }
+    const history = validateHistoryDocument(historyRaw, runId);
+    if (isTerminalStatus(history.status)) {
+      throw new ArgosV2Error("run_terminal", "the run is already terminal");
+    }
+    const now = this.#clock.now();
+    let rootTaskId: number | undefined;
+    await this.#fence.run(runId, async () => {
+      await this.#harness.commit(async (tx: Tx) => {
+        const runDraft = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+        const historyDraft = (await tx.doc(
+          HistoryDocumentFamily,
+          runId,
+          emptyHistoryDocSeed(runId),
+        )) as unknown as V2HistoryDocumentValue;
+        const eventsDraft = (await tx.doc(
+          EventsDocumentFamily,
+          runId,
+          emptyEventsDocSeed(runId),
+        )) as unknown as EventsDocumentValue;
+        validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, runId);
+        if (isTerminalStatus(historyDraft.status)) {
+          throw new ArgosV2Error("run_terminal", "the run is already terminal");
+        }
+        const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
+        markRunCancelled(historyDraft, runDraft, eventsDraft, now, limits);
+        await releaseTerminalActiveWorkers(tx, historyDraft, now);
+        const numeric = Number(runDraft.rootTaskId);
+        if (Number.isInteger(numeric)) rootTaskId = numeric;
+      }, this.#context);
+    });
+    if (rootTaskId !== undefined) {
+      void this.#harness.abortTask(rootTaskId as TaskId, this.#context).catch(() => undefined);
+    }
+    await reconcileCancelledRun({
+      environment: this.#workerEnvironment(),
+      runId,
+      adapterFor: (executor) => resolveWorkerAttemptAdapter(this.#adapters, executor),
+      requestFor: (run, history, attempt) => workerAttemptRequestFromHistory(run, history, attempt),
+      withLaunchFence: (id, fn) => this.#fence.run(id, fn),
+      isLaunchInFlight: (launchId) => this.#inflightLaunches.get(runId)?.has(launchId) === true,
+    });
+    this.notifyWorkChanged();
+    return { runId, status: "cancelled" };
+  }
+
+  async getRun(runId: string): Promise<RunDocumentValue | undefined> {
+    this.#assertOpen();
+    const value = await this.#harness.snapshot(RunDocumentFamily, runId, this.#context);
+    if (value === undefined) return undefined;
+    return JSON.parse(JSON.stringify(value)) as RunDocumentValue;
+  }
+
+  async getEvents(runId: string): Promise<EventEnvelope[]> {
+    this.#assertOpen();
+    const value: Readonly<EventsDocumentValue> | undefined = await this.#harness.snapshot(
+      EventsDocumentFamily,
+      runId,
+      this.#context,
+    );
+    if (value === undefined) return [];
+    if (value.runId !== runId) {
+      throw new ArgosV2Error("internal_error", "the stored event document has the wrong run id");
+    }
+    try {
+      return validateRetainedEvents({
+        runId: value.runId,
+        events: value.events,
+      });
+    } catch {
+      throw new ArgosV2Error("internal_error", "the stored event document is invalid");
+    }
+  }
+
+  async getArtifact(artifactDigest: string): Promise<ArtifactEnvelope | undefined> {
+    this.#assertOpen();
+    const value = await this.#harness.snapshot(
+      ArtifactDocumentFamily,
+      artifactDigest,
+      this.#context,
+    );
+    if (value === undefined) return undefined;
+    return hydrateArtifactDocument(value as ArtifactDocumentValue, artifactDigest);
+  }
+
+  async getReceipt(requestId: string): Promise<ReceiptDocumentValue | undefined> {
+    this.#assertOpen();
+    const receipt = await readReceiptSnapshot(
+      this.#harness,
+      this.#context,
+      this.#home.identity,
+      requestId,
+    );
+    if (receipt === undefined) return undefined;
+    await this.#trustedReceiptRun(receipt);
+    return receipt;
+  }
+
+  /** Read one gate document; absent returns undefined. */
+  async getGate(runId: string, gateId: string): Promise<GateDocumentValue | undefined> {
+    this.#assertOpen();
+    return await this.#harness.commit(async (tx: Tx) => {
+      const raw = (await tx.doc(
+        GateDocumentFamily,
+        gateDocumentKey(runId, gateId),
+        emptyGateDocSeed(),
+      )) as unknown as GateDocumentValue;
+      if (raw.runId === "") return undefined;
+      const doc = validateGateDocument(
+        JSON.parse(JSON.stringify(raw)) as unknown,
+        { runId, gateId },
+      );
+      const historyRaw = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(""),
+      )) as unknown as V2HistoryDocumentValue;
+      if (historyRaw.runId === "") {
+        throw new ArgosV2Error("invalid_run_state", "stored gate document has no workflow history");
+      }
+      const history = validateHistoryDocument(
+        JSON.parse(JSON.stringify(historyRaw)) as unknown,
+        runId,
+      );
+      const entry = history.entries.find((candidate) => candidate.key === doc.operationKey);
+      if (entry === undefined) {
+        throw new ArgosV2Error("invalid_run_state", "stored gate document has no history entry");
+      }
+      validateGateHistoryConsistency(doc, entry);
+      return doc;
+    }, this.#context);
+  }
+
+  /** Read one gate decision idempotency receipt by request id. */
+  async getGateReceipt(requestId: string): Promise<GateReceiptDocumentValue | undefined> {
+    this.#assertOpen();
+    return await this.#harness.commit(async (tx: Tx) => {
+      return await this.#loadGateReceiptTrustedInTx(tx, requestId);
+    }, this.#context);
+  }
+
+  async #gateDocumentsForRun(
+    runId: string,
+    includeDecided: boolean,
+  ): Promise<GateDocumentValue[]> {
+    return await this.#harness.commit(async (tx: Tx) => {
+      return await this.#gateDocumentsInTx(tx, runId, includeDecided);
+    }, this.#context);
+  }
+
+  /** Outstanding pending gates, optionally scoped to one run; oldest first. */
+  async listGates(runId?: string): Promise<GateDocumentValue[]> {
+    this.#assertOpen();
+    if (runId !== undefined) return await this.#gateDocumentsForRun(runId, false);
+    return await this.#harness.commit(async (tx: Tx) => {
+      const indexRaw = (await tx.doc(RunsIndexDoc)) as unknown as { readonly ids?: unknown };
+      const ids = Array.isArray(indexRaw.ids)
+        ? indexRaw.ids.filter((id): id is string => typeof id === "string")
+        : [];
+      const gates: GateDocumentValue[] = [];
+      for (const id of ids) {
+        gates.push(...(await this.#gateDocumentsInTx(tx, id, false)));
+      }
+      gates.sort((left, right) =>
+        left.createdAt !== right.createdAt
+          ? left.createdAt - right.createdAt
+          : left.runId.localeCompare(right.runId) || left.gateId.localeCompare(right.gateId),
+      );
+      return gates;
+    }, this.#context);
+  }
+
+  /** Every gate of one run (pending and decided), oldest first; used by run status projection. */
+  async listRunGates(runId: string): Promise<GateDocumentValue[]> {
+    this.#assertOpen();
+    return await this.#gateDocumentsForRun(runId, true);
+  }
+
+  /**
+   * Decide one voluntary gate: authenticate first, accept the first valid decision together with
+   * its idempotency receipt, gate document, durable history outcome and `gate_decided` event in one
+   * commit, and deliver the decision signal to the waiting child task. An identical receipt replay
+   * returns the prior response; a different decision after a winner is `gate_already_decided`.
+   * A voluntary gate never grants policy authority or changes the frozen grants.
+   */
+  async decideGate(
+    runId: string,
+    gateId: string,
+    decision: string,
+    options: GateDecisionRequestOptions = {},
+  ): Promise<GateDecisionRecord> {
+    this.#assertOpen();
+    const authRequest = {
+      requestId: options.clientRequestId ?? `${runId}.${gateId}`,
+      source: "",
+      cwd: "",
+      runId,
+      gateId,
+      decision,
+    } as unknown as AdmitWorkflowRequest;
+    try {
+      await this.#authenticate(authRequest);
+    } catch {
+      throw new ArgosV2Error("unauthorized", "the gate decision is not authorized", { runId });
+    }
+    const requireText = (value: unknown, label: string, max: number): string => {
+      if (
+        typeof value !== "string" ||
+        value.length === 0 ||
+        value.length > max ||
+        value.includes("\0")
+      ) {
+        throw new ArgosV2Error("invalid_request", `${label} must be 1..${String(max)} NUL-free characters`);
+      }
+      return value;
+    };
+    const checkedRunId = requireText(runId, "runId", 128);
+    const checkedGateId = requireText(gateId, "gateId", GATE_ID_LIMIT);
+    const checkedDecision = requireText(decision, "decision", GATE_CHOICE_LIMIT);
+    if (options.comment !== undefined) requireText(options.comment, "comment", 500);
+    if (options.decidedBy !== undefined) requireText(options.decidedBy, "decidedBy", 128);
+    if (options.decidedVia !== undefined) requireText(options.decidedVia, "decidedVia", 128);
+    if (options.clientRequestId !== undefined) {
+      requireText(options.clientRequestId, "clientRequestId", 128);
+    }
+    const homeIdentity = this.#home.identity;
+    const digest =
+      options.clientRequestId === undefined
+        ? undefined
+        : gateDecisionDigest({
+            homeIdentity,
+            runId: checkedRunId,
+            gateId: checkedGateId,
+            decision: checkedDecision,
+            ...(options.comment === undefined ? {} : { comment: options.comment }),
+            ...(options.decidedBy === undefined ? {} : { decidedBy: options.decidedBy }),
+            ...(options.decidedVia === undefined ? {} : { decidedVia: options.decidedVia }),
+          });
+    const responseFromReceipt = (receipt: GateReceiptDocumentValue): GateDecisionRecord => ({
+      runId: receipt.runId,
+      gateId: receipt.gateId,
+      decision: receipt.decision,
+      decidedAt: receipt.decidedAt,
+      ...(receipt.comment === null ? {} : { comment: receipt.comment }),
+      ...(receipt.decidedBy === null ? {} : { decidedBy: receipt.decidedBy }),
+      ...(receipt.decidedVia === null ? {} : { decidedVia: receipt.decidedVia }),
+    });
+    const conflictForReceipt = (receipt: GateReceiptDocumentValue): ArgosV2Error => {
+      if (receipt.runId === checkedRunId && receipt.gateId === checkedGateId) {
+        return new ArgosV2Error(
+          "gate_already_decided",
+          `gate ${checkedGateId} was already decided "${receipt.decision}"`,
+          { runId: checkedRunId },
+        );
+      }
+      return new ArgosV2Error(
+        "request_conflict",
+        "the request id was already used for a different gate decision",
+        { runId: checkedRunId },
+      );
+    };
+    if (options.clientRequestId !== undefined) {
+      const validated = await this.#harness.commit(async (tx: Tx) => {
+        return await this.#loadGateReceiptTrustedInTx(tx, options.clientRequestId as string);
+      }, this.#context);
+      if (validated !== undefined) {
+        if (
+          validated.requestDigest === digest &&
+          validated.runId === checkedRunId &&
+          validated.gateId === checkedGateId
+        ) {
+          return responseFromReceipt(validated);
+        }
+        throw conflictForReceipt(validated);
+      }
+    }
+
+    let result: GateDecisionRecord | undefined;
+    await this.#harness.commit(async (tx: Tx) => {
+      await this.#authenticate(authRequest);
+      if (options.clientRequestId !== undefined) {
+        const existingReceipt = await this.#loadGateReceiptTrustedInTx(
+          tx,
+          options.clientRequestId,
+        );
+        if (existingReceipt !== undefined) {
+          if (
+            existingReceipt.requestDigest === digest &&
+            existingReceipt.runId === checkedRunId &&
+            existingReceipt.gateId === checkedGateId
+          ) {
+            result = responseFromReceipt(existingReceipt);
+            return;
+          }
+          throw conflictForReceipt(existingReceipt);
+        }
+      }
+      const runDraft = (await tx.doc(
+        RunDocumentFamily,
+        checkedRunId,
+        emptyRunDocSeed(),
+      )) as unknown as RunDocumentValue;
+      if (runDraft.runId === "") {
+        throw new ArgosV2Error("run_unknown", "no run has that id", { runId: checkedRunId });
+      }
+      const historyDraft = (await tx.doc(
+        HistoryDocumentFamily,
+        checkedRunId,
+        emptyHistoryDocSeed(checkedRunId),
+      )) as unknown as V2HistoryDocumentValue;
+      const eventsDraft = (await tx.doc(
+        EventsDocumentFamily,
+        checkedRunId,
+        emptyEventsDocSeed(checkedRunId),
+      )) as unknown as EventsDocumentValue;
+      validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, checkedRunId);
+      const gateDraft = (await tx.doc(
+        GateDocumentFamily,
+        gateDocumentKey(checkedRunId, checkedGateId),
+        emptyGateDocSeed(),
+      )) as unknown as GateDocumentValue;
+      if (gateDraft.runId === "" || gateDraft.gateId === "") {
+        if (
+          isTerminalStatus(historyDraft.status) ||
+          historyDraft.fence.cancelled ||
+          historyDraft.fence.fatal !== undefined
+        ) {
+          throw new ArgosV2Error("run_terminal", "the run is already terminal", {
+            runId: checkedRunId,
+          });
+        }
+        throw new ArgosV2Error(
+          "gate_unknown",
+          `unknown gate ${checkedGateId} for run ${checkedRunId}`,
+          { runId: checkedRunId },
+        );
+      }
+      const gateDoc = validateGateDocument(JSON.parse(JSON.stringify(gateDraft)) as unknown, {
+        runId: checkedRunId,
+        gateId: checkedGateId,
+      });
+      const entry = historyDraft.entries.find(
+        (candidate) => candidate.key === gateDoc.operationKey,
+      );
+      if (entry === undefined) {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "stored gate history entry is missing or inconsistent",
+          { runId: checkedRunId },
+        );
+      }
+      validateGateHistoryConsistency(gateDoc, entry);
+      if (gateDoc.status === "decided") {
+        throw new ArgosV2Error(
+          "gate_already_decided",
+          `gate ${checkedGateId} was already decided "${gateDoc.decision ?? "unknown"}"`,
+          { runId: checkedRunId },
+        );
+      }
+      if (
+        isTerminalStatus(historyDraft.status) ||
+        historyDraft.fence.cancelled ||
+        historyDraft.fence.fatal !== undefined
+      ) {
+        throw new ArgosV2Error("run_terminal", "the run is already terminal", {
+          runId: checkedRunId,
+        });
+      }
+      if (!gateDoc.choices.includes(checkedDecision)) {
+        throw new ArgosV2Error(
+          "gate_unknown",
+          `decision is not one of the allowed choices for gate ${checkedGateId}`,
+          { runId: checkedRunId },
+        );
+      }
+      if (entry.kind !== "gate" || entry.gateId !== checkedGateId || entry.childTaskId === null) {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "stored gate history entry is missing or inconsistent",
+          { runId: checkedRunId },
+        );
+      }
+      const childNumeric = Number(entry.childTaskId);
+      if (!Number.isInteger(childNumeric) || childNumeric <= 0) {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "stored gate child task id is invalid",
+          { runId: checkedRunId },
+        );
+      }
+      const snapshot = runDraft.policy as PolicySnapshotValue;
+      let limits: V2PolicyLimits;
+      try {
+        limits = validatePolicyLimits(snapshot.limits);
+      } catch {
+        throw new ArgosV2Error("invalid_run_state", "the stored policy snapshot limits are invalid");
+      }
+      const commitNow = this.#clock.now();
+      if (commitNow >= historyDraft.deadlineAt) {
+        throw new ArgosV2Error("run_deadline_exceeded", "the run deadline elapsed", {
+          runId: checkedRunId,
+        });
+      }
+      const signalResult = await tx.signal(
+        childNumeric as TaskId,
+        V2_GATE_DECISION_SIGNAL,
+        checkedGateId,
+        { decision: checkedDecision },
+      );
+      if (signalResult === "invalid" || signalResult === "not_found") {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "the gate child task could not accept its decision",
+          { runId: checkedRunId },
+        );
+      }
+      gateDraft.status = "decided";
+      gateDraft.decision = checkedDecision;
+      gateDraft.comment = options.comment ?? null;
+      gateDraft.clientRequestId = options.clientRequestId ?? null;
+      gateDraft.decidedAt = commitNow;
+      gateDraft.decidedBy = options.decidedBy ?? null;
+      gateDraft.decidedVia = options.decidedVia ?? null;
+      entry.status = "settled";
+      entry.result = checkedDecision;
+      entry.failure = null;
+      entry.reservationReleased = true;
+      appendRunEvent(
+        historyDraft,
+        eventsDraft,
+        {
+          kind: "gate_decided",
+          gateId: checkedGateId,
+          operationKey: entry.key,
+          decision: checkedDecision,
+        },
+        commitNow,
+        limits,
+      );
+      historyDraft.updatedAt = commitNow;
+      if (historyDraft.status !== "suspended") {
+        historyDraft.status = deriveActiveRunStatus(historyDraft);
+      }
+      projectHistoryOntoRun(historyDraft, runDraft);
+      runDraft.updatedAt = commitNow;
+      runDraft.cursor = historyDraft.cursor;
+      if (options.clientRequestId !== undefined) {
+        const receiptDraft = (await tx.doc(
+          GateReceiptDocumentFamily,
+          gateReceiptKey(homeIdentity, options.clientRequestId),
+          emptyGateReceiptDocSeed(),
+        )) as unknown as GateReceiptDocumentValue;
+        receiptDraft.requestId = options.clientRequestId;
+        receiptDraft.homeIdentity = homeIdentity;
+        receiptDraft.requestDigest = digest as string;
+        receiptDraft.runId = checkedRunId;
+        receiptDraft.gateId = checkedGateId;
+        receiptDraft.operationKey = entry.key;
+        receiptDraft.decision = checkedDecision;
+        receiptDraft.comment = options.comment ?? null;
+        receiptDraft.decidedBy = options.decidedBy ?? null;
+        receiptDraft.decidedVia = options.decidedVia ?? null;
+        receiptDraft.decidedAt = commitNow;
+        receiptDraft.createdAt = commitNow;
+      }
+      result = {
+        runId: checkedRunId,
+        gateId: checkedGateId,
+        decision: checkedDecision,
+        decidedAt: commitNow,
+        ...(options.comment === undefined ? {} : { comment: options.comment }),
+        ...(options.decidedBy === undefined ? {} : { decidedBy: options.decidedBy }),
+        ...(options.decidedVia === undefined ? {} : { decidedVia: options.decidedVia }),
+      };
+    }, this.#context);
+    this.#harness.resume();
+    this.notifyWorkChanged();
+    if (result === undefined) {
+      throw new ArgosV2Error("internal_error", "the gate decision did not commit");
+    }
+    return result;
+  }
+
+  async listRunIds(): Promise<string[]> {
+    this.#assertOpen();
+    const index = await this.#harness.snapshot(RunsIndexDoc, this.#context);
+    if (index === undefined) return [];
+    return index.ids.filter((id): id is string => typeof id === "string");
+  }
+
+  async getTaskRecord(
+    taskId: string,
+  ): Promise<TaskRecord<JsonValue, JsonValue, JsonValue> | undefined> {
+    this.#assertOpen();
+    const numeric = Number(taskId);
+    if (!Number.isInteger(numeric)) return undefined;
+    return this.#harness.getTask<JsonValue>(numeric as TaskId<JsonValue>, this.#context);
+  }
+
+  /** Test-facing durable counts over pi-durable's own task and document tables. */
+  async inspectCounts(): Promise<AdmissionCounts> {
+    this.#assertOpen();
+    const context = this.#context;
+    const tasks: TaskRecord<JsonValue, JsonValue, JsonValue>[] = [];
+    let taskCursor: Cursor | undefined;
+    for (;;) {
+      const page = await this.#storage.scanTasks({}, 256, taskCursor, context);
+      tasks.push(...page.items);
+      if (page.next === undefined) break;
+      taskCursor = page.next;
+    }
+    const documents: DocumentRecord[] = [];
+    let docCursor: Cursor | undefined;
+    for (;;) {
+      const page = await this.#storage.scanDocuments(
+        { scope: { kind: "session" }, at: "current" },
+        256,
+        docCursor,
+        context,
+      );
+      documents.push(...page.items);
+      if (page.next === undefined) break;
+      docCursor = page.next;
+    }
+    const aliveDocs = documents.filter((record) => record.retiredAt === undefined);
+    const docsByKind = new Map<string, number>();
+    for (const record of aliveDocs) {
+      docsByKind.set(record.kind, (docsByKind.get(record.kind) ?? 0) + 1);
+    }
+    const taskByKind = new Map<string, { total: number; live: number }>();
+    let liveTasks = 0;
+    for (const record of tasks) {
+      const live = record.state.status !== "terminal";
+      if (live) liveTasks += 1;
+      const current = taskByKind.get(record.kind) ?? { total: 0, live: 0 };
+      current.total += 1;
+      if (live) current.live += 1;
+      taskByKind.set(record.kind, current);
+    }
+    const byKind = [...taskByKind.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([kind, counts]) => ({ kind, total: counts.total, live: counts.live }));
+    const index = await this.#harness.snapshot(RunsIndexDoc, context);
+    const indexRunIds =
+      index === undefined ? [] : index.ids.filter((id): id is string => typeof id === "string");
+    return {
+      tasks: {
+        total: tasks.length,
+        live: liveTasks,
+        root: tasks.filter((record) => record.kind === V2_ROOT_TASK_NAME).length,
+        byKind,
+      },
+      documents: {
+        runs: docsByKind.get("argos.v2.run") ?? 0,
+        artifacts: docsByKind.get("argos.v2.artifact") ?? 0,
+        receipts: docsByKind.get("argos.v2.receipt") ?? 0,
+        events: docsByKind.get("argos.v2.events") ?? 0,
+        indexes: docsByKind.get("argos.v2.runs") ?? 0,
+      },
+      indexRunIds,
+    };
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await this.#harness.close(this.#context);
+  }
+}

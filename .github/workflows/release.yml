@@ -3,17 +3,19 @@ name: release
 # Two ways to publish, both gated by the same checks:
 #
 #   * merge into `main` with a version npm does not have yet — the normal release switch. Bump the
-#     version (`npm run version:bump -- patch`), merge the PR, and CI publishes.
+#     version (`npm run version:bump -- <version>`), merge the PR, and CI publishes.
 #   * push a `v*` tag — re-runs or repairs a release from a tag.
 #
-# A push that leaves the version unchanged is a no-op: both packages are already on npm, so ordinary
-# merges publish nothing and never ask for an approval. The registry probe is its own job for exactly
-# that reason — the `npm-publish` environment (required reviewers) only gates a run that will publish.
+# The v2 distribution is published in dependency order: SDK -> core -> CLI. The resolve job first
+# runs the version guard with `--require-v2-release`, so the workflow fails closed on the old v1
+# version line until an explicitly authorized v2 release version (>= 2.0.0) exists. No live publish
+# can happen at a v1 version.
 #
-# Core is published before the CLI because the CLI pins the exact core version it ships with, and a
-# release that finds only one of the two on npm publishes the missing one instead of skipping.
-# Provenance and trusted publishing need a public repository; `NPM_TOKEN` (write access to the
-# @thaodangspace scope) is the fallback, and npm 11 is what carries OIDC.
+# A push that leaves the version unchanged is a no-op once all three packages are live, so ordinary
+# merges publish nothing and never ask for an approval. The registry probe is its own job for
+# exactly that reason — the `npm-publish` environment (required reviewers) only gates a run that
+# will publish. A partially published version (for example SDK live, core or CLI missing) publishes
+# only the missing side.
 on:
   push:
     branches: [main]
@@ -28,8 +30,6 @@ on:
 permissions:
   contents: read
 
-# One release at a time, whatever triggered it: a tag pushed next to the merge that bumped the same
-# version must not start a second publish in parallel.
 concurrency:
   group: release-npm
   cancel-in-progress: false
@@ -45,8 +45,10 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       dry_run: ${{ steps.release.outputs.dry_run }}
       enabled: ${{ steps.release.outputs.enabled }}
+      publish_sdk: ${{ steps.release.outputs.publish_sdk }}
       publish_core: ${{ steps.release.outputs.publish_core }}
       publish_cli: ${{ steps.release.outputs.publish_cli }}
+      sdk_published: ${{ steps.release.outputs.sdk_published }}
       core_published: ${{ steps.release.outputs.core_published }}
       cli_published: ${{ steps.release.outputs.cli_published }}
       release_missing: ${{ steps.release.outputs.release_missing }}
@@ -65,98 +67,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(node -p "require('./package.json').version")
-          tag="v${version}"
-          core="@thaodangspace/argos-core"
-          cli="@thaodangspace/argos"
+          # Fail closed before any registry probe or publish: the v2 packages may only publish under
+          # an explicitly authorized v2 release version (>= 2.0.0), never the old v1 version line.
+          node scripts/check-version.mjs --require-v2-release
+          # Resolve the three packages and the GitHub release fail-closed: only an explicit registry
+          # not-found counts as absent. Outputs and the step summary are written by the resolver.
+          node scripts/release-resolve.mjs
 
-          # A tag push must match package.json, otherwise the tag and the published artifact would
-          # disagree. The workspace guard (scripts/check-version.mjs) repeats this check and also
-          # proves the five manifests are lockstep.
-          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "$tag" ]; then
-            echo "::error::tag ${REF_NAME} does not match package.json version ${version} (expected ${tag})"
-            exit 1
-          fi
-
-          # Releases are built from main. A tag on an unmerged branch is rejected.
-          if git rev-parse --verify --quiet origin/main >/dev/null; then
-            if ! git merge-base --is-ancestor HEAD origin/main; then
-              echo "::error::${REF_NAME} is not contained in origin/main; release from main"
-              exit 1
-            fi
-          fi
-
-          dry_run="${REQUESTED_DRY_RUN:-false}"
-          if [ "$dry_run" != "true" ]; then dry_run=false; fi
-
-          # --prefer-online: a cached packument would make this guard wrong in both directions, so
-          # always revalidate against the registry.
-          published() {
-            if npm view "$1@${version}" version --prefer-online >/dev/null 2>&1; then
-              echo true
-            else
-              echo false
-            fi
-          }
-
-          core_published=$(published "$core")
-          cli_published=$(published "$cli")
-
-          # Two artifacts carry a release: the packages on npm and the tag + GitHub release. A run
-          # that published both and then lost its tag to a slow registry read (the 0.1.3 failure)
-          # must be repairable, so a missing release counts as work even when nothing is published.
-          if gh release view "$tag" >/dev/null 2>&1; then
-            release_missing=false
-          else
-            release_missing=true
-          fi
-
-          if [ "$dry_run" = "true" ]; then
-            # A dry run exercises both publish paths even when the version is already live.
-            publish_core=true
-            publish_cli=true
-            enabled=true
-          else
-            publish_core=false
-            publish_cli=false
-            if [ "$core_published" = "false" ]; then publish_core=true; fi
-            if [ "$cli_published" = "false" ]; then publish_cli=true; fi
-            enabled=false
-            if [ "$publish_core" = "true" ] || [ "$publish_cli" = "true" ]; then enabled=true; fi
-            if [ "$release_missing" = "true" ]; then enabled=true; fi
-          fi
-
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "dry_run=${dry_run}" >> "$GITHUB_OUTPUT"
-          echo "enabled=${enabled}" >> "$GITHUB_OUTPUT"
-          echo "publish_core=${publish_core}" >> "$GITHUB_OUTPUT"
-          echo "publish_cli=${publish_cli}" >> "$GITHUB_OUTPUT"
-          # A dry run exercises the publish paths, but `npm publish --dry-run` still preflights the
-          # registry, so it cannot run for a version that is already live. The publish steps read
-          # these to report that case instead of failing the dispatch.
-          echo "core_published=${core_published}" >> "$GITHUB_OUTPUT"
-          echo "cli_published=${cli_published}" >> "$GITHUB_OUTPUT"
-          echo "release_missing=${release_missing}" >> "$GITHUB_OUTPUT"
-
-          {
-            echo "### Release ${cli}@${version}"
-            echo ""
-            echo "| | |"
-            echo "|---|---|"
-            echo "| trigger | \`${REF_TYPE}\` \`${REF_NAME}\` |"
-            echo "| core on npm | \`${core_published}\` |"
-            echo "| cli on npm | \`${cli_published}\` |"
-            echo "| ${tag} release | \`$([ "$release_missing" = "true" ] && echo missing || echo present)\` |"
-            echo "| publish core | \`${publish_core}\` |"
-            echo "| publish cli | \`${publish_cli}\` |"
-            echo "| dry run | \`${dry_run}\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # A half-published release (core live, CLI missing) is the failure mode this workflow used to
-      # leave behind, so it publishes the missing side instead of skipping as "already published".
-      # The same probe covers a completely published version whose tag and GitHub release never
-      # landed: `enabled` then skips both publishes and only the release step does any work.
       - name: Nothing to publish
         if: steps.release.outputs.enabled != 'true'
         env:
@@ -172,7 +89,6 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.enabled == 'true'
     runs-on: ubuntu-latest
-    # Generous, because the two registry waits below can each spend ten minutes before they give up.
     timeout-minutes: 60
     # Create this environment in repository settings and add required reviewers to keep a human
     # approval between a merge and a publish.
@@ -202,7 +118,7 @@ jobs:
         run: npm ci
 
       - name: Version guard
-        run: node scripts/check-version.mjs "${{ needs.resolve.outputs.tag }}"
+        run: node scripts/check-version.mjs --require-v2-release "${{ needs.resolve.outputs.tag }}"
 
       - name: Tests
         run: npm test
@@ -210,36 +126,23 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      # A critical or high advisory blocks a release instead of shipping silently. The repository
-      # pins exact versions, so an upgrade is already an explicit PR; this is what makes it one.
       - name: Dependency audit
         run: npm audit --audit-level=high
 
-      # The CLI tarball carries the built SPA (`files: ["dist", "ui"]`). Building it here is what
-      # lets `prepublishOnly` copy it; without this step the CLI publish failed after core was
-      # already live, leaving a half-finished release.
-      - name: Build the UI that ships inside the CLI
-        run: npm run build:ui
+      - name: Check Linux isolation prerequisites
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/ci-linux-isolation.sh
 
-      - name: Stage the UI into the CLI package
-        run: |
-          set -euo pipefail
-          node packages/cli/scripts/copy-ui.mjs
-          test -f packages/cli/ui/index.html
-
-      # Packs both tarballs, installs them into a throwaway fixture, and runs the installed CLI. It
-      # catches the one failure the metadata assertions in `packages/cli/test/publish.test.ts` cannot:
-      # a tarball that packs but does not run. Without it that failure is only discovered after
-      # `@thaodangspace/argos-core` is already live.
       - name: Package smoke test
         run: npm run test:package
+
+      - name: Installed-tarball release checks
+        run: npm run test:v2:release
 
       - name: End-to-end crash/restart suite
         run: npm run test:e2e
 
-      # Fail fast with an actionable message instead of a 403 from npm at publish time. The job
-      # declares `id-token: write`, so the runner must have minted the request variables; only the
-      # OIDC-only path (no NPM_TOKEN secret) is refused, because a token publish does not need them.
       - name: OIDC availability
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -257,6 +160,37 @@ jobs:
           echo "::error::id-token: NOT available and no NPM_TOKEN secret, so npm has no credential; the job needs id-token: write"
           exit 1
 
+      - name: Publish @thaodangspace/argos-sdk
+        if: needs.resolve.outputs.publish_sdk == 'true'
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          ALREADY_PUBLISHED: ${{ needs.resolve.outputs.sdk_published }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            echo "::notice::publishing with the NPM_TOKEN secret"
+          else
+            echo "::notice::no NPM_TOKEN secret; publishing with OIDC trusted publishing"
+          fi
+          args=(--provenance)
+          if [ "$DRY_RUN" = "true" ]; then
+            if [ "$ALREADY_PUBLISHED" = "true" ]; then
+              echo "::notice::dry run: @thaodangspace/argos-sdk@${VERSION} is already on npm; this publish would be a no-op"
+              exit 0
+            fi
+            args+=(--dry-run)
+            echo "::notice::dry run: @thaodangspace/argos-sdk@${VERSION}"
+          fi
+          if ! npm publish -w @thaodangspace/argos-sdk "${args[@]}"; then
+            echo "--- npm debug log ---"
+            tail -n 40 "$HOME"/.npm/_logs/*debug-0.log || true
+            echo "::error::publishing @thaodangspace/argos-sdk@${VERSION} failed. Configure a trusted publisher for this repository on npmjs.com (organization, repository, workflow filename, and environment must all match this job), or add the NPM_TOKEN secret, then re-run this job."
+            exit 1
+          fi
+
       - name: Publish @thaodangspace/argos-core
         if: needs.resolve.outputs.publish_core == 'true'
         env:
@@ -266,10 +200,6 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          # Trusted publishing (OIDC) is the default: npm 11 exchanges the job's `id-token` for a
-          # short-lived credential, so no long-lived secret has to exist. Setting NODE_AUTH_TOKEN to
-          # an empty string is not the same as leaving it unset, so a missing secret must not export
-          # the variable at all.
           if [ -n "${NPM_TOKEN:-}" ]; then
             export NODE_AUTH_TOKEN="$NPM_TOKEN"
             echo "::notice::publishing with the NPM_TOKEN secret"
@@ -278,9 +208,6 @@ jobs:
           fi
           args=(--provenance)
           if [ "$DRY_RUN" = "true" ]; then
-            # `npm publish --dry-run` still preflights against the registry, so it fails with
-            # "cannot publish over the previously published versions" for a version that is already
-            # live, even without credentials. Report the rehearsal instead of failing the dispatch.
             if [ "$ALREADY_PUBLISHED" = "true" ]; then
               echo "::notice::dry run: @thaodangspace/argos-core@${VERSION} is already on npm; this publish would be a no-op"
               exit 0
@@ -304,12 +231,12 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          # Same auth rule as the core publish: a missing secret means OIDC trusted publishing.
           if [ -n "${NPM_TOKEN:-}" ]; then
             export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            echo "::notice::publishing with the NPM_TOKEN secret"
+          else
+            echo "::notice::no NPM_TOKEN secret; publishing with OIDC trusted publishing"
           fi
-          # The CLI pins core to this exact version, so core must be readable from npm: either this
-          # run just published it, or the resolve job found it live (the half-release repair path).
           args=(--provenance)
           if [ "$DRY_RUN" = "true" ]; then
             if [ "$ALREADY_PUBLISHED" = "true" ]; then
@@ -332,33 +259,12 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          for name in @thaodangspace/argos-core @thaodangspace/argos; do
-            found=false
-            # Registry propagation can lag, and --prefer-online keeps npm from answering from the
-            # packument cached earlier in this job. The window is 10 minutes because npm only made
-            # 0.1.3 readable 6 minutes after the publish, while this loop gave up at 3 and failed a
-            # release that had in fact shipped.
-            for attempt in $(seq 1 40); do
-              published=$(npm view "${name}@${VERSION}" version --prefer-online 2>/dev/null || true)
-              if [ "$published" = "$VERSION" ]; then
-                echo "::notice::${name}@${VERSION} is live on npm (attempt ${attempt})"
-                echo "- published: \`${name}@${VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
-                found=true
-                break
-              fi
-              sleep 15
-            done
-            if [ "$found" != "true" ]; then
-              echo "::error::${name}@${VERSION} is not readable from npm after publishing"
-              exit 1
-            fi
-          done
+          # Registry propagation can lag, and --prefer-online keeps npm from answering from the
+          # packument cached earlier in this job. The resolver retries each package for 10 minutes
+          # (40 x 15 s); a not-yet-readable version is never treated as a successful publish.
+          node scripts/release-resolve.mjs --verify-published
 
       - name: Create tag and GitHub release
-        # always(): a publish that succeeded while the registry read lagged must still get its tag,
-        # and a re-run over an already-published version repairs a missing release instead of
-        # skipping it. The resolve job sets `enabled` for exactly that case, so a repair run skips
-        # both publish steps and lands here after the same gates.
         if: always() && needs.resolve.outputs.dry_run != 'true' && needs.resolve.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -368,7 +274,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
 
-          # The asset can only come from the registry, so wait for its read side here too: a step
+          # The assets can only come from the registry, so wait for its read side here too: a step
           # that starts next to a fresh publish would otherwise attach nothing and skip the tag.
           readable() {
             for attempt in $(seq 1 20); do
@@ -381,13 +287,11 @@ jobs:
           }
 
           assets=()
-          for name in @thaodangspace/argos-core @thaodangspace/argos; do
+          for name in @thaodangspace/argos-sdk @thaodangspace/argos-core @thaodangspace/argos; do
             if ! readable "$name"; then
               echo "::notice::${name}@${VERSION} is not on npm; nothing to attach"
               continue
             fi
-            # Attach the tarball npm actually published, not a fresh repack, so the release asset
-            # provably matches the registry.
             npm pack "${name}@${VERSION}" --pack-destination dist > /dev/null
             tarball=$(ls -t dist/*.tgz | head -n 1)
             expected=$(npm view "${name}@${VERSION}" dist.integrity --prefer-online)
@@ -409,10 +313,10 @@ jobs:
             echo "::notice::release ${TAG} already exists; uploading the tarballs"
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            # A release tag means "this version is on npm". Publishing core and failing on the CLI
-            # must not mint a tag that claims a complete release; the repair run finishes it.
-            if [ "${#assets[@]}" -ne 2 ]; then
-              echo "::notice::only ${#assets[@]}/2 packages are on npm for ${TAG}; not creating the release yet"
+            # A release tag means the complete three-package release is on npm. Publishing SDK or
+            # core and failing on the next package must not mint a tag claiming a complete release.
+            if [ "${#assets[@]}" -ne 3 ]; then
+              echo "::notice::only ${#assets[@]}/3 packages are on npm for ${TAG}; not creating the release yet"
               exit 0
             fi
             target=$(git log -S"\"version\": \"${VERSION}\"" --format=%H -- package.json | tail -n 1)

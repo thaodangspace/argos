@@ -1,0 +1,99 @@
+/**
+ * Pinned `@thaodangspace/argos-sdk` declaration asset for the isolated Argos v2 validator.
+ *
+ * Mirrors the author-facing surface exported by packages/sdk/src/index.ts. The isolated compiler
+ * resolves only the request's synthetic `@thaodangspace/argos-sdk` package backed by this file;
+ * no project module, package graph, plugin or tsconfig is consulted.
+ */
+
+declare const SchemaType: unique symbol;
+
+export type StringSchemaDescriptor = { readonly kind: "string" };
+export type NumberSchemaDescriptor = { readonly kind: "number" };
+export type BooleanSchemaDescriptor = { readonly kind: "boolean" };
+export type ArraySchemaDescriptor = {
+  readonly kind: "array";
+  readonly item: SchemaDescriptor;
+  readonly max: number | null;
+};
+export type ObjectSchemaDescriptor = {
+  readonly kind: "object";
+  readonly shape: Readonly<Record<string, SchemaDescriptor>>;
+};
+export type SchemaDescriptor =
+  | StringSchemaDescriptor
+  | NumberSchemaDescriptor
+  | BooleanSchemaDescriptor
+  | ArraySchemaDescriptor
+  | ObjectSchemaDescriptor;
+
+export interface Schema<T> {
+  readonly descriptor: SchemaDescriptor;
+  readonly [SchemaType]?: T;
+}
+export interface ArraySchema<T> extends Schema<T[]> {
+  max(n: number): ArraySchema<T>;
+}
+export interface ObjectSchema<T> extends Schema<T> {}
+export type Infer<S> = S extends Schema<infer T> ? T : never;
+export interface SchemaFactory {
+  string(): Schema<string>;
+  number(): Schema<number>;
+  boolean(): Schema<boolean>;
+  array<T>(item: Schema<T>): ArraySchema<T>;
+  object<S extends Record<string, Schema<unknown>>>(
+    shape: S,
+  ): ObjectSchema<{ [K in keyof S]: Infer<S[K]> }>;
+}
+export declare const z: Readonly<SchemaFactory>;
+
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
+export type TerminalJson = JsonValue;
+export declare const SLEEP_UNIT: "ms";
+export type SleepMilliseconds = number;
+export interface WorkflowFailure {
+  readonly code: string;
+  readonly message: string;
+}
+export interface AgentOptions<O> {
+  readonly role: string;
+  readonly prompt: string;
+  readonly output: Schema<O>;
+}
+export interface ParallelOptions {
+  readonly concurrency?: number;
+}
+export interface GateOptions<C extends string> {
+  readonly question: string;
+  readonly choices: readonly C[];
+}
+export interface WorkflowContext {
+  agent<O>(options: AgentOptions<O>): Promise<O>;
+  parallel<T, R>(
+    items: readonly T[],
+    run: (item: T, index: number) => Promise<R> | R,
+    options?: ParallelOptions,
+  ): Promise<R[]>;
+  gate<C extends string>(options: GateOptions<C>): Promise<C>;
+  sleep(ms: SleepMilliseconds): Promise<void>;
+}
+export declare const AGGREGATE_FAILURE_CODE: "parallel_failed";
+export declare const FAILURE_MESSAGE_LIMIT = 500;
+export declare class WorkflowOperationError extends Error {
+  readonly code: string;
+  readonly failure: WorkflowFailure;
+  constructor(failure: WorkflowFailure);
+}
+export declare class WorkflowAggregateError extends WorkflowOperationError {
+  readonly errors: readonly WorkflowOperationError[];
+  readonly failures: readonly WorkflowFailure[];
+  constructor(errors: readonly WorkflowOperationError[]);
+}
+export interface WorkflowDefinition<I, R extends TerminalJson = TerminalJson> {
+  readonly input: Schema<I>;
+  readonly run: (ctx: WorkflowContext, input: I) => Promise<R>;
+}
+export declare function workflow<I, R extends TerminalJson>(
+  definition: WorkflowDefinition<I, R>,
+): WorkflowDefinition<I, R>;

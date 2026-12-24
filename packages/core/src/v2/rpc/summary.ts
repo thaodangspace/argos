@@ -1,0 +1,263 @@
+/**
+ * Bounded public projections of Argos v2 run state for `run.status`, `run.list` and `run.wait`.
+ *
+ * The full replay documents stay private to the daemon: these projections expose only realized
+ * operations, attempts, timing, executor targets, budget counters/limits, suspension reasons and
+ * explicit unresolved workers. Argument prompts/schemas, replay results and source bytes never
+ * appear here; only the explicit terminal `run.wait` result carries the terminal value.
+ */
+
+import type { RunStateEnvelope, RunStatus } from "../contracts.js";
+import { ArgosV2Error } from "../errors.js";
+import { validatePolicyLimits } from "../limits.js";
+import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
+import type {
+  GateSummary,
+  RunAttemptSummary,
+  RunBudgetSummary,
+  RunDetail,
+  RunSummary,
+  RunWaitResult,
+} from "./protocol.js";
+
+export interface RunSummarySource {
+  readonly runId: string;
+  readonly status: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly deadlineAt?: number | null;
+  readonly suspensionReason?: string | null;
+  readonly policy?: unknown;
+}
+
+const RUN_STATUSES: readonly RunStatus[] = [
+  "queued",
+  "running",
+  "waiting",
+  "suspended",
+  "completed",
+  "failed",
+  "cancelled",
+];
+
+export function normalizeRunStatus(value: unknown): RunStatus {
+  if (typeof value === "string" && (RUN_STATUSES as readonly string[]).includes(value)) {
+    return value as RunStatus;
+  }
+  throw new ArgosV2Error("invalid_run_state", "the stored run status is not a v2 status");
+}
+
+export function isTerminalRunStatus(status: RunStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function policyLimitsOf(source: RunSummarySource): Record<string, number> | undefined {
+  const policy = source.policy;
+  if (typeof policy !== "object" || policy === null || Array.isArray(policy)) return undefined;
+  const rawLimits = (policy as Record<string, unknown>)["limits"];
+  let limits;
+  try {
+    limits = validatePolicyLimits(rawLimits);
+  } catch {
+    return undefined;
+  }
+  const output: Record<string, number> = {};
+  for (const [key, value] of Object.entries(limits).sort(([left], [right]) =>
+    left.localeCompare(right),
+  )) {
+    output[key] = value;
+  }
+  return output;
+}
+
+function operationTiming(
+  history: V2HistoryDocumentValue,
+  operationKey: string,
+): { readonly startedAt: number | null; readonly updatedAt: number | null } {
+  const attempts = history.workerAttempts.filter((attempt) => attempt.operationKey === operationKey);
+  if (attempts.length === 0) return { startedAt: null, updatedAt: null };
+  let startedAt: number | null = null;
+  let updatedAt: number | null = null;
+  for (const attempt of attempts) {
+    startedAt = startedAt === null ? attempt.startedAt : Math.min(startedAt, attempt.startedAt);
+    updatedAt = updatedAt === null ? attempt.updatedAt : Math.max(updatedAt, attempt.updatedAt);
+  }
+  return { startedAt, updatedAt };
+}
+
+/** Lean list summary for one run; no operations, replay data or terminal value. */
+export function buildRunSummary(source: RunSummarySource, state?: RunStateEnvelope): RunSummary {
+  const status = state?.status ?? normalizeRunStatus(source.status);
+  const summary: RunSummary = {
+    runId: source.runId,
+    status,
+    createdAt: state?.createdAt ?? source.createdAt,
+    updatedAt: state?.updatedAt ?? source.updatedAt,
+    cursor: state?.cursor ?? 0,
+    suspensionReason:
+      state === undefined
+        ? (source.suspensionReason ?? null)
+        : (state.suspensionReason ?? null),
+  };
+  const deadlineAt = source.deadlineAt;
+  if (typeof deadlineAt === "number" || deadlineAt === null) {
+    summary.deadlineAt = deadlineAt;
+  }
+  return summary;
+}
+
+/** Bounded public projection of one durable gate document (question/choices only). */
+export function gateSummaryFromDocument(doc: GateDocumentValue): GateSummary {
+  const summary: GateSummary = {
+    runId: doc.runId,
+    gateId: doc.gateId,
+    operationKey: doc.operationKey,
+    branchPath: doc.branchPath,
+    ordinal: doc.ordinal,
+    question: doc.question,
+    choices: [...doc.choices],
+    status: doc.status,
+    createdAt: doc.createdAt,
+  };
+  if (doc.status === "decided" && doc.decision !== null && doc.decidedAt !== null) {
+    summary.decision = doc.decision;
+    summary.decidedAt = doc.decidedAt;
+    if (doc.comment !== null) summary.comment = doc.comment;
+    if (doc.decidedBy !== null) summary.decidedBy = doc.decidedBy;
+    if (doc.decidedVia !== null) summary.decidedVia = doc.decidedVia;
+  }
+  return summary;
+}
+
+/** Full bounded public status summary: operations, attempts, timing, targets, budgets, unresolved. */
+export function buildRunDetail(
+  source: RunSummarySource,
+  state: RunStateEnvelope | undefined,
+  history: V2HistoryDocumentValue | undefined,
+  gates?: readonly GateDocumentValue[],
+): RunDetail {
+  const summary = buildRunSummary(source, state);
+  const detail: RunDetail = {
+    runId: summary.runId,
+    status: summary.status,
+    createdAt: summary.createdAt,
+    updatedAt: summary.updatedAt,
+    cursor: summary.cursor ?? history?.cursor ?? 0,
+    suspensionReason: summary.suspensionReason ?? null,
+  };
+  const deadlineAt = source.deadlineAt ?? (history === undefined ? undefined : history.deadlineAt);
+  if (typeof deadlineAt === "number" || deadlineAt === null) detail.deadlineAt = deadlineAt;
+
+  const failure = state?.failure ?? (history?.status === "failed" ? history.failure : null);
+  if (failure !== null && failure !== undefined) detail.failure = failure;
+  if (gates !== undefined) detail.gates = gates.map(gateSummaryFromDocument);
+
+  if (history === undefined) return detail;
+
+  detail.operations = history.entries.map((entry) => ({
+    operationKey: entry.key,
+    branchPath: entry.branchPath,
+    ordinal: entry.ordinal,
+    kind: entry.kind,
+    status: entry.status,
+    attempt: entry.attempt,
+    attempts: entry.attempts,
+    executor: entry.executor,
+    target: entry.target,
+    launchIds: entry.launchIds.slice(-16),
+    failureCode: entry.failure === null ? null : entry.failure.code,
+    timing: operationTiming(history, entry.key),
+    ...(entry.kind === "parallel"
+      ? {
+          branchCount: entry.branchCount ?? 0,
+          concurrency: entry.concurrency ?? 0,
+        }
+      : {}),
+    ...(entry.kind === "gate" && entry.gateId !== null ? { gateId: entry.gateId } : {}),
+    ...(entry.kind === "sleep" && entry.wakeAt !== null ? { wakeAt: entry.wakeAt } : {}),
+  }));
+
+  detail.attempts = history.workerAttempts.map(
+    (attempt): RunAttemptSummary => ({
+      launchId: attempt.launchId,
+      operationKey: attempt.operationKey,
+      attempt: attempt.attempt,
+      executor: attempt.executor,
+      target: attempt.target,
+      role: attempt.role,
+      phase: attempt.phase,
+      crossed: attempt.crossed,
+      cleanup: attempt.cleanup,
+      cleanupReason: attempt.cleanupReason,
+      failureCode: attempt.failure === null ? null : attempt.failure.code,
+      timing: { startedAt: attempt.startedAt, updatedAt: attempt.updatedAt },
+      workerWriteMode: attempt.workerWriteMode as "read-only" | "isolated-worktree",
+    }),
+  );
+
+  detail.unresolvedWorkers = history.unresolvedWorkers.map((worker) => ({
+    launchId: worker.launchId,
+    operationKey: worker.operationKey,
+    attempt: worker.attempt,
+    executor: worker.executor,
+    target: worker.target,
+    name: worker.name,
+    reason: worker.reason,
+    at: worker.at,
+    handleAddress: worker.handle === null ? null : worker.handle.address,
+  }));
+
+  const limits = policyLimitsOf(source);
+  if (limits !== undefined) {
+    const budgets: RunBudgetSummary = {
+      reservations: {
+        operations: history.reservations.operations,
+        workers: history.reservations.workers,
+        attempts: history.reservations.attempts,
+        activeWorkers: history.reservations.activeWorkers,
+      },
+      limits,
+    };
+    detail.budgets = budgets;
+  }
+  return detail;
+}
+
+/** Explicit wait response: carries the terminal value/result only when that run is completed. */
+export function buildRunWaitResult(
+  state: RunStateEnvelope,
+  options: { readonly pendingGates?: readonly GateSummary[] } = {},
+): RunWaitResult {
+  const status = state.status;
+  const terminal = isTerminalRunStatus(status);
+  const base: RunWaitResult = {
+    runId: state.runId,
+    status,
+    terminal,
+    cursor: state.cursor,
+    createdAt: state.createdAt,
+    updatedAt: state.updatedAt,
+  };
+  if (options.pendingGates !== undefined) {
+    base.gates = options.pendingGates.filter((gate) => gate.status === "pending").map((gate) => ({
+      ...gate,
+      choices: [...gate.choices],
+    }));
+  }
+  if (status === "completed") {
+    if (state.result === null) {
+      throw new ArgosV2Error("invalid_run_state", "a completed run is missing its terminal value");
+    }
+    base.result = state.result.value;
+    return base;
+  }
+  if (status === "failed") {
+    if (state.failure === null) {
+      throw new ArgosV2Error("invalid_run_state", "a failed run is missing its failure");
+    }
+    base.failure = state.failure;
+    return base;
+  }
+  if (state.suspensionReason !== null) base.suspensionReason = state.suspensionReason;
+  return base;
+}

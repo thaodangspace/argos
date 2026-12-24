@@ -1,0 +1,547 @@
+# Argos v2 operator policy contract (`<v2-home>/policy.json`)
+
+2026-12-24 · Phase 4 feasibility contract plus Phase 7 production home/policy/admission and Phase 17 hc-only/retention hardening · **proposed apart from the approved defaults and operator decision B: approved execution uses the sampled 256 MiB workload-tree RSS monitor (not a hard cap; transient overshoot possible, no guaranteed polling latency); explicit hard-only requirements are refused**. **Scope change 2026-12-24:** `hc` is the only v2 backend; public operator policy accepts only `hc` and `hc/<template>` targets, while Paseo/Rex ports are deferred. The generic internal adapter registry and an explicit test-only executor seam remain for deterministic test doubles and mixed-access safety coverage only; they cannot be activated through `policy.json`, the CLI or the daemon.
+
+This document specifies the operator-owned configuration that authorizes projects, roles and
+executors for Argos v2. Phase 4 proves the validation and reload/revocation semantics with the
+probe implementation in `packages/core/test/e2e/v2/probes/limits.ts` and
+`packages/core/test/e2e/v2/limits-probe.test.ts`. Phase 7 now implements the production home
+namespace, strict policy/limits loader and atomic authorization/admission host described in the
+**Phase 7 production implementation** section below; it exposes no CLI, RPC, daemon or executor
+handler yet, and no policy or other state is read from v1 state. The Phase 4 probe remains the
+recorded feasibility evidence, and its round-by-round history is retained: Round 1 updated the probe evidence
+only: ownership locking is a native addon held in the owner process (no Python helper),
+`helperMemoryBytes` was sampled as total RSS across the workload tree (helper plus compiler
+child), `evalCpuMs` is installed as an OS `RLIMIT_CPU` around evaluation, and the 30 s compiler
+timeout is expired by a real synthetic fixture. Round 2 (pre-lock review) fixed the probe evidence
+only: the workload tree monitor refuses incomplete or unavailable accounting, distinguishes a
+verified exit from a missing observation, and fails closed on zero-process snapshots; role grants
+use own-key lookups so inherited `Object.prototype` names such as `constructor` are denied; client
+readiness uses one monotonic absolute 10 s deadline across connect, response and retries and
+refuses symlinked home tokens; evaluation has an independent 5 s whole-eval parent watchdog and the
+async-stall case is tested under normal CPU enforcement; the automated hc probe evidence remains
+explicitly metadata-hello-only (automated worker output is unverified; a separate manual bounded
+`terminal.read` check on an isolated core is recorded in `docs/v2-feasibility.md` and below) with
+`ARGOS_V2_REQUIRE_HC=1` as the required positive mode.
+
+Round 3 (operator decision A, **historical and superseded**): the operator initially chose a
+**hard 256 MiB total RSS ceiling across the entire workload tree** (compiler/evaluator plus
+descendants), with no sampling substitute and refusal before launch when unavailable. Safe bounded
+unprivileged observations on macOS 27.0.1 arm64 and Ubuntu 24.04.5 aarch64 (Orb `argos-v2`) found
+no proven unprivileged hard aggregate-RSS mechanism on either platform (see
+`docs/v2-feasibility.md` round 3), so that round recorded **NO-GO** with approved-policy preflight
+and launch refusing `hard_tree_rss_cap_unsupported` before executing any compiler or evaluator.
+That NO-GO is retained in the feasibility record as historical evidence, not the current decision.
+
+Round 4 (operator decision B, current): the operator superseded A and approved a **sampled 256 MiB
+total-RSS monitor across the compiler/evaluator and every descendant**, instead of a hard cap.
+Sampling is not a hard OS cap: transient overshoot above the threshold is possible and the probe
+does not promise a polling interval. Approved admission (`admitApprovedExecution`) validates the
+operator policy first, then requires the native tree sampler to build/load and sample a live
+process tree before launch; if accounting is unavailable it refuses with
+`resource_monitor_unavailable` and **zero launches**. Admitted compile/eval runs always execute
+under the policy-forced monitor (threshold `helperMemoryBytes`, configured probe interval 20 ms,
+OS 2 CPU s / 5 wall s eval and 30 s compilation controls); there is no unmonitored fallback and
+ordinary caller options cannot weaken the threshold, interval, CPU/wall or monitor selection.
+Observed aggregate excess kills the entire workload tree (`memory_limit_exceeded`), and incomplete,
+missing or zero-process accounting while active aborts the tree (`resource_monitor_unavailable`).
+An explicit hard-only requirement (`requireHardTreeRssCap`) is still refused before launch with
+`hard_tree_rss_cap_unsupported`. Phase 4 revised evidence passes on both tested hosts; no hard cap
+is claimed, no approval is invented here and the limits below remain proposals except the five
+approved defaults and the operator-approved decision-B sampled monitoring policy.
+
+## Location, ownership and authority
+
+- **One operator-owned file:** `<v2-home>/policy.json`, where `<v2-home>` is `ARGOS_V2_HOME` or the
+  default `~/.argos/v2/`. The loader takes only the v2 home path; it never accepts a project path,
+  submission field, environment variable or workflow value as authority.
+- **Private home:** the home must be an absolute NUL-free real directory (not a symlink), owned by
+  the current effective uid and with no group/other permission bits (`0700`). Violations fail closed
+  (`home_invalid`, `home_not_owned`, `home_permissions`).
+- **Private policy file:** the file must be a regular file (a symlink is refused, never followed),
+  owned by the current effective uid, with no group/other bits (`0600` or stricter), and at most
+  `64 KiB` (`POLICY_MAX_BYTES`). Violations fail closed (`policy_missing`, `policy_invalid`,
+  `policy_not_owned`, `policy_permissions`, `policy_too_large`).
+- **No project authority:** files such as `<project>/policy.json`, `<project>/.argos/policy.json`,
+  workflow source, input JSON and request options can never add roots, roles, targets, write access,
+  approvals or limits. A missing home policy denies everything (`policy_missing`), even when a
+  project-local file contains broad grants. Unknown top-level policy keys (including any
+  project-authority field) are `policy_invalid`.
+- **Strict versioned JSON:** the top-level object has exactly the six keys below; unknown or missing
+  keys fail `policy_invalid`. `version` is the integer `1`.
+
+```json
+{
+  "version": 1,
+  "allowedProjectRoots": ["/abs/real/project-root"],
+  "roles": {
+    "planner": { "executor": "hc", "target": "hc/claude-opus-high" },
+    "reviewer": { "executor": "hc", "target": "hc/claude-sonnet-medium" }
+  },
+  "workers": { "trust": "trusted", "write": "read-only" },
+  "approvals": { "mode": "voluntary" },
+  "limits": {
+    "maxOperations": 100,
+    "maxFanout": 12,
+    "maxConcurrentWorkersPerRun": 3,
+    "maxAttemptsPerCall": 2,
+    "runDeadlineMs": 86400000,
+    "maxWorkersPerHome": 6,
+    "maxSourceBytes": 262144,
+    "maxJsonValueBytes": 65536,
+    "maxFrameBytes": 1048576,
+    "maxResultBytes": 65536,
+    "maxReplayBytesPerRun": 16777216,
+    "schemaDepth": 16,
+    "schemaNodes": 256,
+    "schemaBytes": 16384,
+    "eventBytes": 8192,
+    "queuedEvents": 500,
+    "pendingGates": 16,
+    "helperMemoryBytes": 268435456,
+    "evalCpuMs": 2000,
+    "evalWallMs": 5000,
+    "compileMs": 30000,
+    "attemptMs": 1800000
+  }
+}
+```
+
+All `limits` keys are required; the values shown are the proposed Phase 4 ceilings (see
+`docs/v2-feasibility.md` for measurements, units and the terminal failure reserve). Only the
+approved defaults `maxOperations=100`, `maxFanout=12`, `maxConcurrentWorkersPerRun=3`,
+`maxAttemptsPerCall=2` and `runDeadlineMs=86400000` are already approved by the plan, plus the
+operator's round 4 decision B that `helperMemoryBytes` is the sampled total-RSS threshold across
+the compiler/evaluator and every descendant (not a hard cap).
+
+## Field semantics
+
+### `allowedProjectRoots` (real roots)
+
+- Non-empty array (at most 64) of absolute, NUL-free paths to existing directories.
+- Each entry is canonicalized with `realpath` when the policy loads; relative paths, missing paths,
+  files and duplicate canonical roots are `policy_invalid`. The canonical real paths are stored in
+  the frozen policy snapshot.
+- A caller's absolute cwd is canonicalized with `realpath` and admitted only when it equals or is a
+  descendant of one allowed root (path-component boundary, so `/a/b` does not allow `/a/b2`).
+  Missing/non-directory/relative cwds are `invalid_request`; a real path outside every root
+  (including a symlink inside a root pointing outside) is `project_not_allowed`.
+- There is no implicit cwd, repository or home-process default.
+
+### `roles` → executor and target
+
+- Object with 1–64 role names matching `^[a-z][a-z0-9_-]{0,63}$`; each value is a strict
+  `{ "executor", "target" }` pair.
+- **Public operator policy is hc-only (2026-12-24 scope change).** `executor` must be exactly
+  `"hc"`; `"paseo"`, `"rex"` and any other name are `policy_invalid`. `target` must be a canonical
+  `hc/<template>` where `<template>` matches `^[A-Za-z0-9][A-Za-z0-9._-]*$` (no nested slash,
+  dot-only or empty template), at most 200 characters total. Runtime worker target validation in
+  `adapters/registry.ts` repeats the same check (and canonical executor-prefix matching) before
+  any external I/O, so a forged executor/target is refused as well. Internal deterministic test
+  doubles may pass an explicit in-process `allowedExecutors` seam (`policy.ts`/`host.ts`), never
+  operator configuration; the production daemon always uses the hc-only default.
+- A role with no grant or an unknown role is denied `policy_denied`; no project or workflow default
+  can fill it in. Role resolution is an **own-key lookup** on a null-prototype map: inherited names
+  such as `constructor`, `toString`, `hasOwnProperty` and `__proto__` are denied unless explicitly
+  declared in `roles`. The effective `{executor, target}` is frozen per call before launch; a missing
+  adapter or incompatible runtime suspends the run rather than switching silently.
+- **Current policy overrides frozen grants:** at admission and again at every dispatch boundary the
+  current policy is loaded and compared with the frozen role/project/target. Removing a role,
+  changing its executor or target, or revoking a project root denies further dispatch with
+  `policy_denied` or `project_not_allowed`; a frozen snapshot can never widen current authority. A
+  later grant cannot broaden an already-frozen run.
+
+### `workers`: trust and write mode
+
+- `trust` is **`trusted` only**. `untrusted`/`isolated` requests are rejected
+  `worker_isolation_unsupported` because this release has no enforced worker isolation: worker
+  processes launched through an executor can hold the operator's local authority, and a Git worktree
+  only separates checkouts. Role names and post-run checks do not restrict that authority.
+- `write` is `read-only` or `isolated-worktree`; `shared` (or any other value) is rejected
+  `write_mode_unsupported`. `isolated-worktree` separates checkouts for trusted workers; it is not a
+  security sandbox and never turns an untrusted worker into a safe one. Shared writable checkouts
+  must be serialized or refused by later phases, not authorized by policy alone.
+
+### `approvals`: voluntary gates only
+
+- `mode` is **`voluntary` only**. `mandatory`/`required` is rejected
+  `mandatory_approval_unsupported`.
+- A shared local account and bearer token cannot prove human identity: the author or a worker using
+  the same token can decide a gate. A voluntary SDK gate is workflow logic, not a security control;
+  mandatory human approval requires separately controlled approval credentials (future work) or is
+  refused. Policy never grants the author or worker an approval capability.
+
+### `limits`: finite limits and narrowing
+
+- Every key in `limits` is required and must be a finite positive integer; missing keys, JSON
+  strings/null, `NaN`/`Infinity` (which JSON cannot carry as numbers) and non-integers are
+  `policy_invalid`.
+- Values above the approved/proposed ceiling are `limit_exceeds_ceiling`; the operator can reduce
+  limits, never increase them above the ceiling. There is no "unlimited" sentinel.
+- Program options may narrow the effective limits only; a request above the policy limit fails
+  `limit_broadening`, and an unknown limit key is `policy_invalid`.
+- Counted bytes/queues are bounded explicitly and oversized replay values are rejected, never
+  truncated. `maxReplayBytesPerRun` includes `TERMINAL_FAILURE_RESERVE_BYTES = 4096` (and the event
+  queue reserves one of its `queuedEvents` slots) so a terminal failure can always be recorded at
+  capacity. The reserve is not a grant for extra history.
+- Dollar caps are not enforceable unless an adapter reports usage; a required unsupported cost cap
+  (`options.requireCostCap: true`) is refused with `resource_limit_unavailable` before any artifact
+  document, task, receipt or external call rather than estimated. Usage/cost is absent for `hc`
+  steps (and would be absent for the deferred adapters).
+- `runDeadlineMs` is an absolute run deadline including gates and waits; waits never reset or extend
+  it. `attemptMs` bounds each attempt; `compileMs`, `evalCpuMs`, `evalWallMs`, `helperMemoryBytes`
+  bound the isolated helper. `maxWorkersPerHome` is shared by every run on the daemon.
+- **`helperMemoryBytes` is the operator-approved sampled total workload-tree RSS threshold (decision
+  B), not heap and not a hard cap.** The approved contract monitors the helper/evaluator and its
+  compiler/evaluator descendants as one tree with the compiled native addon (configured probe
+  interval 20 ms) and kills the entire tree when an observation exceeds the 256 MiB threshold.
+  Sampling is not a hard OS cap: transient overshoot above the threshold is possible (measured
+  over-cap tree peaks were ~311–435 MiB on macOS and ~300–414 MiB on Orb before the kill), and the
+  probe does not promise that every sample interval occurs or a bounded detection latency. Measured
+  under-cap peaks stay below 256 MiB; real external-memory evaluation and a 200 MiB synthetic
+  compiler child cross it while each process alone stays under it. Before launch, approved
+  admission runs a monitor preflight that must build/load the sampler and sample a live process
+  tree; unavailable accounting refuses `resource_monitor_unavailable` with zero launches. While the
+  workload is active, the monitor refuses incomplete or missing accounting rather than treating
+  observations as zero usage: Linux unreadable/malformed `/proc` workload accounting, macOS failed
+  `PROC_PIDTASKINFO` for a selected tree process, a missing root while active (`root_not_found`),
+  and a zero-process snapshot while the root is active all fail closed with
+  `resource_monitor_unavailable` and kill the tree; a verified root exit stops sampling without a
+  false failure. If the native addon cannot be built, loaded or sampled, execution fails closed.
+  Historic round 3 decision A (hard 256 MiB aggregate ceiling; NO-GO because no unprivileged kernel
+  hard aggregate mechanism was proven on macOS or Ubuntu Orb) is retained in
+  `docs/v2-feasibility.md` as superseded history. An explicit hard-only requirement is still
+  refused `hard_tree_rss_cap_unsupported` before any launch. Ordinary caller options cannot disable,
+  widen or replace the policy monitor, threshold, sampling interval, CPU/wall controls or heap;
+  only E2E probe `testOnly` fault-injection hooks exist in the Phase 4 probe and are not production
+  policy.
+- **`evalCpuMs` is OS-enforced for each evaluation.** The launcher installs an OS CPU limit before
+  the helper executes; observed semantics differ by OS: on macOS the eval launcher uses `/bin/sh`
+  `ulimit -t 2` and a CPU-bound evaluation terminated at ~2.0 s by `SIGXCPU`; on Linux the Python
+  seccomp wrapper sets `RLIMIT_CPU` to 2 s soft / 3 s hard and the bash `unshare` parent reported
+  shell exit 152 (`128 + SIGXCPU`) at ~2.0 s, while the standalone primitive with soft = hard = 2 s
+  saw `SIGKILL` (9) at ~2.0 s (macOS primitive saw `SIGXCPU`/24 at ~2.0 s). The independent **5 s
+  whole-eval parent watchdog** (`EVAL_PARENT_WATCHDOG_MS`) bounds the entire evaluation from spawn
+  to close even when a test passes a larger override; the helper's 5 s VM timeout is an additional
+  inner control. The Phase 1 helper busy-polls while an async workflow is pending, so a
+  normally-enforced async-stall evaluation hits the 2 s CPU limit first (~4.4 s wall on macOS,
+  ~2.4 s wall on Linux), before the 5 s parent watchdog; the probe no longer relies on a CPU-disabled
+  control to claim a wall result. The honest caveats are recorded in `docs/v2-feasibility.md`.
+- **`compileMs` expiry is empirical.** The helper's 30 s compiler timeout is exercised by a
+  deterministic benign synthetic compiler fixture; it returns `compilation_timeout` at ~30 s, the
+  test observes the compiler grandchild process exists before cleanup, and the launcher kills the
+  whole child tree (marker process scan confirms it is gone afterwards).
+
+### Reload, revocation and failure behavior
+
+- Every admission and every dispatch boundary re-reads the file (no cache that survives a policy
+  edit). The probe validates the current file on each `checkCurrentGrant`/load; production must do
+  the same at the commit boundaries.
+- **Revocation is immediate:** removing a role, changing its executor/target, removing an allowed
+  project root, or changing a limit takes effect on the next check even for a run that admitted
+  under the old policy. Revocation does not rewrite existing run history; it denies new dispatch.
+- **Invalid configuration fails closed:** a missing file is `policy_missing`; malformed JSON, a
+  symlink, an unknown/missing field, a bad target or an invalid limit is `policy_invalid` (or the
+  specific code above). An invalid edit after a previous valid policy never falls back to the stale
+  snapshot or cached policy. Restoring a valid policy allows later checks to proceed against the
+  original frozen artifact and current grants; no new artifact is compiled implicitly.
+- The run keeps the validated policy snapshot (project identity, role mapping, limits) as frozen
+  provenance; current rechecks are authoritative. Policy values are not read from submitted source,
+  input or project configuration.
+
+## Stable refusal codes (probe contract and Phase 7 production)
+
+| Code | When |
+|---|---|
+| `policy_missing` | no `<v2-home>/policy.json` |
+| `policy_invalid` | malformed JSON, wrong version, unknown/missing key, bad roots/role/target/limits, symlink file |
+| `policy_not_owned` / `policy_permissions` | wrong file owner / group-other access on policy file |
+| `policy_too_large` | policy file exceeds `64 KiB` |
+| `home_invalid` / `home_not_owned` / `home_permissions` | bad v2 home path/owner/mode, canonical resolved v1 exclusion, missing/malformed/mismatched v2 storage identity marker, symlinked or hardlinked storage |
+| `project_not_allowed` | real cwd not equal to/inside any allowed real root |
+| `policy_denied` | missing role grant, or frozen grant no longer matches current policy |
+| `mandatory_approval_unsupported` | policy requires mandatory human approval |
+| `worker_isolation_unsupported` | policy requests untrusted/isolated workers without enforced isolation |
+| `write_mode_unsupported` | policy requests a write mode outside read-only / isolated-worktree |
+| `limit_exceeds_ceiling` | policy limit above the approved/proposed ceiling |
+| `limit_broadening` | program options try to exceed the policy limit |
+| `hard_tree_rss_cap_unsupported` | an explicit hard-only requirement (`requireHardTreeRssCap`) cannot be met because no proven unprivileged kernel hard aggregate-RSS mechanism exists; refused before any launch, no sampling substitute |
+| `resource_monitor_unavailable` | workload-tree RSS accounting unavailable before launch (refused with zero launches) or incomplete/missing/zero-process accounting while active (aborts the tree) |
+| `memory_limit_exceeded` | observed aggregate workload-tree RSS exceeded the sampled threshold; kills the entire workload tree |
+| `invalid_request` | relative/non-directory cwd, invalid request id/source text, non-finite input, schema-invalid input or malformed admission options |
+| `request_conflict` | same home-scoped request id already admitted with a different canonical submitted payload (source bytes, real project, input or options) |
+| `resource_limit_unavailable` | a required unsupported cost cap (`options.requireCostCap: true`) cannot be enforced without usage reporting, or (probe) the OS CPU limit could not be installed |
+| `source_too_large` / `json_too_large` / `artifact_too_large` / `schema_limit` | submitted source, canonical input, compiled artifact or input schema exceeds the current operator-policy byte/depth/node cap |
+| `event_too_large` / `event_queue_limit` | initial admission event exceeds `eventBytes`, or `queuedEvents` leaves no slot for the event plus the terminal failure reserve |
+| `lock_unavailable` | a closed admission host refuses further work |
+| `run_unknown` | a dispatch recheck named an unknown run |
+
+## Phase 7 production implementation (2026-12-24)
+
+Phase 7 implements the operator home, policy and atomic admission contract without exposing a CLI,
+RPC route, daemon or workflow handler. Files: `packages/core/src/v2/{home,policy,limits}.ts` and
+`packages/core/src/v2/durable/{host,documents,admission,artifacts,receipts}.ts`; tests:
+`packages/core/test/v2/{policy,admission}.test.ts` (process-free, deterministic artifact provider)
+and `packages/core/test/e2e/v2/admission.test.ts` (real isolated compiler, temp homes).
+
+### Private home and identity
+
+- `ARGOS_V2_HOME`, else `~/.argos/v2/`. `openV2Home`/`verifyV2Home` validate an absolute, NUL-free,
+  normalized path (no `.`/`..`/duplicate components), create only the v2 child at `0700` and never
+  chmod the parent v1 directory. An existing home is verified (real directory not symlink, owner uid,
+  mode `0700`) and never repaired. `home_invalid`/`home_not_owned`/`home_permissions` fail closed.
+- A v1 directory supplied as the override is refused before creation or storage: both the candidate
+  path and the v1 (`ARGOS_HOME` or `~/.argos`) paths are canonicalized through existing components
+  (resolving platform symlinks such as macOS `/var` and rejecting dangling or non-directory
+  components), then compared by resolved path. Equality, an ancestor of either, or a non-dedicated
+  descendant of either is `home_invalid`; only the conventional private `<v1>/v2` child is allowed.
+  A candidate home containing `token`/`serve.pid` is also `home_invalid`. No v1 database, token,
+  lock, schedule or pending task is opened, migrated, repaired or deleted.
+- `V2HomeIdentity` binds the canonical real path, uid, device and inode into a SHA-256 home
+  identity (no secret is persisted).
+- SQLite lives at `<v2-home>/argos.sqlite` beside the `0600` positive v2 storage identity marker
+  `<v2-home>/argos-v2-identity.json` (`{version:1, identity:<homeIdentity>}`). Before opening an existing
+  database, database/`-wal`/`-shm` and the marker are checked for regular-file shape, single link,
+  ownership and marker permissions; a symlink, hardlink (`nlink > 1`) or foreign-owned file is
+  refused (`home_invalid`/`home_not_owned`/`home_permissions`). An existing database or side file
+  without a valid marker bound to this exact home incarnation is refused untouched (`home_invalid`) —
+  including database-only v1 state with no `token` or `serve.pid`. A brand-new home writes its
+  marker before SQLite creates storage. Existing side files are restricted to `0600` and verified
+  after opening/committing; refusal before open never chmods or reads v1 storage.
+- Every `loadV2Policy` revalidates a cached `V2HomeIdentity` with `verifyV2Home`: a replaced home
+  incarnation (identity/dev/ino mismatch), symlink replacement, ownership change or permission
+  change fails closed instead of trusting the cached object.
+
+### Production policy and limits
+
+- `loadV2Policy`/`validateV2Policy` enforce the strict six-key version-1 object, stable refusal
+  codes, 64 KiB policy cap, `0600` (or stricter, no group/other bits) regular non-symlink
+  file owned by the operator, canonicalized real roots, 1–64 own-key role grants, executor-prefixed
+  targets, trusted-only workers, read-only/isolated-worktree writes, voluntary approvals and every
+  finite positive limit at or below its ceiling. Project-local policy files are never authority.
+  Roles use a null-prototype map, so inherited names are denied unless explicitly declared.
+- `recheckCurrentGrant` reloads the file on every call; revocation, target changes, missing roles or
+  an invalid policy edit fail closed, and restoring a valid file resumes checks against the frozen
+  run. It requires the exact frozen canonical project (never following a redirect, even into another
+  allowed root) and intersects the frozen/current worker write mode, returning `workerWriteMode`;
+  an omitted frozen write mode defaults to the narrower `read-only`. `createPolicySnapshot` freezes
+  normalized roots, roles, workers, approvals and effective limits as plain JSON provenance.
+- `validatePolicyLimits`, `narrowLimits` (narrow only; `limit_broadening` above a policy value) and
+  `tightenLimits` (dispatch rechecks take the minimum of frozen and current values) bound all limit
+  handling. A submitted unknown limit key is refused with a bounded generic `policy_invalid`
+  diagnostic that never echoes the arbitrary key. `enforceSchemaLimits` checks the policy's schema
+  depth/node/byte caps in addition to the wire-contract ceilings. `assertCostCapSupported` refuses
+  `requireCostCap: true` with `resource_limit_unavailable`.
+
+### Authentication, request digest and receipts
+
+- `V2Host.open` requires an explicit `authenticate(request)` gate (plus optional injected storage,
+  artifact provider and clock for tests). Authentication is called **before** policy loading,
+  prior-receipt lookup or any durable read/write, and again at the start of the creation commit
+  after the asynchronous compile; failure is `unauthorized` with no counts changed and no prior
+  receipt returned.
+- Each admission reloads the current policy and authorizes the real canonical cwd against its
+  roots (`project_not_allowed`/`invalid_request`). Submitted options are strict
+  (`limits` to narrow only, `requireCostCap` boolean); any other key, including role/root grants, is
+  `invalid_request`. The submitted payload digest is computed over canonical input/options validated
+  only against the absolute protocol ceilings (`V2_POLICY_LIMIT_CEILINGS`: source bytes, JSON value
+  bytes, known limit keys and values at or below their contract ceilings, finite JSON), separately
+  from the current policy's narrower limits.
+- The home-scoped request digest is canonical JSON SHA-256 over `home` (home identity), `source`
+  (SHA-256 of the exact submitted UTF-8 bytes, BOM preserved), `project` (canonical real cwd), `input`
+  (canonical submitted JSON input) and `options` (canonical normalized submitted options). It excludes
+  compiler output, SDK/compiler/runtime versions and the current policy snapshot.
+- Receipts are keyed by `<homeIdentity>:<requestId>`, store the digest and run/task/artifact ids,
+  and are retained for the run lifetime (no TTL or retirement in Phase 7). After authentication and
+  current project authorization, the same canonical payload returns the original `{runId, status}`
+  without recompiling or applying new-admission policy limits — even when current policy limits were
+  later tightened below the submitted source/input/options — while absolute protocol caps remain
+  enforced. A different digest at the same request id is `request_conflict` before artifact
+  creation. The receipt document is re-read and compared again inside the creation commit.
+- Current policy limits, `requireCostCap`, and source/input byte caps for a **new** admission are
+  resolved separately after the prior-receipt check (`narrowLimits` above current policy is
+  `limit_broadening`, bytes above current policy are `source_too_large`/`json_too_large`).
+
+### Atomic admission commit and barrier
+
+- A new request validates the isolated artifact (the real supervisor/helper by default; a
+  deterministic provider may be injected for process-free unit tests), verifies its source matches
+  the submitted bytes exactly (BOM included), validates the parsed input against the artifact's
+  restricted input schema (all shape keys required, unexpected properties/array overflow refused
+  with field paths only), and checks the current policy's source/compiled/schema/event limits. No
+  submitted value is echoed in errors and nothing is logged.
+- After the asynchronous artifact compile and before any durable write, the creation commit
+  reauthenticates, reloads and revalidates the current policy, requires the same canonical project
+  identity, recomputes current new-admission limits and role grants for the frozen snapshot, and
+  revalidates the artifact/input/event against them. A revoked project root, invalid or missing
+  policy, changed project identity or tighter restriction that denies the request creates nothing
+  (zero tasks, artifacts, receipts, events or index entries), including after a deferred provider
+  resumes.
+- One pi-durable commit writes the transactional artifact document keyed by the canonical artifact
+  digest (validated and verified if already present), the root task (`argos.v2.root`), the run
+  document (frozen input/options/project/versions/policy snapshot/role mapping/limits), the initial
+  event document (`run_admitted`, cursor 1), the singleton run-index entry and the request receipt.
+  Any failure -- including a storage rejection after the artifact write -- rolls back the complete
+  transaction; `V2Host` returns `{runId, status: "queued"}` only after the commit resolves.
+- The root task has no workflow handler in Phase 7. Its `hold` phase parks on an internal durable
+  signal (`argos.v2.root.hold`) and the host never calls `resume()`, so it cannot complete
+  successfully, launch an executor or expose a dummy success; the pending/sleeping barrier and
+  frozen documents survive reopen.
+- `V2Host.recheckDispatch(runId, role)` is the pre-dispatch restriction hook: the role must exist
+  in the frozen snapshot mapping (a later policy grant cannot broaden the run), the current policy
+  must still allow the exact frozen canonical project root (a redirected path is refused even when
+  the redirect points at another allowed project), and must keep the exact executor/target. Effective
+  limits are the per-key minimum of frozen and current limits and `workerWriteMode` is the
+  intersection of the frozen and current worker write mode (`read-only` if either is `read-only`,
+  else `isolated-worktree`), so a policy edit never widens a frozen run. Invalid policy edits fail
+  closed.
+
+## Security and privacy notes
+
+- The policy file contains roles, targets, roots and limits; it contains no credentials, prompts or
+  run data. It is read `0600` from a `0700` home and its content is never logged by default.
+- Policy loading is independent of the daemon startup cwd; only the operator-owned v2 home supplies
+  authority. A project cannot grant itself a role, target, write mode, approval bypass or limit.
+- Mandatory approval, untrusted workers, shared writes and unsupported cost caps are refused before
+  any task, worktree or external call.
+- The Phase 4 probe uses only synthetic roots/targets and temp homes; no real project, executor,
+  credential or v1 state is opened. Ownership uses the E2E-only native addon compiled from
+  `packages/core/test/e2e/v2/probes/native.c`; no Python helper holds the lock, and the addon is not
+  part of any production dependency or package graph. The client readiness handshake uses one
+  monotonic absolute deadline across connect, response and retries (no floor overshoot, recheck
+  before accepting a crossed response), and both owner and client refuse a symlinked home token
+  (`token_invalid`, never followed or replaced). The round 4 approved-policy admission path is
+  test-only: it validates the operator policy before any monitor preflight, requires available
+  sampled workload-tree accounting before launch, executes under the policy-forced monitor, and
+  fails closed on unavailable or incomplete accounting; ordinary caller options cannot weaken the
+  threshold, interval, CPU/wall controls or monitor selection. Its zero-launch assertions use an
+  independent sentinel launch primitive that would create a marker file if ever executed, plus
+  synthetic compiler markers; no marker/process appears on refusal. Explicit hard-only refusal
+  (`hard_tree_rss_cap_unsupported`) is retained and tested; the historical round 3 decision-A
+  NO-GO remains recorded as superseded, not claimed as current. No hard cap is claimed for the
+  sampled monitor.
+- **Automated hc probe evidence is metadata-only and is distinct from terminal/worker output; a
+  separate manual terminal smoke is recorded in `docs/v2-feasibility.md`.** The read-only hc probe
+  calls only `hello`, `server.status`, `templates.list` and one 64-byte-capped raw metadata hello
+  line; `metadataHello.boundedLineRejected` proves bounded parsing of a **metadata hello response
+  only**. That automated probe's `workerOutput` is explicitly `{ exercised: false, bounded: null }`,
+  it creates/reads no terminal, and it launches no worker or agent (`launchedWorkers: 0`).
+  `clientDefaultMaxLineBytes` is the client-configured cap, not a server worker-output guarantee,
+  and the metadata 64-byte proof must not be cited as worker-output boundedness. Optional mode
+  reports a missing prerequisite honestly; the explicitly required positive mode
+  (`ARGOS_V2_REQUIRE_HC=1`) fails when the verified branch is missing. The Linux Orb VM ran the
+  required positive check against an isolated hc 0.1.23 core started for the run with the
+  `HC_SESSION=argos-v2-phase4` start/stop trap (no host hc change) and the macOS host ran it against
+  the existing read-only 0.1.23 core; neither launched a worker.
+- **Separate manual hc terminal check (2026-12-23, outside the repo script
+  `/tmp/argos-phase4-hc-smoke.sh`).** On both hosts, a fresh isolated temp HOME/XDG root with
+  inherited `HC_*` cleared and a unique session/socket was verified before any terminal was
+  touched; against operator-provisioned hc 0.1.23 it confirmed protocol generation 1, version
+  0.1.23, fresh core identity/status (`live=0`/`finished=0`) and bounded `terminal.read` using only
+  two controlled benign fixed `/bin/sh -c` print fixtures (a 3-line positive control; a 2000-line
+  truncation control). Measured identical semantics on both hosts: default screen 200×120 lines;
+  `lines=0` returns 120 screen lines (`complete:true` for the requested window, not full output);
+  `lines=1..1000` returns `120+lines` lines (`how:"history"`) with retained history capped at 1000
+  above the screen (max 1,120 lines; `lines=1001`/`100000` return the same 1,120 lines with
+  `complete:false`); invalid `lines=-1`/`1.5` yield JSON-RPC `-32602` `invalid_params`, and an
+  unknown terminal yields `-32000` `not_found`. Largest observed read text was 39,199 chars, below
+  the production client's configured 8 MiB `DEFAULT_MAX_LINE_BYTES` (not crossed; `lines` bounds
+  lines, not per-line bytes). Only the two created terminals were removed, the isolated core was
+  stopped and its temp root removed on every exit path, and no external agent, uncontrolled worker,
+  regular host hc config/state/session, network, privilege, or installation was touched. This does
+  not prove Phase 10/11 real hc worker/agent structured-output behavior; the automated metadata-only
+  evidence above (and its `workerOutput={exercised:false,bounded:null}`) is retained as distinct.
+
+
+## Phase 17 production hardening (2026-12-24)
+
+Phase 17 enforces the approved hc-only scope and completes privacy, retention, defensive
+validation and recovery evidence. Files in scope: `packages/core/src/v2/{policy,limits}.ts`,
+`packages/core/src/v2/adapters/registry.ts`,
+`packages/core/src/v2/durable/{host,worker,artifacts,budgets,receipts}.ts`,
+`packages/core/src/v2/rpc/{summary,stream}.ts`,
+`packages/core/src/v2/platform/{socket,helper}.ts`,
+`packages/core/src/v2/platform/isolation.ts`, `packages/core/src/v2/durable/root.ts`,
+`packages/core/src/v2/daemon/owner.ts`, tests `packages/core/test/v2/privacy.test.ts`,
+`packages/core/test/e2e/v2/{security,recovery}.test.ts`, and docs
+`docs/{argos-v2,v2-policy,v2-security}.md`.
+
+### hc-only operator configuration and runtime selection
+
+- `V2_PUBLIC_POLICY_EXECUTORS = ["hc"]` and `V2_PUBLIC_WORKER_EXECUTORS = ["hc"]`.
+  `validateV2Policy` and `loadV2Policy` validate every role executor against the public hc-only
+  set and require a canonical `hc/<template>` target; Paseo/Rex grants, mismatched prefixes,
+  nested/unsafe templates and unknown executor names fail `policy_invalid`. Frozen grants and
+  `recheckCurrentGrant` reject non-hc executors (`policy_denied`) even if a hand-edited snapshot
+  names them.
+- Runtime `validateWorkerTarget`/`freezeWorkerAttemptIdentity`/`assertWorkerAdapterCapabilities`
+  enforce the same executor-prefix/canonical-template rule before any external I/O, including at
+  dispatch, worker attempt recheck, identity freeze and capability check. `adapterTargetExecutor`
+  resolves only public permitted prefixes by default. Own-key registry lookup still never selects
+  inherited prototype names.
+- **Generic internal test seam retained:** `V2HostOptions.internalTestPolicyExecutors` (plus an
+  explicit `allowedExecutors` option on the policy/registry helpers) lets deterministic in-process
+  test doubles use extra executor ids for existing lifecycle/mixed-access safety coverage. The
+  CLI, daemon owner, default host open and operator policy never set this seam; it is not read
+  from any file or environment variable.
+
+### Privacy, bounds and refusal behavior
+
+- Sentinel values in source, input, prompt, result and transport configuration are absent from
+  default CLI output, public `run.status`/`run.list` projections, watch events, error paths,
+  daemon metadata, token file, policy file, identity marker and fake launch ledger; the complete
+  private replay values remain only in the `0600` SQLite store (`0700` home). The explicit
+  terminal `run.wait` result carries the terminal value by contract. Transport/credential
+  environment variables outside the hc routing allowlist are stripped from the detached daemon
+  spawn specification and are never persisted.
+- Every adopted limit is validated at, below and above its ceiling (policy validation,
+  `narrowLimits`, `tightenLimits`) and enforced at exact boundaries: `maxSourceBytes`,
+  `maxJsonValueBytes`, `maxFrameBytes`, `maxResultBytes`, `maxReplayBytesPerRun`,
+  `schemaDepth`/`schemaNodes`/`schemaBytes`, `eventBytes`, `queuedEvents`, `pendingGates`,
+  `attemptMs`/`runDeadlineMs`, `evalCpuMs`/`evalWallMs`/`compileMs` and the sampled
+  `helperMemoryBytes` monitor. `TERMINAL_FAILURE_RESERVE_BYTES` (4,096) and
+  `TERMINAL_FAILURE_RESERVE_EVENTS` (1) are reserved before dispatch so a terminal failure can
+  always be recorded; oversized values are rejected rather than truncated.
+- Operator event retention is bounded independently (`queuedEvents` minus the terminal reserve
+  for ordinary events); complete history remains authoritative so a long-lived run replays and
+  completes after old events expire (`cursor_expired` requires a fresh snapshot). No automatic
+  run deletion or v1 purge path exists; complete run data and receipts survive reopen.
+- Defensive validation covers forged role/target/attempt fields, wrong invocation/run identities,
+  revoked grants, malformed IPC frames, stale/expired event cursors and cancellation fencing.
+  `argos.step` remains fenced against cancellation; the isolated replay helper now receives the
+  root task's cancellation signal and kills its confined process group on cancellation, and late
+  evaluator/worker results cannot change a terminal run.
+- The daemon verifies the existing v2 storage identity marker under the exclusive home lock
+  before inspecting, replacing or cleaning any home entry; a refused foreign/markerless database
+  leaves matching files, metadata and sockets untouched. It does not scavenge staging files or
+  temporary sockets by filename pattern: only transient helper work directories and the native
+  addon temp directory are removed by their owning process (a failed native removal retains the
+  path for exit retry), and an owning process removes its own token/metadata staging file on its
+  own failure path. Unrecognized files, symlinks, stale staging names and sockets are preserved
+  for explicit offline deletion.
+
+### Retention and explicit offline deletion
+
+Retain complete run data (frozen artifact source/compiled bytes/input schema, run/input/options,
+history including prompts/results/digests/failed attempts/unresolved workers, gate documents and
+receipts, bounded events, index) and receipts for the run lifetime. No TTL, purge command, `rm`
+route or automatic cleanup is added for v2 runs in this phase; deleting a stopped verified v2
+home is documented in `docs/v2-security.md` and is an explicit operator action. Backups,
+filesystem snapshots and copy-on-write storage may retain deleted copies outside Argos' control;
+unresolved remote `hc` workers must be reconciled while an owner can still answer, before the
+final stop and fresh passive owner/lock verification immediately before deletion (see
+`docs/v2-security.md`). No auto-starting command runs after that final stop. v1 state is never
+read, changed or deleted by v2.
+
+### Verification record
+
+`npx vitest run --project core packages/core/test/v2/privacy.test.ts` and
+`npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/security.test.ts
+packages/core/test/e2e/v2/recovery.test.ts` pass on macOS 27.0.1 arm64, Node v26.12.1 (see
+`docs/v2-security.md` for the evidence matrix). The §9 hc kill matrix is repeated with an
+independent launch ledger: kill after intent (0 launches, then exactly 2), after remote creation
+before reply (1 recorded launch adopted, exactly 2 total, no duplicate creation) and after first
+settlement (stored result replayed with no relaunch, exactly 2 total). Edited source, missing
+runtime, restored runtime, revoked role and unavailable executor across reopen keep the original
+frozen artifact and refuse resume until prerequisites are restored; suspension never bypasses a
+mismatch.

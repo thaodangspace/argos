@@ -3,17 +3,16 @@
  * The release switch: one command moves every manifest to the next version, so "merge into main"
  * can mean "publish" (see .github/workflows/release.yml).
  *
- *   node scripts/bump-version.mjs 0.2.0
- *   node scripts/bump-version.mjs v0.2.0
+ *   node scripts/bump-version.mjs 2.0.0
+ *   node scripts/bump-version.mjs v2.0.0
  *   node scripts/bump-version.mjs minor          # patch | minor | major, from the root version
- *   npm run version:bump -- patch
+ *   npm run version:bump -- minor
  *
- * Two things make this more than an `npm version`: the repository is a lockstep workspace (root,
- * two published packages, one private one) and every internal pin of `@thaodangspace/argos-core`
- * (CLI, web) must name exactly the version being released. The lockfile embeds the same
- * versions, so the bump ends with `npm install --package-lock-only` unless `--no-lock` is passed;
- * skipping it leaves `npm ci` failing on a fresh checkout, which is what the release workflow runs
- * first.
+ * The repository is a lockstep workspace (root, published SDK, published core, published CLI) and
+ * every internal pin (`@thaodangspace/argos-sdk` and `@thaodangspace/argos-core`) must name
+ * exactly the version being released. The lockfile embeds the same versions, so the bump ends
+ * with `npm install --package-lock-only` unless `--no-lock` is passed; skipping it leaves `npm ci`
+ * failing on a fresh checkout, which is what the release workflow runs first.
  *
  * `--dry-run` prints the same lines and writes nothing (the CLI publish test runs it that way).
  */
@@ -25,16 +24,16 @@ import { fileURLToPath } from "node:url";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
-/** Every manifest that carries the lockstep version. */
+/** Every manifest that carries the lockstep version, in publish/dependency order. */
 const MANIFESTS = [
   "package.json",
+  "packages/sdk/package.json",
   "packages/core/package.json",
   "packages/cli/package.json",
-  "packages/web/package.json",
 ];
 
-/** The one internal dependency that is pinned to the exact released version. */
-const CORE = "@thaodangspace/argos-core";
+/** Internal dependencies that are pinned to the exact released version. */
+const INTERNAL = ["@thaodangspace/argos-sdk", "@thaodangspace/argos-core"];
 
 const SEMVER = /^\d+\.\d+\.\d+$/;
 
@@ -59,7 +58,7 @@ const dryRun = flags.has("--dry-run");
 const syncLockfile = !flags.has("--no-lock") && !dryRun;
 const requested = args.find((argument) => !argument.startsWith("--"));
 
-if (requested === undefined) fail("missing version (e.g. 0.2.0, v0.2.0, patch)");
+if (requested === undefined) fail("missing version (e.g. 2.0.0, v2.0.0, patch)");
 
 const readManifest = (file) => JSON.parse(readFileSync(join(root, file), "utf8"));
 const current = readManifest("package.json").version;
@@ -94,11 +93,16 @@ for (const file of MANIFESTS) {
 
 for (const file of MANIFESTS) {
   const manifest = writes.get(file) ?? readManifest(file);
-  const declared = manifest.dependencies?.[CORE];
-  if (declared === undefined || declared === next) continue;
-  manifest.dependencies[CORE] = next;
-  writes.set(file, manifest);
-  lines.push(`version:bump: ${file} ${CORE} ${declared} -> ${next}\n`);
+  let changed = false;
+  for (const dependency of INTERNAL) {
+    const declared = manifest.dependencies?.[dependency];
+    if (declared === undefined || declared === next) continue;
+    if (!manifest.dependencies) manifest.dependencies = {};
+    manifest.dependencies[dependency] = next;
+    changed = true;
+    lines.push(`version:bump: ${file} ${dependency} ${declared} -> ${next}\n`);
+  }
+  if (changed) writes.set(file, manifest);
 }
 
 if (writes.size === 0) {

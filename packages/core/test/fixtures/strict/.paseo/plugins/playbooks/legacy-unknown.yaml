@@ -1,5 +1,0 @@
-title: Legacy unknown
-steps:
-  - id: work
-    prompt: Work
-    continue_on_error: true

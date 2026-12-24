@@ -1,426 +1,188 @@
-# Argos
+# Argos v2
 
-Argos runs YAML playbooks for coding agents. Define a workflow in
-`.argos/playbooks/*.yaml` and Argos determines which steps are ready, runs independent
-steps in parallel, and pauses for human decisions. Agents do the work inside each step.
-The server checkpoints progress in SQLite and resumes interrupted runs after a restart.
+Argos v2 turns one TypeScript workflow module into a durable run. An agent writes a program that
+imports only `@thaodangspace/argos-sdk`, submits it with one CLI call (`argos run`), and exits.
+A private local auto-daemon owns the run in SQLite, evaluates the frozen artifact through an
+isolated helper, and dispatches worker calls to **herdr-core (`hc`)** terminals. A different agent
+or a human can inspect the same run later with `argos status`, `argos wait`, `argos watch`,
+`argos gates` and `argos decide`.
+
+**Scope (approved 2026-12-24): `hc` is the only v2 backend.** Paseo and Rex ports are deferred, not
+completed. There is no YAML playbook engine, web UI, schedule daemon, TUI, or v1 compatibility
+layer in the v2 packages. v1 state (`~/.argos/argos.sqlite`, `token`, `serve.pid`, worktrees and
+schedules) is never read, migrated, repaired, chmodded or deleted by v2; a v1 installation must be
+drained or stopped separately. No release of these packages is authorized by this checkout.
 
 ## Requirements
 
-- Node.js 22.13 or later.
-- An executor for agent steps. Argos supports Paseo agents, herdr-core terminals, and Rex
-  agents. See [Choosing an executor](#choosing-an-executor) for setup and defaults.
-- Git for worktree isolation and read-only roles.
+- **Node.js `>=22.19.0`** (`package.json`, every workspace manifest, the version guard and the
+  contracts share this floor).
+- **macOS or Linux** (Windows is refused). Workflow compilation and evaluation run in an
+  OS-confined helper: macOS uses a Seatbelt/sandbox-exec profile; Linux uses user/mount/PID/network
+  namespaces plus a minimal chroot and seccomp process-creation filter. A C compiler and Node-API
+  headers are needed at runtime for the shipped native monitor/lock addon. Unsupported hosts fail
+  closed (`unsupported_platform`/`isolation_unavailable`); there is no unconfined fallback.
+- **herdr-core (`hc`) 0.1.23** for real worker calls, with one deterministic or operator template
+  installed. `hc` workers run with the operator's local authority; worker isolation is not provided.
+- Linux Orb VM `argos-v2` / CI need no global installs; see
+  [`docs/v2-clean-start.md`](docs/v2-clean-start.md).
 
-## Install
+## Install and clean start
 
-```sh
-npm i -g @thaodangspace/argos     # provides the `argos` command
-# or, without installing:
-npx @thaodangspace/argos --help
-```
-
-Both published packages are public on npm: `@thaodangspace/argos` (the CLI) and
-`@thaodangspace/argos-core` (the library: loader, engine, durable host, RPC server, Paseo,
-herdr-core, and Rex adapters). The web UI ships inside the CLI tarball and is served by `argos serve` under
-`/ui`.
-
-## Build from source
+The v2 distribution is three lockstep packages: `@thaodangspace/argos-sdk`,
+`@thaodangspace/argos-core` and `@thaodangspace/argos` (the `argos` bin). The candidate tarballs can
+be packed and installed into a disposable fixture without a registry release:
 
 ```sh
 npm ci
 npm run build
+npm pack -w @thaodangspace/argos-sdk -w @thaodangspace/argos-core -w @thaodangspace/argos \
+  --pack-destination /tmp/argos-tarballs
+mkdir -p /tmp/argos-install && npm install --prefix /tmp/argos-install \
+  /tmp/argos-tarballs/thaodangspace-argos-sdk-*.tgz \
+  /tmp/argos-tarballs/thaodangspace-argos-core-*.tgz \
+  /tmp/argos-tarballs/thaodangspace-argos-*.tgz
+/tmp/argos-install/node_modules/.bin/argos --help
 ```
 
-The build emits `packages/*/dist`. Use the CLI directly:
+From a development checkout, invoke the same CLI with
+`node packages/cli/dist/index.js --help`. In a real install, `npm i -g @thaodangspace/argos`
+provides `argos` once a separately approved v2 release exists. `argos` is an RPC client; only the
+daemon opens SQLite, and `argos validate` and `argos --help` are offline.
+
+The complete operator setup (policy, helper prerequisites, v2 state, voluntary decisions, idle
+shutdown, reboot restart, credentials, deletion, unsupported hosts, v1 coexistence and missing
+usage) is the clean-start guide: [`docs/v2-clean-start.md`](docs/v2-clean-start.md).
+
+## Quick start
+
+An operator writes one strict `<v2-home>/policy.json` (default `~/.argos/v2/`, override
+`ARGOS_V2_HOME`) before the first run. A minimal hc-only policy:
+
+```json
+{
+  "version": 1,
+  "allowedProjectRoots": ["/abs/real/project"],
+  "roles": { "worker": { "executor": "hc", "target": "hc/claude" } },
+  "workers": { "trust": "trusted", "write": "read-only" },
+  "approvals": { "mode": "voluntary" },
+  "limits": {
+    "maxOperations": 100, "maxFanout": 12, "maxConcurrentWorkersPerRun": 3,
+    "maxAttemptsPerCall": 2, "runDeadlineMs": 86400000, "maxWorkersPerHome": 6,
+    "maxSourceBytes": 262144, "maxJsonValueBytes": 65536, "maxFrameBytes": 1048576,
+    "maxResultBytes": 65536, "maxReplayBytesPerRun": 16777216, "schemaDepth": 16,
+    "schemaNodes": 256, "schemaBytes": 16384, "eventBytes": 8192, "queuedEvents": 500,
+    "pendingGates": 16, "helperMemoryBytes": 268435456, "evalCpuMs": 2000,
+    "evalWallMs": 5000, "compileMs": 30000, "attemptMs": 1800000
+  }
+}
+```
+
+The policy file must be a `0600` regular file inside a `0700` v2 home; a project cannot grant
+itself roles, roots, targets, write access, approvals or limits. See
+[`docs/v2-policy.md`](docs/v2-policy.md) for every field and refusal code. Then submit the SDK
+example:
 
 ```sh
-node packages/cli/dist/index.js --help
+argos validate packages/sdk/examples/review.ts --json
+argos run packages/sdk/examples/review.ts \
+  --input-json '{"goal":"Review the login flow"}' --request-id review-42 --json
+argos wait <runId> --until gate-or-terminal --timeout 5m --json
+argos status <runId> --json
+argos decide <runId> <gateId> accept --json
+argos watch <runId> --jsonl
 ```
 
-or link it once:
+`run` returns `{runId, status}` after durable admission, not completion. Only `wait` returns the
+terminal result; `status`, `ls`, `watch` and errors expose bounded operation/attempt/target/timing
+projections, never source, inputs, prompts, schemas or results. Exit codes are `0` success, `1`
+runtime/terminal failure, `2` usage/validation, `3` daemon/authentication and `4` client wait
+timeout. The full command table, streaming/cursor reconnect rules and exit semantics are in
+[`docs/v2-cli.md`](docs/v2-cli.md).
+
+## How a run works
+
+1. `argos run` reads the source once, resolves the caller's real `cwd`, and sends source, input
+   and request ID over the authenticated private Unix socket to one auto-daemon per v2 home.
+2. The daemon authorizes the real project and roles against the current operator policy, compiles
+   and schema-extracts the source in the isolated helper, and commits the frozen artifact, input,
+   versions, policy snapshot, run, root task, index entry, first event and request receipt in one
+   pi-durable SQLite transaction. Identical request payloads replay the original run; changed
+   payloads fail `request_conflict`.
+3. The root task evaluates the frozen artifact deterministically against one authoritative
+   effect history. Agent operations become durable worker attempts with stable launch identities;
+   parallel branches have stable paths and input order; gates and sleeps persist absolute wake/decision
+   state. A crash or restart resumes from committed history, replays settled results without
+   relaunch, adopts a uniquely labelled hc terminal after a lost reply, or suspends explicitly
+   (`launch_uncertain`, `adapter_missing`, `version_incompatible`, `policy_denied`, …).
+4. Operator event streams are bounded separately from complete replay history; a slow watcher is
+   detached rather than blocking commits. Complete private run data and receipts are retained for
+   the run lifetime with no TTL, automatic purge or public deletion API.
+
+## Operator policy and safety
+
+- **hc only:** roles deserialize only with `"executor": "hc"` and canonical `hc/<template>`
+  targets. Runtime target validation repeats the same rule before any external call.
+- **Trusted workers only:** `workers.trust` is `"trusted"`; `write` is `"read-only"` or
+  `"isolated-worktree"`. A Git worktree separates checkouts; it is not a sandbox. `hc` workers
+  run with the operator's local authority, so only run trusted workflows.
+- **Voluntary gates only:** mandatory human approval is refused because a shared local account
+  and token cannot prove human identity.
+- **Finite limits:** every limit is a positive integer at or below the approved ceiling; request
+  options may only narrow them. Oversized replay/result/event values are rejected, never truncated.
+- **Private data:** source, compiled artifact, inputs, prompts, results and history live in the
+  `0600` SQLite store inside the `0700` v2 home. They are never in default diagnostics, status,
+  list views, events, `daemon.json`, logs or error messages. The token is `0600`, never on argv
+  or in records, and stripped from the detached spawn environment.
+- **Unresolved workers:** no exactly-once claim. Ambiguous or unreadable adoption suspends with
+  `launch_uncertain` and records the unresolved worker for explicit operator reconciliation.
+
+Details and the reviewed offline deletion procedure are in
+[`docs/v2-security.md`](docs/v2-security.md) and [`docs/v2-policy.md`](docs/v2-policy.md).
+
+## Development and verification
+
+Run from the repository root:
 
 ```sh
-npm link ./packages/cli   # then `argos ...`
+npm ci                 # reproducible install from package-lock.json
+npm run build          # clean-dist + tsc -b for all three workspaces
+npm test               # unit/integration suites (process-free)
+npm run typecheck      # tsc -b + every workspace test graph
+npm audit --audit-level=high
+npm run test:e2e       # real CLI/helper processes, sockets and crash/restart suites
+npm run test:package   # packs all tarballs, installs one fixture, runs installed CLI/SDK
+npm run test:v2:release # installed-tarball release tests: homes, 20 cold clients, v1 coexistence
+npm run version:check  # lockstep manifest/pin/Node-floor guard
+HC_BIN=/path/to/hc npm run test:v2:hc  # opt-in real hc 0.1.23 smoke in a private temp root
 ```
 
-## Release (maintainers)
-
-Versions are kept in lockstep: the root, `@thaodangspace/argos-core`, `@thaodangspace/argos`, and
-the private web UI all share one version, and every workspace pins the core version it ships with.
-
-```sh
-npm run version:bump -- patch         # 0.1.1 -> 0.1.2 in every manifest + the lockfile
-npm run version:check -- v0.1.2       # guard: tag must match every manifest
-git commit -am "chore(release): v0.1.2"
-```
-
-Merging that commit into `main` publishes: `.github/workflows/release.yml` probes npm, and when the
-version is not there yet it re-runs the version guard, the unit suite, the typecheck, the UI build
-and the end-to-end suite, then publishes core first and the CLI second with npm provenance
-(`NPM_TOKEN` repository secret, or npm trusted publishing). Pushing a `v*` tag is the same publish
-path. The job sits behind the `npm-publish` environment, so a reviewer approves between merge and
-publish; a merge that does not bump the version is a no-op. A version that is on npm but has no tag
-or GitHub release is repaired by re-running the job: nothing is republished, only the tag and the
-release are created. To publish by hand, use `npm run release:publish`.
-
-## Run the server
-
-`argos serve` is the only process that opens `$ARGOS_HOME/argos.sqlite` (`ARGOS_HOME` defaults to
-`~/.argos`, mode `0700`; database and token `0600`). It creates a bearer token on first start and
-reopens/resumes any interrupted runs.
-
-```sh
-argos serve                 # 127.0.0.1:7676
-argos serve --port 7800     # explicit port
-argos serve --default-executor paseo   # use Paseo for unpinned runs
-argos doctor                # storage, schema, port, Paseo, providers, executors, gates
-```
-
-At startup, the server registers Paseo and probes herdr-core and Rex. It registers each terminal
-executor that answers with a supported protocol. Run `argos doctor` to check availability after
-starting the server. Restart the server after bringing a previously unavailable executor online.
-
-On `hc`, each step also carries the `herdr.space`/`herdr.tab` labels, so the Herdr app shows it as
-a pane while it runs (space `argos`, one tab per run). No other client reads a label and an install
-without the app keeps them as data; `ARGOS_HERDR=0` turns them off, `ARGOS_HERDR_SPACE` /
-`ARGOS_HERDR_TAB` override the two ids.
-
-The CLI and the web UI talk HTTP to this process; they never open the database. If the server is not
-running, `argos run` tells you to start it and exits with code `3`.
-
-## Web UI
-
-`argos serve` also serves a browser UI on the same port. Open
-[`http://127.0.0.1:7676/ui`](http://127.0.0.1:7676/ui) (or the `[argos] ui …` line `argos serve`
-prints) after starting the server.
-
-- **Runs** shows a timeline grouped by day. Filter by status, project, workflow, trigger, or
-  executor. Open a run to inspect the step graph, attempt logs, outputs, and usage, retry a
-  step, or fork a new run from a selected step.
-- **Gates** (`/ui/gates`) collects pending decisions across runs. Review the question and
-  choose an outcome to let a waiting run proceed.
-- **Playbooks** (`/ui/playbooks`) lets you inspect definitions and edit repository playbook
-  YAML. Home playbooks are read-only. An active run keeps its frozen definition when you save an edit.
-
-The UI ships inside the CLI tarball. In a development checkout, build and point the server at it:
-
-```sh
-npm run build:ui                                  # writes packages/web/build
-ARGOS_UI_DIR=packages/web/build argos serve       # then open /ui
-ARGOS_UI_DIR= argos serve                         # API only
-```
-
-To rebuild this checkout and restart a locally running server in one step, use
-`npm run local:restart` (`-- --help` lists flags such as `--tests`, `--no-ui`, `--no-restart`).
-
-The browser never holds the bearer token: the server issues a per-process `HttpOnly` session cookie
-(see `docs/architecture.md#browser-session-web-ui`). The UI is a projection of the same read model
-as the CLI — it never shows prompts or agent transcripts, which the API does not expose.
-
-## A minimal playbook
-
-Put this in `.argos/playbooks/fix.yaml`:
-
-```yaml
-title: Fix an issue
-executor: paseo
-inputs:
-  issue: { type: string, required: true }
-defaults:
-  agent:
-    provider: claude
-    model: sonnet
-steps:
-  - id: investigate
-    prompt: "Investigate this issue and propose a plan: {{ playbook.inputs.issue }}"
-    outputs:
-      plan: { type: string, required: true }
-  - id: implement
-    needs: [investigate]
-    prompt: "Implement this plan:\n{{ steps.investigate.outputs.plan }}"
-  - id: review
-    needs: [implement]
-    prompt: "Review the working tree and report any requested changes."
-    outcomes: [approved, changes_requested]
-    on:
-      changes_requested: { goto: implement, max_loops: 2 }
-  - id: approve
-    needs: [review]
-    gate:
-      question: "Ready to merge?"
-      choices:
-        approved: { label: Approve, color: success }
-        rejected: { label: Reject, color: danger }
-```
-
-```sh
-argos validate                        # validates .argos/playbooks in the current repo
-argos chart --format mermaid          # the playbook DAG as Mermaid (or --format json)
-argos run fix --input issue="crash on empty config"
-argos status <runId>
-argos gates                           # pending gates across runs
-argos decide <runId> <gateId> approved
-argos cancel <runId>
-argos retry <runId> <stepId>
-argos rm <runId>                      # delete a finished run (its worktree is kept)
-```
-
-Every command supports `--json` with a stable shape. Exit codes: `0` success, `1` usage/runtime,
-`2` playbook validation failure, `3` unauthorized/unreachable server.
-
-`argos chart` reads a local playbook offline. Use `argos chart --run <runId>` with the
-server running to render the definition saved for that run with its step statuses.
-See the [example graph](docs/playbook-example.mmd).
-
-### Continuing after a provider outage
-
-On a Paseo agent step, set `continue: { max: 2 }` to let Argos ask the same agent session to
-continue after a reported provider outage. The step keeps its original deadline and retry
-budget. This policy is available only on Paseo.
-
-### Pausing inside a loop
-
-A `delay` step waits a fixed time and then succeeds. Use it for "work, wait, repeat" loops instead
-of a `sleep` script:
-
-```yaml
-steps:
-  - id: tick
-    prompt: "Do one round of work."
-  - id: wait
-    needs: [tick]
-    delay: 30m            # ms, a duration (90s, 30m, 2h), or "{{ inputs.interval }}"
-    on:
-      success: { goto: tick, max_loops: 96 }
-```
-
-The wake time is computed once and stored durably, so restarting `argos serve` neither restarts
-nor shortens the pause (a `sleep` script is killed by a restart and starts over). A delay step
-has no step timeout and takes no `timeout`, `retries`, `prompt`, `script`, or `outputs`.
-
-### Archiving finished sessions
-
-By default every agent session stays in Paseo after its step ends, so an unattended schedule fills
-the sidebar with "done" rows. Ask Argos to archive the routine ones and keep only those a person
-has to read:
-
-```yaml
-defaults:
-  archive:
-    agents: on_success                       # never (default) | on_success
-    keep_outcomes: [needs_human, blocked]    # these stay in the sidebar
-```
-
-A session is archived when its step attempt produced a valid result whose outcome is not in
-`keep_outcomes`; a failed attempt (timeout, invalid output, read-only violation, …) is always
-kept. On Paseo the agent's workspace row goes too, unless another live agent shares it. Put the
-same block in `.argos/defaults/main.yaml` to apply it to every playbook of the repository (a
-playbook's own `defaults.archive` wins as a whole). [docs/compat.md](docs/compat.md) row 37 has
-the exact rules.
-
-## Choosing an executor
-
-Each run uses one executor. Choose a target that the executor can launch.
-
-| Executor | What to configure |
-| --- | --- |
-| `paseo` | Start a [Paseo](https://github.com/getpaseo) daemon with the provider and model your playbook declares. The default daemon URL is `ws://127.0.0.1:6767/ws`. |
-| `hc` | Start herdr-core and install a terminal template. Use `provider: hc` and the template name as the model. See [template packs](docs/hc-templates.md). |
-| `rex` | Start Rex and register a local program with `argos rex agents add`. Use `provider: rex` and the registered name as the model. Restart Argos after changing the roster. See [Rex agent setup](docs/rex.md). |
-
-A request or schedule pin takes precedence over the playbook. Within a playbook, Argos
-checks the top-level `executor`, then `defaults.executor`, then the defaults file.
-If none supplies an executor, the server uses `--default-executor`, then `ARGOS_EXECUTOR`,
-then `hc` if registered or `paseo` otherwise. Set `executor: rex` explicitly for Rex
-playbooks, or configure Rex as the server default.
-
-The following example targets an installed herdr-core template:
-
-```yaml
-# .argos/playbooks/hello.yaml — or `executor:` in defaults or defaults/main.yaml
-executor: hc
-
-steps:
-  - id: hello
-    agent: { provider: hc, model: opencode }   # target = hc/<template>
-    prompt: "Say hello and nothing else."
-```
-
-`herdr`/`herdr-core` normalize to `hc`. The resolved id is written into the run record (the key is
-omitted for `paseo`, so older records stay byte-identical), which means a restart with a different
-`--default-executor` cannot move an in-flight run, `argos retry` keeps it, and `argos fork` inherits
-it. An id the server does not carry is `executor_unavailable` (422) **before** any task, worktree,
-or run-index entry exists.
-
-```sh
-argos run hello --executor hc        # use the hc/opencode target above
-argos schedule add nightly --cron "0 3 * * *" --executor hc   # pin an unattended run
-argos ls                             # appends `[executor hc]` for a non-default run
-```
-
-### herdr-core targets and terminals
-
-An `hc` step targets a **template**: `agent: { provider: hc, model: <name> }` → `hc/<name>`. The
-catalog is `templates.list`, so a template the core does not offer is `model_unavailable` before any
-terminal exists. Templates are Markdown files with YAML frontmatter (`name`, `description`,
-`command`) under `~/.config/herdr-core/templates/<name>.md`; `hc templates` lists them.
-
-Argos creates one terminal per step attempt (name `argos-<16 hex>`, labels `argos/launch`,
-`argos/run`, `argos/step`, `argos/attempt`, `argos/home`), types the prompt into it, and removes it
-when the step settles. Use `hc ls` to find it and `hc attach --observe <name>` to watch it.
-With Herdr integration enabled, the app can also display the terminal as a pane.
-
-- Completion comes from the program's own OSC 7501 status (or its exit code). A program that never
-  reports status never looks finished and the step runs to its `timeout` (`step_timeout`), so a
-  template whose agent does not report status needs a small wrapper that emits `state=working` /
-  `state=done`.
-- `blocked` is reported as still running (`detail: "blocked: <msg>"`), never as a gate in v1; the
-  step deadline still governs.
-- Declared `outputs` use the same fenced-JSON fallback as Paseo; `usage`/cost stays absent.
-- A lost terminal gets one handover relaunch, then `agent_missing`; a transport failure is
-  `executor_unreachable` (503) and parks the step until its `timeout`: a failed launch retries the
-  same adopt-or-create call (adopting a terminal the failed call already made), a failed poll parks
-  to the same deadline.
-
-A runnable example lives in [`.argos/demo/README.md`](.argos/demo/README.md) (two opencode agent
-steps and one script step, all on `hc`).
-
-### Template packs
-
-Argos ships two template packs and installs them once per machine: `claude` (four headless Claude
-Code profiles — work timeout, quota wait, and the final-message shaping wrapped into one program)
-and `smoke` (a short program that proves the whole chain without spending a token).
-
-```sh
-argos hc templates install          # claude + smoke; writes hc's templates dir and $ARGOS_HOME/hc/packs
-argos hc templates list             # what this machine installed, and the command each template runs
-argos hc templates verify           # disk vs manifest, manifest vs the running server's catalog
-argos hc templates install --dry-run   # the plan, writing nothing
-```
-
-A pack is data (`pack.json`: program file, per-template args, and a `minStepTimeoutMs` budget) plus
-one standalone `.mjs` program; `argos hc templates install` copies the program to
-`$ARGOS_HOME/hc/packs/<pack>@<version>/` and generates one `.md` per template in hc's templates
-directory, so nothing on the machine points into a checkout any more. The installed `.md` carries a
-`· argos-pack <name> <version>` marker; `uninstall` deletes only files that carry it. `argos serve`
-reads its template roster once at startup, so restart it after installing (or run `argos doctor`).
-`verify` and the doctor's `hc templates` line are how you tell "not installed" from "installed but
-the server has not seen it".
-
-One rule for an author: **a step's `timeout` must exceed the template's work timeout plus its quota
-wait.** The default is 30 minutes, and the program may wait out a usage limit with the terminal
-still `working`; for `claude-opus-high` (150m of work, up to 4h of quota wait) that means
-`timeout: 7h`. A program must also report OSC 7501 status (`working`/`done`) and leave exactly one
-fenced JSON block on screen — a TUI that never reports status runs to the step deadline. See
-[`docs/hc-templates.md`](docs/hc-templates.md) for the knobs, the per-template numbers, and the
-migration from a vendored `claude-step.py`.
-
-## Schedules
-
-`argos serve` can fire a playbook on a cron expression, so recurring work is one normal run per
-fire instead of an endless loop run:
-
-```sh
-argos schedule add nightly --cron "0 7 * * *" --cwd ~/code/repo
-argos schedule edit nightly --cron "0 3 * * *" --executor hc
-argos schedule ls                     # state, cron, tz, next fire, last fire
-argos schedule show nightly           # policy (including any executor pin), fire log, recent runs
-argos schedule run nightly            # fire now, without touching nextFireAt
-argos schedule pause nightly          # and `resume <id>` to re-arm
-argos schedule rm nightly
-argos ls --schedule nightly           # only the runs that schedule started
-argos doctor                          # storage, providers, executors, gates, schedules
-```
-
-The playbook id is the default schedule id (`--id` overrides it), and `--tz` defaults to the CLI's
-zone. The cron expression (5 fields, or `@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly`) and the
-IANA zone are validated when the schedule is added, together with the same dry start check
-`argos run` performs — a broken playbook, a missing script, or a bad `cwd` is refused immediately.
-Each fire creates a separate, normal run whose record carries
-`trigger: {kind: "schedule", scheduleId, fireAt, reason}`, so it shows up in `argos ls` /
-`argos status` like any other run. `--executor` pins the substrate for every fire (the same dry
-check refuses one the server cannot run); without it, each fire resolves the playbook then the
-server default, so a change to the server default affects schedules whose playbooks also omit a pin.
-
-`--catch-up` decides what happens after a gap (a closed laptop, a stopped server): `all` (default)
-fires once for the latest missed fire time, `0` only within two minutes, and a duration such as
-`90m` inside that window — earlier missed times are recorded in the fire log as `missed` and are
-never replayed one by one. `--overlap skip` (default) skips a fire while the previous run of that
-schedule is still running (the fire log says `skipped_overlap`) and `allow` starts anyway.
-`--keep` (default `30`, or `all`) removes that schedule's finished runs beyond the newest N after
-a fire, with the same removal `argos rm` performs; a run whose worktree directory still exists is
-kept until you clean the worktree up yourself (`argos worktree rm` / `gc`), and retention never
-deletes a worktree or a branch.
-
-## Database maintenance
-
-One process owns `$ARGOS_HOME/argos.sqlite`, so cleanup is a command on the running server rather
-than a second tool opening the file:
-
-```sh
-argos db stats                       # size, WAL, pages, runs, tasks, receipts
-argos db purge --older-than 30d --dry-run   # what would go, without touching anything
-argos db purge --older-than 30d --vacuum    # retire old runs, reclaim rows, compact
-argos db vacuum                      # just compact the file
-```
-
-`purge` only considers **terminal** runs whose `updatedAt` is older than the window; a live run is
-reported as `active`. It retires them with the same commit `argos rm` uses, then reclaims the
-terminal task records (the bulk of the file) and the expired idempotency receipts. Worktrees are
-never deleted by a purge — `argos worktree rm` / `gc` owns those. Nothing runs on a timer: the
-window is always explicit.
-
-## Isolation and read-only roles
-
-```yaml
-# .argos/playbooks/review.yaml
-executor: paseo
-isolation:
-  mode: worktree            # private worktree under $ARGOS_HOME/worktrees/<runId>
-  base: main                # optional; fetched from origin
-steps:
-  - id: review
-    role: reviewer
-    prompt: "Review the change."
-```
-
-```yaml
-# .argos/roles/reviewer/role.yaml
-title: Reviewer
-readonly: true              # any working-tree change fails the step
-agent:
-  provider: claude
-  model: sonnet
-```
-
-A dirty source checkout refuses the run before any agent exists. Read-only enforcement uses a
-before/after git snapshot: it detects changes and fails the step, but cannot prevent a write while
-the step runs (see [docs/compat.md](docs/compat.md)).
-
-## Development
-
-```sh
-npm test            # build and run the unit and integration suites
-npm run typecheck   # check TypeScript projects and workspace test graphs
-npm run check:ui    # check Svelte components
-npm run test:e2e    # build + real `argos serve`, SIGKILL, restart (step, gate, schedule, delay, hc)
-```
-
-`npm test` intentionally excludes `test/e2e`: that suite spawns real processes and runs in its own
-CI job. It uses `ARGOS_FAKE_PASEO=1` and `ARGOS_FAKE_EXECUTOR=hc` (test-only; never for real work)
-so no daemon, opencode or model is needed.
+`npm test` stays process-free. `npm run test:e2e` builds first and owns process/socket/kill tests;
+the installed-tarball release suite is separate (`test:v2:release`). The real `hc` suite is
+explicitly opt-in, creates only a fresh private temp home/session/socket checked under that temp
+root, and fails if `HC_BIN`/the documented hc 0.1.23 prerequisite is missing; it is never run from
+automatic tests. See [`docs/v2-hc-smoke.md`](docs/v2-hc-smoke.md) and [`AGENTS.md`](AGENTS.md).
+
+Phase 19 release gates and traceable results are recorded in
+[`docs/v2-release-evidence.md`](docs/v2-release-evidence.md). CI runs the test matrix on Ubuntu and
+macOS at the Node floor (`22.19.0`) and the current Node CI line; release resolution is tested
+offline for present, absent, partial, repair, dry-run and delayed registry reads. Publishing order
+for a separately authorized v2 release is SDK → core → CLI behind the version guard, provenance,
+`npm-publish` environment approval and explicit operator authorization. No automatic test publishes.
 
 ## Layout
 
-| Workspace | Package | Contents |
+| Workspace | Package | Role |
 |---|---|---|
-| `packages/core` | `@thaodangspace/argos-core` | loader/IR, pure engine, durable host, RPC server, Paseo, herdr-core, and Rex adapters (npm) |
-| `packages/cli` | `@thaodangspace/argos` | `argos` CLI (HTTP client of `argos serve`; npm, `bin: argos`) |
-| `packages/web` | `@thaodangspace/argos-web` | SvelteKit browser UI served by `argos serve` under `/ui` (HTTP client; private) |
+| `packages/sdk` | `@thaodangspace/argos-sdk` | author SDK (`workflow`, restricted serializable `z`, `ctx.parallel`, `ctx.agent`, `ctx.gate`, `ctx.sleep`, typed errors); no Node/adapter/runtime imports |
+| `packages/core` | `@thaodangspace/argos-core` | isolated evaluator assets/helper, policy/home, pi-durable v2 store and replay host, auto-daemon owner, RPC protocol/client, hc worker adapter and shared hc transport/catalog; exports only identity and five narrow v2 subpaths |
+| `packages/cli` | `@thaodangspace/argos` | `argos` RPC/detached-client executable; the only `node:child_process` user is `src/v2/spawn.ts`; never opens SQLite or network sockets |
 
-See [architecture](docs/architecture.md) for the durability model, [compatibility](docs/compat.md)
-for playbook format details, and [AGENTS.md](AGENTS.md) for implementation and test conventions.
+Architecture and invariants: [`docs/architecture.md`](docs/architecture.md) ·
+[`AGENTS.md`](AGENTS.md). Product spec: [`docs/argos-v2.md`](docs/argos-v2.md). Security and
+retention: [`docs/v2-security.md`](docs/v2-security.md). Policy: [`docs/v2-policy.md`](docs/v2-policy.md).
+Clean start: [`docs/v2-clean-start.md`](docs/v2-clean-start.md). HC smoke:
+[`docs/v2-hc-smoke.md`](docs/v2-hc-smoke.md).
 
 ## License
 

@@ -1,0 +1,153 @@
+# Argos v2 — programmable workflows for agents
+
+2026-12-23 · Draft for review · Breaking release, not a description of the current CLI
+
+**Approved scope change (2026-12-24): `hc` (herdr-core) is the only v2 backend.** Paseo and Rex
+ports (plan Phases 15–16) are deferred, not completed. This release does not provision, probe,
+ship or require a Paseo or Rex daemon, adapter, real call or credential. Public operator policy
+accepts only `hc` roles with canonical `hc/<template>` targets, and runtime target validation
+refuses any other executor; the generic adapter registry remains an internal test seam for
+deterministic doubles only.
+
+**Retention and deletion (Phase 17).** Complete private run data (source, compiled artifact,
+inputs, prompts, results, history, receipts, gate documents and events) is retained for the run
+lifetime with no TTL, automatic purge or public deletion API. Only transient helper directories and
+the native addon temp build directory are reclaimed automatically by their owning process (a
+failed native-directory removal retains the path for exit retry); stale staging files are never
+scavenged by name pattern and remain for the explicit offline deletion of a stopped, verified v2
+home documented in `docs/v2-security.md`.
+
+## 1. Product contract
+
+An agent writes a TypeScript program, submits it with one CLI call and can then exit. Argos owns the run. The program can discover work, dispatch workers in parallel, inspect typed results and decide what to do next. A different agent or a human can inspect the same run later. No browser, manual server startup or continuously connected orchestrator is required.
+
+**Decided:** TypeScript instead of YAML; CLI first; local auto-daemon; no web UI or TUI; no v1 compatibility requirement. The replay model, transport and initial scope below are proposed engineering decisions, subject to the release gates in §9.
+
+**First release:** external author, durable program, agent calls, bounded fan-out, human decisions, timers, cancellation and inspection. Reuse TypeScript/Node, pi-durable, SQLite and the `hc` adapter (the only backend in scope under the 2026-12-24 decision). Do not require a new cloud service.
+
+**Deferred:** the Paseo and Rex adapters (Phases 15–16), managed planner sessions, recursive workflows, arbitrary package imports, scripts, automatic branch integration, cron, MCP and dashboards. No v1 coordination or schedule is activated implicitly. No live mutation of a running program. No claim of exactly-once remote execution.
+
+## 2. First user journey
+
+An agent writes `review.ts` in a trusted project. This example is read-only by intent; actual worker access depends on the operator's executor isolation (§6).
+
+```ts
+import { workflow, z } from '@thaodangspace/argos-sdk';
+
+export default workflow({
+  input: z.object({ goal: z.string() }),
+  async run(ctx, { goal }) {
+    const plan = await ctx.agent({
+      role: 'planner', prompt: goal,
+      output: z.object({ areas: z.array(z.string()).max(12) }),
+    });
+    const reviews = await ctx.parallel(plan.areas, async area => {
+      return ctx.agent({
+        role: 'reviewer', prompt: `Review ${area} for: ${goal}`,
+        output: z.object({ blocked: z.boolean(), summary: z.string() }),
+      });
+    }, { concurrency: 3 });
+    const blockers = reviews.filter(r => r.blocked);
+    if (!blockers.length) return { result: 'clear', reviews };
+    const decision = await ctx.gate({
+      question: 'Accept the reported risks?', choices: ['accept', 'reject'],
+    });
+    return { result: decision, reviews };
+  },
+});
+```
+
+```sh
+argos validate review.ts
+argos run review.ts --input-json '{"goal":"Review the login flow"}' --request-id review-42 --json
+argos wait <runId> --until gate-or-terminal --timeout 5m --json
+argos status <runId> --json
+argos decide <runId> <gateId> accept
+argos watch <runId> --jsonl
+```
+
+`run` returns `{runId, status}` after durable admission, not after completion. `run -` takes source on stdin, with the same validation, snapshot and retention as a file. No repository write is required. A planner returning zero areas launches zero reviewers. Three areas mean three independent calls, not three predetermined DAG nodes. A reviewer failure does not count as a clean review.
+
+## 3. Ownership and persistence
+
+```text
+Author / human → CLI → authenticated local RPC → auto-daemon (one per v2 home)
+                                                ├─ pi-durable + SQLite
+                                                ├─ isolated workflow evaluator ↔ SDK commands
+                                                └─ durable worker tasks → executor adapters
+```
+
+- The CLI resolves the caller's cwd and sends source bytes, input and request ID. It never opens SQLite. The daemon validates the project against operator configuration, not its own startup cwd. Configuration is not taken from the submitted program.
+- Default state: `~/.argos/v2/`, overridable by `ARGOS_V2_HOME`. Private directory (0700), private files (0600) or equivalent ACLs. Never open, migrate, delete or reuse a v1 database, token, lock or pending task. A v1 operator must drain or stop v1 separately.
+- Admission freezes source, compiled artifact, content digest, SDK/compiler/runtime versions, parsed JSON input, project identity, role-to-target mapping and policy snapshot. Artifacts must be durable before referencing them. Commit run, root task and request receipt together. Same request ID and same submitted payload returns the original run; different payload fails `request_conflict`. Retain receipts for the run lifetime.
+- A role resolves to an operator-approved executor and target. Under the hc-only scope the operator policy accepts only `executor: "hc"` and canonical `hc/<template>` targets; Paseo/Rex grants are `policy_invalid` and runtime target validation refuses any non-`hc` executor or mismatched target. Freeze the effective selection per call before launch; do not silently switch on restart, and never switch the executor of an admitted call to recover from failure. A missing adapter or incompatible runtime parks the run as `suspended` with a reason. Explicit `argos resume` rechecks prerequisites and continues the same history; it cannot bypass a mismatch. Editing a source file affects future submissions only. Changing logic requires a new run.
+- Artifact freeze does not freeze the filesystem, remote models or external services. A resumed worker may see changed project files. Do not promise reproducible model output.
+
+## 4. Auto-daemon lifecycle
+
+1. `run`, `ls`, `status`, `wait`, `watch`, `cancel`, `resume`, `gates` and `decide` discover the v2 endpoint and authenticate. `validate` is offline and executes no workflow effects. `daemon status` never starts anything; `daemon start` explicitly ensures recovery; `daemon stop` requests graceful shutdown.
+2. Prefer a private Unix socket (Windows: private named pipe) and a per-home token, never a public listener. Verify protocol major and home identity. Authentication failure or incompatible protocol is an actionable error, not permission to start a competing daemon. Never pass credentials on argv.
+3. On absence, spawn a detached copy of the installed CLI in internal daemon mode, with no inherited terminal streams. Acquire an OS-released exclusive home lock **before** opening SQLite or replacing stale endpoint metadata. A PID file alone is insufficient. Racing starters join the winner. Bound readiness wait (proposed 10 s); return `daemon_unavailable` on timeout. Retrying admission uses the same request ID.
+4. The winner opens storage, restores tasks and timers, reconciles pending attempts and publishes readiness. A CLI disconnect never cancels work. The daemon remains alive while a run is active, including a gate or timer. Proposed idle exit: 5 minutes without active work or attached clients. Serialize idle shutdown with admission; reject new requests while draining and let clients reconnect.
+5. `daemon stop` stops admission, checkpoints and closes storage, without marking runs cancelled. An interrupted remote worker may still be live. On restart reconcile before launching. **Auto-start is not supervision:** after a reboot or daemon crash, work resumes on the next connecting command or explicit start. No wake while the daemon is down. Reliable unattended cron requires an OS service or wake mechanism in a later release.
+
+## 5. Workflow semantics and recovery
+
+### SDK boundary
+
+One TypeScript module with only the pinned SDK import. Pure functions, local variables, conditionals, bounded computation and `try/catch` are allowed. `ctx.agent`, `ctx.parallel`, `ctx.gate` and `ctx.sleep` are the initial primitives. No free-floating promises, arbitrary async APIs or native promise races. Reject unsupported constructs during validation where possible and fail closed at runtime. Only finite JSON values cross boundaries. Validate inputs before admission and agent outputs before the program sees them. Restrict schemas to the SDK's serializable subset. Return value becomes the terminal result.
+
+The evaluator has no direct filesystem, network, environment, subprocess, real clock or entropy access. If time or randomness becomes necessary, add journaled SDK calls. Pin evaluation semantics including locale and timezone. A compiler, lint rule or Node `vm` alone is not a sandbox.
+
+### Durable execution
+
+Use pi-durable for task ownership, atomic commits, child waits, checkpoints and wakeups. The workflow layer records **SDK effects**, not JavaScript stacks. Verify whether native nested-call replay can carry these semantics before adding a separate journal. There must be one authoritative history, not two independently committed schedulers.
+
+1. Evaluate the frozen artifact from the beginning against committed history. Identify each command by run ID, nested branch path and branch-local ordinal. Record kind, canonical argument digest (including output schema), state and result or stable failure. Keep full replay data separate from bounded operator logs.
+2. A matching completed operation returns its stored result; a failed operation raises the same typed failure. A pending operation rejoins its existing task. A changed kind, digest, missing historical branch or early return with unconsumed history fails `nondeterministic_workflow` before dispatching divergent work.
+3. For a new operation commit intent, child task and projection together before external I/O. On a durable wait discard the evaluator; wake on committed results. Persist settlement before making its value visible to replay. A crash before commit cannot expose a provisional result.
+4. Give each remote attempt a stable launch ID derived from operation identity and attempt number. Reconcile by executor identity/labels after a lost reply. If uniqueness cannot be established, suspend with `launch_uncertain`; never blindly relaunch. A deliberate retry after a confirmed failure gets a fresh attempt ID and consumes budget. No implicit retry of uncertain side effects.
+5. `parallel` freezes its input order and assigns each index a separate branch path. Branches share no mutable state: reject unsupported captures or evaluate with isolated immutable captures. Admit in index order under runtime limits; persist scheduling decisions that affect replay. Return results in input order regardless of completion order. Settle all branches before raising an aggregate error ordered by index. Empty input returns `[]`. No direct writes from parallel workers to the same checkout; require isolated worktrees or an enforced read-only environment, otherwise serialize or refuse.
+6. `sleep` records an absolute wake instant once; overdue waits settle on recovery. Gates persist ID, question, choices and decision. First authorized decision wins atomically; an identical request replay is idempotent. A second conflicting decision returns `gate_already_decided`. Never re-open a decided gate on replay.
+
+### Lifecycle
+
+`queued → running ↔ waiting → completed | failed | cancelled`. `waiting` means no runnable work and a pending external dependency. `suspended` requires operator intervention. Terminal state is immutable. An uncaught operation error fails the run; policy violations, cancellation, replay mismatch and resource exhaustion cannot be caught to evade enforcement. Cancellation durably fences further dispatch before best-effort remote cleanup. Report unresolved workers separately; never claim cancellation rolled back their changes.
+
+## 6. Trust and resource limits
+
+The workflow source is untrusted. Evaluate and validate it out of process under an enforceable isolation boundary, with CPU, wall-time, memory and message-size limits. Fail closed on unsupported hosts. The daemon validates every command independently. The evaluator never receives the RPC token or direct database access.
+
+The operator configures allowed project roots, roles, `hc` executor targets, write access, mandatory approvals, maximum operations, parallel workers, attempts, run deadline and stored bytes. Require finite limits. Count reservations atomically before dispatch across all branches. Program options may narrow limits only. Current operator revocations override frozen grants. Deny missing grants. Dollar caps are not enforceable when adapters do not report usage; reject a required unsupported cap rather than estimate it.
+
+A worker launched through `hc` (the only enabled backend) has the operator's local authority. A git worktree is not a security sandbox. Do not claim that role names or post-run git checks restrict that authority. Only trusted workers may run without separate worker isolation. Do not grant the author or worker an approval capability for a mandatory human gate. A shared local account and token cannot prove human identity: require separately controlled approval credentials or refuse that policy. A voluntary SDK gate is not a security control.
+
+Prompts, source, inputs and results may contain sensitive data. Keep replay material private; omit it from default logs and events. Never persist executor credentials in workflow records. Bound outputs explicitly; reject oversized replay values rather than silently truncating them. Complete run data and receipts are retained for the run lifetime with no automatic deletion or public deletion API; only transient helper data and an owning process's own temporary files are reclaimed automatically, and stale staging files are preserved. Document retention and the explicit offline deletion procedure before release (`docs/v2-security.md`).
+
+## 7. CLI and observability
+
+All commands support `--json`, except streaming output uses `--jsonl`. Diagnostics go to stderr. Errors carry stable `{code, message, runId?}`. Proposed exits: 0 successful command, 1 runtime/terminal failure, 2 usage or validation, 3 daemon/auth, 4 waited too long. `status` succeeds for a readable failed run. `wait` reports the terminal result and exits 1 for failed/cancelled runs; a client timeout never cancels the run. Suspension returns immediately with a reason instead of hanging.
+
+`ls` lists runs; `status` includes realized operations, parent paths, attempts, targets, timing, pending gates and budget counters. `gates` lists outstanding decisions. `watch --after <cursor>` streams committed events with monotonic per-run cursors; reconnect resumes after the cursor or explicitly requests a fresh snapshot if history expired. `wait --until gate-or-terminal` checks current state and subscribes without losing a concurrent transition. Never invent future nodes for a dynamic workflow.
+
+## 8. Delivery order
+
+1. **Feasibility:** prove isolated evaluation, deterministic branch replay, pi-durable atomicity and concurrent daemon startup. Record decisions and unsupported platforms before choosing dependencies.
+2. **Vertical slice:** submit a file or stdin, run two sequential calls through one adapter, inspect and recover after process death, with limits and cancellation enforced.
+3. **Dynamic execution:** typed results, bounded fan-out, failure handling, timers, gates and streaming CLI. Validate the §2 journey end to end.
+4. **Cutover:** Paseo and Rex ports are deferred under the 2026-12-24 hc-only decision; no second adapter is required for this release. Remove v1 YAML, browser assets, UI build and packaging assumptions from the v2 distribution. Publish a clean-start guide; leave v1 data untouched.
+
+## 9. Release gates
+
+| Scenario | Required evidence |
+|---|---|
+| 20 simultaneous cold CLI clients | One storage owner; distinct requests admitted once; duplicate request returns one ID |
+| Author exits immediately after submission | Run completes independently; a new client retrieves the result |
+| Kill after intent, after remote launch before reply, and after settlement | Adopt or suspend uncertain attempts; no duplicate confirmed worker; settled calls replay without launch |
+| Parallel results arrive in reverse order across restart | Stable index order, same branch identities, no budget overrun or duplicate work |
+| Edit workflow while waiting; restart with incompatible SDK | Original artifact runs or suspends explicitly; edited source never silently replaces it |
+| Gate race, timer overdue, cancel during fan-out | One winning decision, original wake instant, no dispatch after cancellation fence |
+| Forbidden import, runaway loop, oversized result, forged command | Refusal or bounded termination; daemon and unrelated runs remain healthy |
+| Clean installation beside v1 | No browser dependency or manual server startup; v1 files and schedules unchanged |
+
+**Blocking decisions before implementation:** select and test the sandbox/TypeScript toolchain, map replay to the pinned pi-durable APIs, choose portable locking and detached startup mechanisms, specify operator configuration and numerical limits, and establish a credible approval boundary. If transparent async replay cannot be made deterministic, narrow the SDK or use explicit resumable functions; do not silently downgrade recovery guarantees.
