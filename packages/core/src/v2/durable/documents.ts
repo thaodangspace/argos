@@ -307,6 +307,14 @@ export type V2WorkerAttemptPhase =
 
 export type V2WorkerCleanupState = "none" | "pending" | "done" | "unresolved";
 
+/** Bounded record of explicit operator acknowledgement of a held checkout. */
+export type V2CheckoutAcknowledgement = {
+  readonly version: 1;
+  readonly acknowledgedAt: number;
+  readonly generation: number;
+  readonly checkout: string;
+};
+
 /** Durable valid worker outcome persisted separately from stop verification/cleanup. */
 export type V2WorkerAttemptOutcomeRecord =
   | { status: "settled"; value: JsonValue }
@@ -348,6 +356,8 @@ export type V2WorkerAttemptState = {
   stopVerified?: boolean;
   /** True when a possible writer launch stopped without a valid outcome and holds the checkout. */
   inspectionHold?: boolean;
+  /** Explicit operator acknowledgement that released the matching inspection hold. */
+  checkoutAcknowledgement?: V2CheckoutAcknowledgement;
   handle: WorkerHandle | null;
   failure: Failure | null;
   retryEligible: boolean;
@@ -518,6 +528,9 @@ function cloneWorkerAttempt(attempt: V2WorkerAttemptState): V2WorkerAttemptState
         }),
     ...(attempt.stopVerified === undefined ? {} : { stopVerified: attempt.stopVerified }),
     ...(attempt.inspectionHold === undefined ? {} : { inspectionHold: attempt.inspectionHold }),
+    ...(attempt.checkoutAcknowledgement === undefined
+      ? {}
+      : { checkoutAcknowledgement: { ...attempt.checkoutAcknowledgement } }),
     handle: cloneWorkerHandle(attempt.handle),
     failure: cloneFailure(attempt.failure),
     retryEligible: attempt.retryEligible,
@@ -742,6 +755,8 @@ export type V2CheckoutQueueEntry = {
   chargeAttempt?: boolean;
   /** Durable waiting state; consumed tickets leave the queue. */
   waiting: "waiting";
+  /** True once a checkout_waiting durable event was emitted for this request. */
+  waitingNotified?: boolean;
   createdAt: number;
   deadlineAt: number;
 };

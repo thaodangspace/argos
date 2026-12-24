@@ -339,6 +339,7 @@ export const AGENT_WRITE_MODES = Object.freeze([
   "shared-checkout",
   "isolated-worktree",
 ] as const);
+export const AgentWriteModeSchema = z.enum(AGENT_WRITE_MODES);
 
 /** Narrowing guard for the closed set of normalized agent write modes. */
 export function isAgentWriteMode(value: unknown): value is AgentWriteMode {
@@ -888,6 +889,9 @@ export const EventKindSchema = z.enum([
   "operation_failed",
   "gate_pending",
   "gate_decided",
+  "checkout_waiting",
+  "checkout_held",
+  "checkout_acknowledged",
   "run_suspended",
   "run_resumed",
   "run_completed",
@@ -931,6 +935,47 @@ export const EventPayloadSchema = z.discriminatedUnion("kind", [
     gateId: GateIdSchema,
     operationKey: OperationKeySchema,
     decision: z.string().min(1).max(FAILURE_MESSAGE_LIMIT),
+  }),
+  z.strictObject({
+    kind: z.literal("checkout_waiting"),
+    operationKey: OperationKeySchema,
+    branchPath: BranchPathSchema,
+    mode: AgentWriteModeSchema,
+    reason: z.enum(["queue", "capacity"]),
+    checkout: DigestSchema,
+    blockingRunId: RunIdSchema.optional(),
+    blockingAttemptId: z
+      .string()
+      .min(1)
+      .max(OPERATION_KEY_LIMIT)
+      .refine(noNul, { message: "must not contain NUL" })
+      .optional(),
+    blockingGeneration: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("checkout_held"),
+    operationKey: OperationKeySchema,
+    attemptId: z
+      .string()
+      .min(1)
+      .max(OPERATION_KEY_LIMIT)
+      .refine(noNul, { message: "must not contain NUL" }),
+    mode: AgentWriteModeSchema,
+    generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    checkout: DigestSchema,
+    reason: z.literal("inspection_hold"),
+  }),
+  z.strictObject({
+    kind: z.literal("checkout_acknowledged"),
+    operationKey: OperationKeySchema,
+    attemptId: z
+      .string()
+      .min(1)
+      .max(OPERATION_KEY_LIMIT)
+      .refine(noNul, { message: "must not contain NUL" }),
+    mode: AgentWriteModeSchema,
+    generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    checkout: DigestSchema,
   }),
   z.strictObject({
     kind: z.literal("run_suspended"),
@@ -1019,6 +1064,7 @@ export const RpcMethodSchema = z.enum([
   "run.resume",
   "gate.list",
   "gate.decide",
+  "checkout.acknowledge",
   "events.watch",
 ]);
 export type RpcMethod = z.infer<typeof RpcMethodSchema>;

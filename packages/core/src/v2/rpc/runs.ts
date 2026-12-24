@@ -10,6 +10,7 @@
 import type { EventEnvelope, RunStateEnvelope } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
+import type { V2RunCheckoutDiagnostic } from "../durable/checkout.js";
 import {
   RunListParamsSchema,
   RunListResultSchema,
@@ -50,6 +51,7 @@ export interface V2RunRpcHost {
     readonly state: RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
     readonly events?: EventEnvelope[];
+    readonly checkout?: V2RunCheckoutDiagnostic;
   }>;
   cancel?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
   resume?(runId: string): Promise<{ readonly runId: string; readonly status: string }>;
@@ -128,6 +130,7 @@ export async function handleRunsRpc(
           inspection.state,
           inspection.history,
           inspection.gates,
+          inspection.checkout,
         );
         return parseStrictResult(
           RunStatusResultSchema,

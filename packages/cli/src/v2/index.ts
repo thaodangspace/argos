@@ -4,7 +4,7 @@
  * (`argos`), which delegates here; tests import `runV2Cli` directly.
  *
  * Invoke `argos validate <file|-> [--json]`, `run`, `ls`, `status`, `cancel`, `resume`, `wait`,
- * `watch`, `gates`, `decide`, or `daemon start|status|stop [--json]`.
+ * `watch`, `gates`, `decide`, `checkout acknowledge`, or `daemon start|status|stop [--json]`.
  *
  * `validate` is offline: it never opens SQLite, starts a daemon or launches workers. The daemon
  * command is loaded dynamically so validation keeps the durable/daemon modules out of its graph.
@@ -36,6 +36,7 @@ const USAGE = [
   "  argos watch <runId> [--after <cursor>] [--snapshot] [--home <dir>] [--jsonl]",
   "  argos gates [--home <dir>] [--json]",
   "  argos decide <runId> <gateId> <decision> [--comment <text>] [--request-id <id>] [--home <dir>] [--json]",
+  "  argos checkout acknowledge --run <id> --attempt <id> --generation <n> --checkout <opaque-id> [--home <dir>] [--json]",
   "  argos daemon start|status|stop [--home <dir>] [--json]",
   "",
 ].join("\n");
@@ -89,6 +90,10 @@ export async function runV2Cli(
   if (command === "decide") {
     const { runDecideCommand } = await import("./gates.js");
     return await runDecideCommand(argv.slice(1), io, commandOptions);
+  }
+  if (command === "checkout") {
+    const { runCheckoutCommand } = await import("./checkout.js");
+    return await runCheckoutCommand(argv.slice(1), io, commandOptions);
   }
   if (command === "daemon") {
     const { runDaemonCommand } = await import("./daemon.js");

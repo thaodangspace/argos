@@ -10,6 +10,8 @@
 import { realpathSync, statSync } from "node:fs";
 
 import { ArgosV2Error } from "../errors.js";
+import { sha256HexText } from "../json.js";
+import type { WorkerWriteMode } from "../policy.js";
 import {
   CHECKOUT_IDENTITY_VERSION,
   checkoutIdentityError,
@@ -32,6 +34,53 @@ export {
   type CheckoutResolution,
   type CheckoutResolver,
 };
+
+/** Opaque keyed checkout reference: deterministic within one private home without exposing a path. */
+export function checkoutPublicRef(homeIdentity: string, checkoutKey: string): string {
+  return sha256HexText(`argos.v2.checkout\u0000${homeIdentity}\u0000${checkoutKey}`);
+}
+
+export interface CheckoutAcknowledgementRecord {
+  readonly runId: string;
+  readonly attempt: string;
+  readonly generation: number;
+  readonly checkout: string;
+  readonly acknowledgedAt: number;
+  readonly mode: WorkerWriteMode;
+}
+
+export interface RunCheckoutBlockerDiagnostic {
+  readonly runId: string;
+  /** Present only when the blocking owner has an assigned attempt record. */
+  readonly attemptId?: string;
+  readonly attemptNumber?: number;
+  readonly generation?: number;
+  readonly checkout?: string;
+}
+
+export interface RunCheckoutRequestDiagnostic {
+  readonly operationKey: string;
+  readonly branchPath: string;
+  readonly ordinal: number;
+  readonly attempt: number;
+  readonly mode: WorkerWriteMode;
+  readonly state: "waiting" | "held";
+  readonly reason: "queue" | "capacity" | "inspection_hold";
+  readonly exclusive: boolean;
+  readonly checkout: string;
+  /** Present only once an attempt has been assigned/admitted. */
+  readonly attemptId?: string;
+  readonly generation?: number;
+  readonly blockingRunId?: string;
+  readonly blockingAttemptId?: string;
+  readonly blockingGeneration?: number;
+}
+
+export interface V2RunCheckoutDiagnostic {
+  readonly enforcesReadOnly: false;
+  readonly enforcesWorktreeIsolation: false;
+  readonly requests: readonly RunCheckoutRequestDiagnostic[];
+}
 
 /** Validate a stored checkout snapshot, failing closed with a stable run-state error. */
 export function requireCheckoutIdentity(

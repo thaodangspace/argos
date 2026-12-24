@@ -315,6 +315,8 @@ export interface V2RootTaskServices {
   ) => Promise<void> | void;
   readonly hooks?: V2WorkflowHooks;
   readonly notifyWorkChanged?: () => void;
+  /** Internal mapping from a canonical checkout key to its opaque public reference. */
+  readonly checkoutRef?: (checkoutKey: string) => string;
 }
 
 type RootRuntime = TaskRuntime<V2RootTaskInput, V2RootCheckpoint, V2RootTaskResult, object>;
@@ -329,6 +331,37 @@ interface RootDocsSnapshot {
 function failure(code: V2ErrorCode, message: string): Failure {
   const clean = message.replaceAll("\0", " ").slice(0, 500);
   return { code, message: clean.length === 0 ? code : clean };
+}
+
+function maybeAppendCheckoutHeldEvent(
+  historyDraft: V2HistoryDocumentValue,
+  eventsDraft: EventsDocumentValue,
+  attempt: import("./documents.js").V2WorkerAttemptState | undefined,
+  wasHeld: boolean,
+  at: number,
+  limits: V2PolicyLimits,
+  services: V2RootTaskServices,
+): void {
+  if (wasHeld || attempt === undefined || attempt.inspectionHold !== true) return;
+  const key = attempt.checkout?.key;
+  if (key === undefined || attempt.generation === undefined || attempt.generation < 1) return;
+  if (!isAgentWriteMode(attempt.workerWriteMode)) return;
+  if (services.checkoutRef === undefined) return;
+  appendRunEvent(
+    historyDraft,
+    eventsDraft,
+    {
+      kind: "checkout_held",
+      operationKey: attempt.operationKey,
+      attemptId: attempt.launchId,
+      mode: attempt.workerWriteMode,
+      generation: attempt.generation,
+      checkout: services.checkoutRef(key),
+      reason: "inspection_hold",
+    },
+    at,
+    limits,
+  );
 }
 
 function validatedFailure(value: unknown, fallbackMessage: string): Failure {
@@ -2563,10 +2596,12 @@ export function createWorkflowRootTaskDefinition(
           }
           if (updates.length === 0) {
             if (drafts.history.status !== "suspended") {
-              drafts.history.status = "running";
+              const nextStatus = deriveActiveRunStatus(drafts.history);
+              drafts.history.status = nextStatus;
               drafts.history.updatedAt = commitNow;
-              drafts.run.status = "running";
+              drafts.run.status = nextStatus;
               drafts.run.updatedAt = commitNow;
+              drafts.run.cursor = drafts.history.cursor;
             }
             return {
               status: "running",
@@ -3186,6 +3221,11 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 input.runId,
                 emptyHistoryDocSeed(input.runId),
               )) as unknown as V2HistoryDocumentValue;
+              const eventsDraft = (await tx.doc(
+                EventsDocumentFamily,
+                input.runId,
+                emptyEventsDocSeed(input.runId),
+              )) as unknown as EventsDocumentValue;
               validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, input.runId);
               if (historyDraft.fence.cancelled || isTerminalStatus(historyDraft.status)) {
                 return {
@@ -3203,6 +3243,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   : fail;
               const attempt = findWorkerAttempt(historyDraft, input.launchId);
               if (attempt !== undefined) {
+                const wasHeld = attempt.inspectionHold === true;
                 const possibleLaunch = attemptHasPossibleWorker(attempt);
                 const inspectionHold =
                   possibleLaunch &&
@@ -3219,6 +3260,15 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                     ...(inspectionHold ? { inspectionHold: true } : {}),
                   },
                   commitNow,
+                );
+                maybeAppendCheckoutHeldEvent(
+                  historyDraft,
+                  eventsDraft,
+                  attempt,
+                  wasHeld,
+                  commitNow,
+                  limitsForRun(docs.run),
+                  services,
                 );
               }
               const fatalEntry = historyDraft.entries.find((candidate) => candidate.key === input.operationKey);
@@ -3261,6 +3311,11 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 input.runId,
                 emptyHistoryDocSeed(input.runId),
               )) as unknown as V2HistoryDocumentValue;
+              const eventsDraft = (await tx.doc(
+                EventsDocumentFamily,
+                input.runId,
+                emptyEventsDocSeed(input.runId),
+              )) as unknown as EventsDocumentValue;
               validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, input.runId);
               if (historyDraft.fence.cancelled || isTerminalStatus(historyDraft.status)) {
                 return {
@@ -3278,6 +3333,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 const commitNow = services.now();
                 const deadlineAttempt = findWorkerAttempt(historyDraft, input.launchId);
                 if (deadlineAttempt !== undefined) {
+                  const wasHeld = deadlineAttempt.inspectionHold === true;
                   const possibleLaunch = attemptHasPossibleWorker(deadlineAttempt);
                   const inspectionHold =
                     possibleLaunch &&
@@ -3294,6 +3350,15 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                       ...(inspectionHold ? { inspectionHold: true } : {}),
                     },
                     commitNow,
+                  );
+                  maybeAppendCheckoutHeldEvent(
+                    historyDraft,
+                    eventsDraft,
+                    deadlineAttempt,
+                    wasHeld,
+                    commitNow,
+                    limitsForRun(docs.run),
+                    services,
                   );
                 }
                 const deadlineEntry = historyDraft.entries.find((candidate) => candidate.key === input.operationKey);
@@ -3351,6 +3416,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 };
               }
               if (attempt !== undefined) {
+                const wasHeld = attempt.inspectionHold === true;
                 const possibleLaunch = attemptHasPossibleWorker(attempt);
                 const writerPossible = possibleLaunch && attempt.workerWriteMode !== "read-only";
                 // Any failed writer outcome may have edited the checkout: no automatic retry and,
@@ -3382,6 +3448,15 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                     ...(inspectionHold ? { inspectionHold: true } : {}),
                   },
                   services.now(),
+                );
+                maybeAppendCheckoutHeldEvent(
+                  historyDraft,
+                  eventsDraft,
+                  attempt,
+                  wasHeld,
+                  services.now(),
+                  limitsForRun(docs.run),
+                  services,
                 );
               }
               if (!isRecoverableOperationFailure(envelope.failure.code)) {

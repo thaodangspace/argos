@@ -666,6 +666,56 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     if (typeof inspectionHoldRaw !== "boolean") invalid(`${label}.inspectionHold must be a boolean`);
     inspectionHold = inspectionHoldRaw;
   }
+  const acknowledgementRaw = raw["checkoutAcknowledgement"];
+  let checkoutAcknowledgement:
+    | {
+        readonly version: 1;
+        readonly acknowledgedAt: number;
+        readonly generation: number;
+        readonly checkout: string;
+      }
+    | undefined;
+  if (acknowledgementRaw !== undefined) {
+    if (!isRecord(acknowledgementRaw)) invalid(`${label}.checkoutAcknowledgement must be an object`);
+    const ackKeys = Object.keys(acknowledgementRaw).sort();
+    const expectedAckKeys = ["acknowledgedAt", "checkout", "generation", "version"];
+    if (ackKeys.length !== expectedAckKeys.length || ackKeys.some((key, i) => key !== expectedAckKeys[i])) {
+      invalid(`${label}.checkoutAcknowledgement has unexpected fields`);
+    }
+    if (acknowledgementRaw["version"] !== 1) {
+      invalid(`${label}.checkoutAcknowledgement.version must be 1`);
+    }
+    const acknowledgedAt = requireNumber(
+      acknowledgementRaw["acknowledgedAt"],
+      `${label}.checkoutAcknowledgement.acknowledgedAt`,
+      0,
+    );
+    const acknowledgementGeneration = requireNumber(
+      acknowledgementRaw["generation"],
+      `${label}.checkoutAcknowledgement.generation`,
+      1,
+    );
+    const acknowledgementCheckout = requireString(
+      acknowledgementRaw["checkout"],
+      `${label}.checkoutAcknowledgement.checkout`,
+      64,
+    );
+    if (!/^[0-9a-f]{64}$/u.test(acknowledgementCheckout)) {
+      invalid(`${label}.checkoutAcknowledgement.checkout is invalid`);
+    }
+    if (
+      inspectionHoldRaw === true ||
+      (generation !== undefined && acknowledgementGeneration !== generation)
+    ) {
+      invalid(`${label}.checkoutAcknowledgement is inconsistent with its hold/generation`);
+    }
+    checkoutAcknowledgement = {
+      version: 1,
+      acknowledgedAt,
+      generation: acknowledgementGeneration,
+      checkout: acknowledgementCheckout,
+    };
+  }
   const handle = validateWorkerHandle(raw["handle"] ?? null, `${label}.handle`);
   const failureRaw = raw["failure"] ?? null;
   const failure = failureRaw === null ? null : validateFailure(failureRaw, `${label}.failure`);
@@ -707,6 +757,7 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     ...(durableOutcome === undefined ? {} : { durableOutcome }),
     ...(stopVerified === undefined ? {} : { stopVerified }),
     ...(inspectionHold === undefined ? {} : { inspectionHold }),
+    ...(checkoutAcknowledgement === undefined ? {} : { checkoutAcknowledgement }),
     handle,
     failure,
     retryEligible,

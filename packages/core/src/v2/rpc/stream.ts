@@ -16,6 +16,7 @@ import {
 } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
+import type { V2RunCheckoutDiagnostic } from "../durable/checkout.js";
 import { selectEventWindow } from "../durable/events.js";
 import {
   EventsWatchParamsSchema,
@@ -38,6 +39,7 @@ export interface V2WatchRpcHost extends V2RunRpcHost {
     readonly state: RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
     readonly events?: EventEnvelopeType[];
+    readonly checkout?: V2RunCheckoutDiagnostic;
   }>;
   getEvents?(runId: string): Promise<EventEnvelopeType[]>;
   listRunGates?(runId: string): Promise<GateDocumentValue[]>;
@@ -49,6 +51,7 @@ interface WatchSnapshot {
   readonly state: RunStateEnvelope | undefined;
   readonly gates: GateDocumentValue[];
   readonly events: EventEnvelopeType[];
+  readonly checkout?: V2RunCheckoutDiagnostic;
 }
 
 function sourceFromState(state: RunStateEnvelope): RunSummarySource {
@@ -78,6 +81,7 @@ async function readWatchSnapshot(
       state: inspection.state,
       gates: inspection.gates,
       events: events ?? [],
+      ...(inspection.checkout === undefined ? {} : { checkout: inspection.checkout }),
     };
   }
   if (host.getRunState === undefined) return undefined;
@@ -250,8 +254,9 @@ function snapshotFrame(
   state: RunStateEnvelope,
   history: V2HistoryDocumentValue | undefined,
   gates: readonly GateDocumentValue[],
+  checkout?: V2RunCheckoutDiagnostic,
 ): WatchFrame {
-  const detail: RunDetail = buildRunDetail(source, state, history, gates);
+  const detail: RunDetail = buildRunDetail(source, state, history, gates, checkout);
   return parseStrictResult(
     WatchSnapshotResultSchema,
     {
@@ -320,7 +325,9 @@ export async function streamRunWatch(
     let cursor = state.cursor;
 
     if (parsed.snapshot === true) {
-      const ok = await emit(snapshotFrame(source, state, initial.history, initial.gates));
+      const ok = await emit(
+        snapshotFrame(source, state, initial.history, initial.gates, initial.checkout),
+      );
       if (!ok) return;
     } else {
       const selection = selectEventWindow(initial.events, state.cursor, parsed.after);

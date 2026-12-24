@@ -14,6 +14,8 @@ import { randomBytes } from "node:crypto";
 import { ArgosV2Error, type V2ErrorCode } from "../errors.js";
 import type { EventEnvelope, RunStateEnvelope } from "../contracts.js";
 import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
+import type { V2RunCheckoutDiagnostic } from "../durable/checkout.js";
+import type { CheckoutAcknowledgementRecord } from "../durable/checkout.js";
 import type { GateDecisionRecord, GateDecisionRequestOptions } from "../durable/gates.js";
 import { createHcClient } from "../../hc/client.js";
 import { normalizeHcRoutingEnv } from "../routing.js";
@@ -97,7 +99,14 @@ export interface V2DaemonHost {
     readonly state: RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
     readonly events?: EventEnvelope[];
+    readonly checkout?: V2RunCheckoutDiagnostic;
   }>;
+  acknowledgeCheckout?(
+    runId: string,
+    attempt: string,
+    generation: number,
+    checkout: string,
+  ): Promise<CheckoutAcknowledgementRecord>;
   decideGate?(
     runId: string,
     gateId: string,

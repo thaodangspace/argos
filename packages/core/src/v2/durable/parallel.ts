@@ -191,6 +191,10 @@ function normalizeQueueEntry(value: unknown, index: number): V2CheckoutQueueEntr
   if (waiting !== "waiting") {
     throw new ArgosV2Error("invalid_run_state", `${label}.waiting is invalid`);
   }
+  const waitingNotifiedRaw = raw["waitingNotified"];
+  if (waitingNotifiedRaw !== undefined && typeof waitingNotifiedRaw !== "boolean") {
+    throw new ArgosV2Error("invalid_run_state", `${label}.waitingNotified must be a boolean`);
+  }
   return {
     ticket: boundedInteger(raw["ticket"], `${label}.ticket`, 1),
     checkoutKey,
@@ -209,6 +213,7 @@ function normalizeQueueEntry(value: unknown, index: number): V2CheckoutQueueEntr
     ...(typeof raw["chargeWorker"] === "boolean" ? { chargeWorker: raw["chargeWorker"] } : {}),
     ...(typeof raw["chargeAttempt"] === "boolean" ? { chargeAttempt: raw["chargeAttempt"] } : {}),
     waiting: "waiting",
+    ...(waitingNotifiedRaw === true ? { waitingNotified: true } : {}),
     createdAt: boundedInteger(raw["createdAt"], `${label}.createdAt`, 0),
     deadlineAt: boundedInteger(raw["deadlineAt"], `${label}.deadlineAt`, 0),
   };

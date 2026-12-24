@@ -54,13 +54,67 @@ async function writeFrame(io: V2CliIo, jsonl: boolean, frame: WatchFrame): Promi
   if (jsonl) {
     text = `${JSON.stringify(frame)}\n`;
   } else if (frame.type === "event") {
-    const detail = frame.detail === undefined ? "" : ` detail=${JSON.stringify(frame.detail)}`;
-    text = `event cursor=${String(frame.cursor)} ${frame.event.kind}${detail}\n`;
+    const event = frame.event;
+    if (event.kind === "checkout_waiting") {
+      const blocker =
+        (event.blockingRunId === undefined ? "" : ` blockingRun=${event.blockingRunId}`) +
+        (event.blockingAttemptId === undefined
+          ? ""
+          : ` blockingAttempt=${event.blockingAttemptId}`) +
+        (event.blockingGeneration === undefined
+          ? ""
+          : ` blockingGeneration=${String(event.blockingGeneration)}`);
+      text =
+        `event cursor=${String(frame.cursor)} checkout_waiting operationKey=${event.operationKey} ` +
+        `mode=${event.mode} reason=${event.reason} checkout=${event.checkout}${blocker}\n`;
+    } else if (event.kind === "checkout_held") {
+      text =
+        `event cursor=${String(frame.cursor)} checkout_held operationKey=${event.operationKey} ` +
+        `attempt=${event.attemptId} mode=${event.mode} generation=${String(event.generation)} ` +
+        `reason=${event.reason} checkout=${event.checkout}\n`;
+    } else if (event.kind === "checkout_acknowledged") {
+      text =
+        `event cursor=${String(frame.cursor)} checkout_acknowledged operationKey=${event.operationKey} ` +
+        `attempt=${event.attemptId} mode=${event.mode} generation=${String(event.generation)} ` +
+        `checkout=${event.checkout}\n`;
+    } else {
+      const detail = frame.detail === undefined ? "" : ` detail=${JSON.stringify(frame.detail)}`;
+      text = `event cursor=${String(frame.cursor)} ${event.kind}${detail}\n`;
+    }
   } else if (frame.type === "snapshot") {
     const run = frame.run;
+    const waiting =
+      run.checkout?.requests.filter((request) => request.state === "waiting").length ?? 0;
+    const held =
+      run.checkout?.requests.filter((request) => request.state === "held").length ?? 0;
+    const enforcement =
+      run.checkout === undefined
+        ? ""
+        : ` enforcesReadOnly=${String(run.checkout.enforcesReadOnly)} enforcesWorktreeIsolation=${String(run.checkout.enforcesWorktreeIsolation)}`;
     text =
       `snapshot run=${run.runId} ${run.status} cursor=${String(run.cursor)} ` +
-      `operations=${String(run.operations?.length ?? 0)} gates=${String(run.gates?.length ?? 0)}\n`;
+      `operations=${String(run.operations?.length ?? 0)} gates=${String(run.gates?.length ?? 0)} ` +
+      `attempts=${String(run.attempts?.length ?? 0)} waiting=${String(waiting)} held=${String(held)}` +
+      `${enforcement}\n`;
+    for (const request of run.checkout?.requests ?? []) {
+      const attempt = request.attemptId === undefined ? "-" : request.attemptId;
+      const generation =
+        request.generation === undefined ? "-" : String(request.generation);
+      const blockers: string[] = [];
+      if (request.blockingRunId !== undefined) {
+        blockers.push(`blockingRun=${request.blockingRunId}`);
+      }
+      if (request.blockingAttemptId !== undefined) {
+        blockers.push(`blockingAttempt=${request.blockingAttemptId}`);
+      }
+      if (request.blockingGeneration !== undefined) {
+        blockers.push(`blockingGeneration=${String(request.blockingGeneration)}`);
+      }
+      const suffix = blockers.length === 0 ? "" : ` ${blockers.join(" ")}`;
+      text +=
+        `  checkout ${request.state} mode=${request.mode} reason=${request.reason} ` +
+        `attempt=${attempt} generation=${generation} checkout=${request.checkout}${suffix}\n`;
+    }
   } else {
     text =
       `watch_end run=${frame.runId} ${frame.status} cursor=${String(frame.cursor)} ` +

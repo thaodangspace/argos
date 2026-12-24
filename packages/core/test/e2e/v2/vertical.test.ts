@@ -910,7 +910,7 @@ describe("v2 Phase 11 vertical CLI slice", () => {
   );
 
   it(
-    "kills after committed launch crossing before remote creation, then launches each call once",
+    "holds a committed launch crossing with no observed terminal as launch_uncertain across restart and launches nothing",
     async () => {
       const fixture = makeFixture();
       const first = await startBootstrap(fixture, "after-intent");
@@ -925,17 +925,31 @@ describe("v2 Phase 11 vertical CLI slice", () => {
       expect(ledgerRecords(fixture)).toHaveLength(0);
 
       const restarted = await startBootstrap(fixture, "none");
-      await assertCompletedRun(fixture, runId, "after-intent");
-      const ledger = ledgerRecords(fixture);
-      expect(ledger).toHaveLength(2);
-      expect(ledger.map((record) => record.labels["argos/v2/operation"]).sort()).toEqual(
-        [operationLabel(runId, 0), operationLabel(runId, 1)].sort(),
-      );
-      await waitUntil(
-        () => ledgerRecords(fixture).length === 2,
-        5_000,
-        "stable two-launch ledger",
-      );
+      const waited = await waitCli(fixture, runId);
+      expect(waited.code, waited.stderr).toBe(0);
+      const result = JSON.parse(waited.stdout) as Record<string, unknown>;
+      expect(result).toMatchObject({ runId, status: "suspended", terminal: false });
+      expect(result["suspensionReason"]).toContain("launch_uncertain");
+      expect(ledgerRecords(fixture)).toHaveLength(0);
+
+      const status = await runCli(fixture, ["status", runId, "--json"]);
+      expect(status.code, status.stderr).toBe(0);
+      const statusJson = JSON.parse(status.stdout) as {
+        readonly run: {
+          readonly status: string;
+          readonly attempts: Array<Record<string, unknown>>;
+          readonly unresolvedWorkers: Array<Record<string, unknown>>;
+        };
+      };
+      expect(statusJson.run.status).toBe("suspended");
+      expect(statusJson.run.attempts).toHaveLength(1);
+      expect(statusJson.run.attempts[0]).toMatchObject({
+        crossed: true,
+        cleanup: "unresolved",
+      });
+      expect(statusJson.run.unresolvedWorkers).toHaveLength(1);
+      expect(statusJson.run.unresolvedWorkers[0]?.["reason"]).toContain("launch_uncertain");
+      expect(ledgerRecords(fixture)).toHaveLength(0);
       await killHandle(restarted);
     },
     120_000,

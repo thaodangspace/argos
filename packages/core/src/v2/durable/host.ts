@@ -108,13 +108,21 @@ import {
   type WorkerAttemptEnvironment,
   type WorkerLaunchRecheck,
 } from "./worker.js";
-import { recordWorkerAttemptIntent, workerAttemptRequestFromHistory } from "./attempts.js";
+import {
+  attemptStopVerified,
+  findWorkerAttempt,
+  markCheckoutHoldAcknowledged,
+  recordWorkerAttemptIntent,
+  workerAttemptRequestFromHistory,
+} from "./attempts.js";
 import { reconcileCancelledRun, RunLaunchFence } from "./cancel.js";
 import {
   admitCheckoutRequest,
   capacityWriterBarrierActive,
+  checkoutLeaseMatchesAttempt,
   enqueueCheckoutRequest,
   reconcileHomeCheckoutQueue,
+  releaseAttemptCheckout,
   releaseTerminalActiveWorkers,
   setHomeCapacityState,
   updateCheckoutLeaseTerminal,
@@ -123,14 +131,19 @@ import {
 import {
   checkoutIdentityError,
   checkoutMatchesProjectRoot,
+  checkoutPublicRef,
   legacyAttemptPossiblyLive,
   mapLegacyCheckoutOwner,
   requestCheckoutIdentity,
   requireCheckoutIdentity,
   sameCheckoutIdentity,
   copyCheckoutIdentity,
+  type CheckoutAcknowledgementRecord,
   type CheckoutIdentitySnapshot,
   type CheckoutResolver,
+  type RunCheckoutBlockerDiagnostic,
+  type RunCheckoutRequestDiagnostic,
+  type V2RunCheckoutDiagnostic,
 } from "./checkout.js";
 import {
   resolveCheckoutIdentity,
@@ -433,6 +446,158 @@ function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean
 /** SDK operations supported by the Phase 13 workflow evaluator. */
 const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "parallel", "gate", "sleep"] as const;
 
+function checkoutBlockerFromLease(
+  lease: V2CheckoutLease,
+  homeIdentity: string,
+): RunCheckoutBlockerDiagnostic {
+  return {
+    runId: lease.runId,
+    attemptId: lease.launchId,
+    attemptNumber: lease.attempt,
+    generation: lease.generation,
+    checkout: checkoutPublicRef(homeIdentity, lease.checkoutKey),
+  };
+}
+
+/**
+ * Build the bounded public checkout diagnostics for one run inside the status snapshot
+ * transaction: waiting queue entries (with an assigned blocker when one exists) and inspection
+ * holds (including durable holds retained across restart). Paths never leave this function.
+ */
+function buildRunCheckoutDiagnostic(
+  homeIdentity: string,
+  runId: string,
+  history: V2HistoryDocumentValue | undefined,
+  capacity: Partial<CapacityDocumentValue> | undefined,
+  runCheckoutKey: string | undefined,
+): V2RunCheckoutDiagnostic {
+  if (history === undefined) {
+    return { enforcesReadOnly: false, enforcesWorktreeIsolation: false, requests: [] };
+  }
+  const queue = Array.isArray(capacity?.queue) ? capacity.queue : [];
+  const leases = capacity?.checkoutLeases ?? {};
+  const exclusive = capacity?.exclusiveCheckouts ?? {};
+  const workers = capacity?.checkoutWorkers ?? {};
+  const requests: RunCheckoutRequestDiagnostic[] = [];
+
+  for (const attempt of history.workerAttempts) {
+    if (attempt.inspectionHold !== true) continue;
+    const key = attempt.checkout?.key ?? runCheckoutKey;
+    if (key === undefined) continue;
+    const lease = leases[attempt.launchId];
+    const generation = attempt.generation ?? lease?.generation;
+    const mode = isAgentWriteMode(attempt.workerWriteMode) ? attempt.workerWriteMode : "read-only";
+    requests.push({
+      operationKey: attempt.operationKey,
+      branchPath: attempt.branchPath,
+      ordinal: attempt.ordinal,
+      attempt: attempt.attempt,
+      mode,
+      state: "held",
+      reason: "inspection_hold",
+      exclusive: attempt.exclusiveCheckout,
+      checkout: checkoutPublicRef(homeIdentity, key),
+      attemptId: attempt.launchId,
+      ...(generation === undefined || generation < 1 ? {} : { generation }),
+      blockingRunId: runId,
+      blockingAttemptId: attempt.launchId,
+      ...(generation === undefined || generation < 1 ? {} : { blockingGeneration: generation }),
+    });
+  }
+
+  for (const entry of history.entries) {
+    if (entry.kind !== "agent" || entry.status !== "pending" || entry.workerReserved !== false) {
+      continue;
+    }
+    const queued = queue.find(
+      (candidate) =>
+        candidate.runId === runId &&
+        candidate.operationKey === entry.key &&
+        candidate.branchPath === entry.branchPath &&
+        candidate.ordinal === entry.ordinal &&
+        candidate.attempt === entry.attempt,
+    );
+    if (queued === undefined) continue;
+    const key = queued.checkoutKey;
+    const checkout = checkoutPublicRef(homeIdentity, key);
+    const earlierAny = queue.some(
+      (candidate) => candidate.checkoutKey === key && candidate.ticket < queued.ticket,
+    );
+    const earlierExclusive = queue.some(
+      (candidate) =>
+        candidate.checkoutKey === key &&
+        candidate.ticket < queued.ticket &&
+        candidate.exclusive,
+    );
+    const holderLaunch = exclusive[key];
+    const activeReaders = workers[key] ?? 0;
+    let reason: "queue" | "capacity";
+    let blocker: RunCheckoutBlockerDiagnostic | undefined;
+    if (queued.exclusive) {
+      if (earlierAny || activeReaders > 0 || holderLaunch !== undefined) {
+        reason = "queue";
+        if (holderLaunch !== undefined) {
+          const holderLease = leases[holderLaunch];
+          if (holderLease !== undefined) blocker = checkoutBlockerFromLease(holderLease, homeIdentity);
+        }
+        if (blocker === undefined && earlierAny) {
+          const earlier = queue
+            .filter((candidate) => candidate.checkoutKey === key && candidate.ticket < queued.ticket)
+            .sort((left, right) => left.ticket - right.ticket)[0];
+          if (earlier !== undefined) blocker = { runId: earlier.runId, checkout };
+        }
+        if (blocker === undefined && activeReaders > 0) {
+          const active = Object.values(leases)
+            .filter((lease) => lease.checkoutKey === key)
+            .sort(
+              (left, right) =>
+                left.generation - right.generation || left.launchId.localeCompare(right.launchId),
+            )[0];
+          if (active !== undefined) blocker = checkoutBlockerFromLease(active, homeIdentity);
+        }
+      } else {
+        reason = "capacity";
+      }
+    } else if (earlierExclusive || holderLaunch !== undefined) {
+      reason = "queue";
+      if (holderLaunch !== undefined) {
+        const holderLease = leases[holderLaunch];
+        if (holderLease !== undefined) blocker = checkoutBlockerFromLease(holderLease, homeIdentity);
+      }
+      if (blocker === undefined && earlierExclusive) {
+        const earlier = queue
+          .filter(
+            (candidate) =>
+              candidate.checkoutKey === key &&
+              candidate.ticket < queued.ticket &&
+              candidate.exclusive,
+          )
+          .sort((left, right) => left.ticket - right.ticket)[0];
+        if (earlier !== undefined) blocker = { runId: earlier.runId, checkout };
+      }
+    } else {
+      reason = "capacity";
+    }
+    requests.push({
+      operationKey: entry.key,
+      branchPath: entry.branchPath,
+      ordinal: entry.ordinal,
+      attempt: entry.attempt,
+      mode: queued.mode,
+      state: "waiting",
+      reason,
+      exclusive: queued.exclusive,
+      checkout,
+      ...(blocker?.runId === undefined ? {} : { blockingRunId: blocker.runId }),
+      ...(blocker?.attemptId === undefined ? {} : { blockingAttemptId: blocker.attemptId }),
+      ...(blocker?.generation === undefined
+        ? {}
+        : { blockingGeneration: blocker.generation }),
+    });
+  }
+  return { enforcesReadOnly: false, enforcesWorktreeIsolation: false, requests };
+}
+
 // ------------------------------------------------------------------ host
 
 export class V2Host {
@@ -582,6 +747,7 @@ export class V2Host {
         notifyWorkChanged: () => {
           hostRef?.notifyWorkChanged();
         },
+        checkoutRef: (checkoutKey) => checkoutPublicRef(home.identity, checkoutKey),
       };
       const operationTask = createWorkflowOperationTaskDefinition(services);
       workflowRootTask = createWorkflowRootTaskDefinition(services, operationTask);
@@ -2570,6 +2736,62 @@ export class V2Host {
         allowEnqueue: true,
       });
       if (result.kind === "waiting") {
+        const capacity = (await tx.doc(CapacityDoc)) as unknown as CapacityDocumentValue;
+        const queueEntry = capacity.queue.find(
+          (candidate) =>
+            candidate.runId === runId &&
+            candidate.operationKey === draftEntry.key &&
+            candidate.branchPath === draftEntry.branchPath &&
+            candidate.ordinal === draftEntry.ordinal &&
+            candidate.attempt === draftEntry.attempt,
+        );
+        if (queueEntry !== undefined && queueEntry.waitingNotified !== true) {
+          queueEntry.waitingNotified = true;
+          const eventsDraft = (await tx.doc(
+            EventsDocumentFamily,
+            runId,
+            emptyEventsDocSeed(runId),
+          )) as unknown as EventsDocumentValue;
+          const checkoutRef = checkoutPublicRef(this.#home.identity, queueEntry.checkoutKey);
+          const diagnostic = buildRunCheckoutDiagnostic(
+            this.#home.identity,
+            runId,
+            historyDraft,
+            capacity,
+            runDraft.checkout === undefined ? runDraft.projectRoot : runDraft.checkout.key,
+          );
+          const waiting = diagnostic.requests.find(
+            (request) =>
+              request.state === "waiting" && request.operationKey === draftEntry.key,
+          );
+          appendRunEvent(
+            historyDraft,
+            eventsDraft,
+            {
+              kind: "checkout_waiting",
+              operationKey: draftEntry.key,
+              branchPath: draftEntry.branchPath,
+              mode: launchRequest.workerWriteMode,
+              reason: result.reason,
+              checkout: checkoutRef,
+              ...(waiting?.blockingRunId === undefined
+                ? {}
+                : { blockingRunId: waiting.blockingRunId }),
+              ...(waiting?.blockingAttemptId === undefined
+                ? {}
+                : { blockingAttemptId: waiting.blockingAttemptId }),
+              ...(waiting?.blockingGeneration === undefined
+                ? {}
+                : { blockingGeneration: waiting.blockingGeneration }),
+            },
+            now,
+            limits,
+          );
+          historyDraft.updatedAt = now;
+          projectHistoryOntoRun(historyDraft, runDraft);
+          runDraft.updatedAt = now;
+          runDraft.cursor = historyDraft.cursor;
+        }
         outcome = { kind: "waiting" };
         return;
       }
@@ -3029,6 +3251,7 @@ export class V2Host {
     readonly state: import("../contracts.js").RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
     readonly events: EventEnvelope[];
+    readonly checkout: V2RunCheckoutDiagnostic;
   }> {
     this.#assertOpen();
     return await this.#harness.commit(async (tx: Tx) => {
@@ -3067,7 +3290,19 @@ export class V2Host {
       const state = run === undefined ? undefined : runStateEnvelopeFor(run, history);
       const gates =
         history === undefined ? [] : await this.#gateDocumentsInTx(tx, runId, true);
-      return { run, history, state, gates, events };
+      const capacity = (await tx.doc(CapacityDoc)) as unknown as CapacityDocumentValue;
+      const runCheckoutKey =
+        run?.checkout === undefined
+          ? run?.projectRoot
+          : requireCheckoutIdentity(run.checkout, "run checkout identity").key;
+      const checkout = buildRunCheckoutDiagnostic(
+        this.#home.identity,
+        runId,
+        history,
+        capacity,
+        runCheckoutKey,
+      );
+      return { run, history, state, gates, events, checkout };
     }, this.#context);
   }
 
@@ -3345,7 +3580,9 @@ export class V2Host {
           throw new ArgosV2Error("run_terminal", "the run is already terminal");
         }
         const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
-        markRunCancelled(historyDraft, runDraft, eventsDraft, now, limits);
+        markRunCancelled(historyDraft, runDraft, eventsDraft, now, limits, {
+          checkoutRef: (checkoutKey) => checkoutPublicRef(this.#home.identity, checkoutKey),
+        });
         await releaseTerminalActiveWorkers(tx, historyDraft, now);
         const numeric = Number(runDraft.rootTaskId);
         if (Number.isInteger(numeric)) rootTaskId = numeric;
@@ -3802,6 +4039,234 @@ export class V2Host {
       throw new ArgosV2Error("internal_error", "the gate decision did not commit");
     }
     return result;
+  }
+
+  /**
+   * Explicit operator acknowledgement of the current held checkout owner after inspecting the
+   * actual checkout. Re-resolves the canonical identity, compares the full held owner and its
+   * verified termination proof inside one commit, refuses any mismatch/stale/live/uncertain state
+   * without mutation, releases only the matching hold and wakes successors. Failure is preserved
+   * and an acknowledgement is never a retry.
+   */
+  async acknowledgeCheckout(
+    runId: string,
+    attemptId: string,
+    generation: number,
+    checkoutRef: string,
+  ): Promise<CheckoutAcknowledgementRecord> {
+    this.#assertOpen();
+    const requireText = (value: unknown, label: string, max: number): string => {
+      if (
+        typeof value !== "string" ||
+        value.length === 0 ||
+        value.length > max ||
+        value.includes("\0")
+      ) {
+        throw new ArgosV2Error(
+          "invalid_request",
+          `${label} must be 1..${String(max)} NUL-free characters`,
+        );
+      }
+      return value;
+    };
+    const checkedRunId = requireText(runId, "runId", 128);
+    const checkedAttemptId = requireText(attemptId, "attempt", 2_048);
+    if (!Number.isSafeInteger(generation) || generation < 1) {
+      throw new ArgosV2Error("invalid_request", "generation must be a positive safe integer");
+    }
+    if (typeof checkoutRef !== "string" || !/^[0-9a-f]{64}$/u.test(checkoutRef)) {
+      throw new ArgosV2Error("invalid_request", "checkout must be a bounded opaque checkout reference");
+    }
+    const authRequest = {
+      requestId: `checkout-acknowledge:${checkedRunId}:${checkedAttemptId}`,
+      source: "",
+      cwd: "",
+      runId: checkedRunId,
+      attempt: checkedAttemptId,
+      generation,
+      checkout: checkoutRef,
+    } as unknown as AdmitWorkflowRequest;
+    try {
+      await this.#authenticate(authRequest);
+    } catch {
+      throw new ArgosV2Error("unauthorized", "the checkout acknowledgement is not authorized", {
+        runId: checkedRunId,
+      });
+    }
+
+    let record: CheckoutAcknowledgementRecord | undefined;
+    await this.#fence.run(checkedRunId, async () => {
+      const runSnapshot = await this.#harness.snapshot(
+        RunDocumentFamily,
+        checkedRunId,
+        this.#context,
+      );
+      if (runSnapshot === undefined || runSnapshot.runId === "") {
+        throw new ArgosV2Error("run_unknown", "no run has that id", { runId: checkedRunId });
+      }
+      const run = runSnapshot as RunDocumentValue;
+      const historySnapshot = await this.#harness.snapshot(
+        HistoryDocumentFamily,
+        checkedRunId,
+        this.#context,
+      );
+      if (historySnapshot === undefined || historySnapshot.runId === "") {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "the run has no workflow history to acknowledge",
+          { runId: checkedRunId },
+        );
+      }
+      const resolved = this.#checkoutForProject(run.projectRoot);
+      await this.#harness.commit(async (tx: Tx) => {
+        const runDraft = (await tx.doc(
+          RunDocumentFamily,
+          checkedRunId,
+          emptyRunDocSeed(),
+        )) as unknown as RunDocumentValue;
+        if (runDraft.runId === "") {
+          throw new ArgosV2Error("run_unknown", "no run has that id", { runId: checkedRunId });
+        }
+        const historyDraft = (await tx.doc(
+          HistoryDocumentFamily,
+          checkedRunId,
+          emptyHistoryDocSeed(checkedRunId),
+        )) as unknown as V2HistoryDocumentValue;
+        validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, checkedRunId);
+        const conflict = (message: string): never => {
+          throw new ArgosV2Error("request_conflict", message, { runId: checkedRunId });
+        };
+        if (!resolved.ok) {
+          conflict("the current checkout identity could not be verified");
+        }
+        const resolvedIdentity = copyCheckoutIdentity(
+          (resolved as { readonly ok: true; readonly identity: CheckoutIdentitySnapshot }).identity,
+        );
+        if (runDraft.checkout === undefined) {
+          conflict("the run has no verified checkout identity to acknowledge");
+        }
+        const runCheckout = requireCheckoutIdentity(runDraft.checkout, "run checkout identity");
+        if (!sameCheckoutIdentity(runCheckout, resolvedIdentity)) {
+          conflict("the current checkout identity no longer matches the run");
+        }
+        const attempt = findWorkerAttempt(historyDraft, checkedAttemptId);
+        if (attempt === undefined) {
+          conflict("no matching held checkout owner exists for that run and attempt");
+        }
+        const heldAttempt = attempt as import("./documents.js").V2WorkerAttemptState;
+        if (heldAttempt.checkout === undefined) {
+          conflict("the held attempt has no verified checkout identity to acknowledge");
+        }
+        const attemptCheckout = requireCheckoutIdentity(
+          heldAttempt.checkout,
+          "worker attempt checkout identity",
+        );
+        const key = resolvedIdentity.key;
+        if (
+          !sameCheckoutIdentity(attemptCheckout, resolvedIdentity) ||
+          attemptCheckout.key !== key ||
+          checkoutPublicRef(this.#home.identity, key) !== checkoutRef
+        ) {
+          conflict("the supplied checkout reference does not match the current held owner");
+        }
+        const capacity = (await tx.doc(CapacityDoc)) as unknown as CapacityDocumentValue;
+        const lease = capacity.checkoutLeases[checkedAttemptId];
+        if (
+          heldAttempt.inspectionHold !== true ||
+          heldAttempt.checkoutHeld !== true ||
+          heldAttempt.generation !== generation ||
+          lease === undefined ||
+          lease.generation !== generation ||
+          !checkoutLeaseMatchesAttempt(lease, heldAttempt) ||
+          lease.runId !== checkedRunId ||
+          lease.branchPath !== heldAttempt.branchPath ||
+          lease.ordinal !== heldAttempt.ordinal ||
+          lease.checkoutKey !== key ||
+          lease.mode !== heldAttempt.workerWriteMode ||
+          lease.exclusive !== heldAttempt.exclusiveCheckout ||
+          capacity.checkoutOwners[checkedAttemptId] !== key ||
+          (heldAttempt.exclusiveCheckout &&
+            capacity.exclusiveCheckouts[key] !== checkedAttemptId)
+        ) {
+          conflict("the checkout owner or generation is stale or no longer held");
+        }
+        if (
+          (heldAttempt.durableOutcome !== undefined && heldAttempt.durableOutcome !== null) ||
+          heldAttempt.cleanup !== "done" ||
+          !attemptStopVerified(heldAttempt) ||
+          historyDraft.unresolvedWorkers.some((entry) => entry.launchId === checkedAttemptId)
+        ) {
+          conflict("worker termination or cleanup is not yet verified for this held checkout");
+        }
+        const now = this.#clock.now();
+        const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
+        const wasTerminal = isTerminalStatus(historyDraft.status);
+        const mode: WorkerWriteMode = isAgentWriteMode(heldAttempt.workerWriteMode)
+          ? heldAttempt.workerWriteMode
+          : "read-only";
+        await releaseAttemptCheckout(tx, heldAttempt, now);
+        const acknowledged = markCheckoutHoldAcknowledged(
+          historyDraft,
+          checkedAttemptId,
+          generation,
+          checkoutRef,
+          now,
+        );
+        if (acknowledged === undefined || acknowledged.checkoutHeld) {
+          throw new ArgosV2Error(
+            "internal_error",
+            "the checkout acknowledgement did not release its matching hold",
+            { runId: checkedRunId },
+          );
+        }
+        if (!wasTerminal) {
+          const eventsDraft = (await tx.doc(
+            EventsDocumentFamily,
+            checkedRunId,
+            emptyEventsDocSeed(checkedRunId),
+          )) as unknown as EventsDocumentValue;
+          appendRunEvent(
+            historyDraft,
+            eventsDraft,
+            {
+              kind: "checkout_acknowledged",
+              operationKey: heldAttempt.operationKey,
+              attemptId: heldAttempt.launchId,
+              mode,
+              generation,
+              checkout: checkoutRef,
+            },
+            now,
+            limits,
+          );
+          projectHistoryOntoRun(historyDraft, runDraft);
+          historyDraft.updatedAt = Math.max(historyDraft.updatedAt, now);
+          runDraft.updatedAt = Math.max(runDraft.updatedAt, now);
+          runDraft.cursor = historyDraft.cursor;
+        } else {
+          historyDraft.updatedAt = Math.max(historyDraft.updatedAt, now);
+          runDraft.updatedAt = Math.max(runDraft.updatedAt, now);
+          runDraft.cursor = historyDraft.cursor;
+        }
+        record = {
+          runId: checkedRunId,
+          attempt: checkedAttemptId,
+          generation,
+          checkout: checkoutRef,
+          acknowledgedAt: now,
+          mode,
+        };
+      }, this.#context);
+    });
+    if (record === undefined) {
+      throw new ArgosV2Error("internal_error", "the checkout acknowledgement did not commit", {
+        runId: checkedRunId,
+      });
+    }
+    if (this.#writerBarrierActive) await this.#refreshWriterBarrier();
+    this.#harness.resume();
+    this.notifyWorkChanged();
+    return record;
   }
 
   async listRunIds(): Promise<string[]> {

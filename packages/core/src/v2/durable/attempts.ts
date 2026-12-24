@@ -278,6 +278,27 @@ export function markWorkerAttemptOutcome(
   return attempt;
 }
 
+/** Record one explicit acknowledgement bound to the held owner and clear its inspection hold. */
+export function markCheckoutHoldAcknowledged(
+  history: V2HistoryDocumentValue,
+  launchId: string,
+  generation: number,
+  checkout: string,
+  now: number,
+): V2WorkerAttemptState | undefined {
+  const attempt = findWorkerAttempt(history, launchId);
+  if (attempt === undefined) return undefined;
+  attempt.inspectionHold = false;
+  attempt.checkoutAcknowledgement = {
+    version: 1,
+    acknowledgedAt: now,
+    generation,
+    checkout,
+  };
+  attempt.updatedAt = Math.max(attempt.updatedAt, now);
+  return attempt;
+}
+
 export function markWorkerAttemptCleanup(
   history: V2HistoryDocumentValue,
   launchId: string,

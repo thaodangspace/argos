@@ -1,0 +1,103 @@
+# Argos v2 Phase 6 writable-workers evidence (W01–W11 gate)
+
+2026-12-25 · Baseline commit `eadd829` plus uncommitted Phase 6 working-tree changes (no commit,
+stage, stash, push, branch, tag, release or publication was performed). Plan:
+`docs/01_impl_writable_workers.md` Phase 6 only (untracked plan file untouched). Source contract:
+`~/Documents/argos-v2-writable-workers.md`.
+
+**Gate status:** W01–W11 automated evidence **PASS** on this host. **W12 real `hc` smoke is NOT
+run and remains required on the Phase 7 candidate**. Production `hc` remains unchanged and read-only;
+`packages/core/src/v2/adapters/hc.ts` keeps `accessModes: ["read-only"]`, `enforcesReadOnly: false`
+and `enforcesWorktreeIsolation: false`. **No release or rollout is authorized by this record.**
+
+## Environment and exact commands
+
+- Host: macOS `Darwin 27.0.0` arm64, Node `v26.12.1`, npm `11.20.0`, baseline `eadd829`.
+- All fixtures/homes/temp Git repositories were fresh private disposable paths; no user home,
+  real v1/v2 state, real hc core/session/socket or network service was accessed. Fake hc ports and
+  in-process doubles only; production hc capability and launch guard were not enabled.
+
+| Command | Observed result |
+|---|---|
+| `npm run build` | PASS (clean-dist + `tsc -b`; CLI bin executable) |
+| `npm test` | PASS — 30 files / 292 tests, 1.76 s (process-free) |
+| `npm run typecheck` | PASS — `tsc -b` + all workspace test graphs, no diagnostics |
+| `npm run test:e2e` | PASS — 23 files / 233 tests, 565.44 s (includes Phase 6 real daemon/CLI test) |
+| `git diff --check` | PASS — no whitespace errors |
+| `git diff --quiet -- packages/core/src/v2/adapters/hc.ts packages/core/test/v2/hc.test.ts packages/core/test/e2e/v2/hc.real.ts packages/core/test/e2e/v2/hc-worker.test.ts` | PASS (exit 0, hc unchanged read-only; `accessModes: Object.freeze(["read-only"] as const)`) |
+
+Targeted Phase 6 commands also passed:
+`npx vitest run --project core packages/core/test/v2/checkout-acknowledge.test.ts` (4 tests) and
+`npx vitest run --project cli packages/cli/test/v2/checkout.test.ts` (4 tests).
+
+## Acceptance test evidence
+
+Test names below are exact `it(...)`/describe names in the current tree. `test/v2` files run in
+`npm test`; `test/e2e/v2` files run in `npm run test:e2e`.
+
+| ID | Required observation | Exact tests (file) and observed evidence |
+|---|---|---|
+| W01 | Existing review/old replay fixture: no new grant, hash drift or relaunch | `packages/core/test/v2/writable-workers.test.ts`: “keeps the captured old artifact, receipt digest and history bytes unchanged”, “normalizes omitted and explicit read-only to the old bytes and rejects malformed intents”, “carries non-default intent and normalizes read-only in history and bridge decoding”, “diverges before emitting commands when root or branch intent changes on replay”. `packages/core/test/e2e/v2/writable-workers.test.ts`: “W01/W04 offline CLI validate accepts old review and new writable syntax without a home and refuses invalid modes”, “replays captured legacy completed and unfinished fixtures with identical hashes and zero relaunch”, “reopens a legacy completed run with identical hashes and zero launches, and restarts an unfinished reader once”. `packages/core/test/v2/checkout.test.ts`: “maps a verified legacy live owner from its old project key to the canonical worktree key”, “bars writer activation home-wide when a legacy live owner cannot be mapped and clears it after drain”. No hash drift, grant change or extra launch observed. |
+| W02 | Writer under read-only denied; queued grant revocation denied before launch | `packages/core/test/v2/writable-workers.test.ts`: “W02/W04 denies writer and isolation requests under read-only or shared policies with zero launches”, “resolves every policy grant and call intent exactly per the specification table”, “table-tests frozen/current combinations, expansion denial and missing fields”, “reauthorizes after a wait and immediately before the launch fence, denying revoked writers with zero launches”. `packages/core/test/v2/checkout-queue.test.ts`: “W02 denies a queued writer after revocation before launch and removes its waiting request”. Zero launches on all denials; waiting request removed. |
+| W03 | Shared policy enabled + omitted call stays reader; hc writer still closed | `packages/core/test/v2/writable-workers.test.ts`: “W03 keeps omitted/read-only calls readers and passes exact shared mode to a capable adapter”, “resolves mixed parallel branches independently with exact requested modes and no group mode”. `packages/core/test/e2e/v2/writable-workers.test.ts`: “W03 enables shared-checkout policy while omitted-call workflows remain readers and hc keeps shared writers closed”. Omitted/read-only attempts stay `read-only`; production hc test adapter sees zero shared writer launches and remains `write_mode_unsupported`. |
+| W04 | Unknown/isolated explicit rejection without fallback | `packages/core/test/v2/writable-workers.test.ts`: “W02/W04 denies writer and isolation requests under read-only or shared policies with zero launches”, “checks adapter capabilities separately from policy denial and fails closed on missing capabilities”. `packages/core/test/e2e/v2/writable-workers.test.ts`: “W01/W04 offline CLI validate accepts old review and new writable syntax without a home and refuses invalid modes”, “W04 fails closed before launch on unsupported writable intents without fallback”, “rejects a mismatched frozen runtime with version_incompatible per the host contract”. Explicit rejection, zero fallback launches. |
+| W05 | Same checkout via root, subdirectory and symlink has at most one active writer and zero overlapping readers | `packages/core/test/v2/checkout.test.ts`: “canonicalizes aliases/nested cwds onto one worktree key and keeps distinct linked worktrees separate”, “keeps the authorized real project as cwd while keying aliases and nested cwds by worktree”, “rejects uncertain lookup failures at admission without paths or fallback reader keys”, “rejects an identity that changes during admission before any run is created”, “suspends a changed checkout identity immediately before launch with zero launches”, “never overlaps writers addressed through root, subdirectory or symlink aliases”. `packages/core/test/v2/checkout-queue.test.ts`: “W05 serializes writers through root, subdirectory and symlink aliases with one active owner”. `packages/core/test/e2e/v2/checkout.test.ts`: “resolves worktree top across aliases/nested cwd, keeps linked worktrees distinct and proves non-Git”, “fails closed on malformed metadata and detects changed checkout identity”, “stores the canonical worktree key at admission while retaining the authorized real cwd”. Observed max one active writer, zero reader/writer overlap, canonical key retained. |
+| W06 | Two readers overlap; queued writer precedes late reader (runs, branches, restart) | `packages/core/test/v2/checkout-queue.test.ts`: “W06 runs readers together, then the queued writer before the late reader across runs”, “W06 executes a reader batch, queued writer and late reader in branch order”, “preserves ticket order across restart so the queued writer precedes a late reader”, “atomically removes a cancelled queue head and cancelled queued branches”, “removes an expired queued waiter and wakes later work without launching it”, “saturates home capacity without charging waiting slots and wakes the oldest request”, “regression: retry waits with no slot or extra attempt behind an older writer under saturated capacity”. Observed overlapping reader batch then writer before late reader; waiting consumes neither attempt nor slot. |
+| W07 | Workers on distinct checkouts overlap within budgets | `packages/core/test/v2/checkout.test.ts`: “allows distinct linked worktrees to run shared writers concurrently”. `packages/core/test/v2/checkout-queue.test.ts`: “W07 overlaps writers on distinct checkouts without blocking each other”. `packages/core/test/e2e/v2/checkout.test.ts` linked-worktree coverage. Observed two distinct checkout owners overlap; no false cross-key blocking. |
+| W08 | Kill after launch before receipt: recover original or hold, no second launch | `packages/core/test/v2/checkout-recovery.test.ts`: “releases a proven pre-creation failed launch and follows normal writer retry rules”, “retains an ambiguous writer launch as unresolved, suspends without replacement and blocks successors across reopen”, “treats a lost launch with an empty label scan after restart as unresolved and never relaunches”, “keeps a known-handle absent cleanup unresolved with no release or successor launch”, “reconciles a late launch reply after cancellation and ignores stale cleanup callbacks”, “waits for delayed kill confirmation before verified stop, preserving the lease and blocking successors”. `packages/core/test/e2e/v2/checkout-recovery.test.ts`: “kills and reopens at pre-launch, launch-before-receipt and result-before-stop with one writer launch”. `packages/core/test/e2e/v2/vertical.test.ts`: “holds a committed launch crossing with no observed terminal as launch_uncertain across restart and launches nothing” (updated stale expectation to Phase 5 contract). `packages/core/test/e2e/v2/hc-worker.test.ts`: “kills after remote creation before the launch reply, then adopts the unique labelled terminal without a second launch and cleans it up on restart”. Independent ledger shows one launch/adopt or zero replacement launches. |
+| W09 | Worker writes file then exits without valid result: marker survives, no auto retry, stale ack fails | `packages/core/test/v2/checkout-recovery.test.ts`: “holds an invalid-output writer for inspection, frees its slot, suppresses retry and preserves its marker across restart”, “holds a timed-out writer without retry, and resume of an uncertain writer adopts/stops once without replacement”, “keeps a delayed writer stop after result readable across cancellation without release until stop verification”. `packages/core/test/e2e/v2/checkout-recovery.test.ts`: “preserves a surviving marker under an inspection hold across daemon death”. Phase 6 acknowledgement: `packages/core/test/v2/checkout-acknowledge.test.ts`: “W09 acknowledges one matching held writer after auth, refuses wrong/stale/duplicate/unverified state, preserves failure/marker and survives reopen”, “W09 refuses acknowledgement for an unverified stop and rejects auth failure without mutation”; `packages/core/test/e2e/v2/checkout-acknowledge.test.ts`: “W09/W10 acknowledges a held writer once, refuses wrong/duplicate/stale requests, wakes a successor and preserves privacy across reopen”; CLI `packages/cli/test/v2/checkout.test.ts`. Marker `survives\n`, failure `invalid_output` / attempt failed intact, retry false, no second launch, wrong checkout/generation/unverified-stop/duplicate/stale refused without mutation. |
+| W10 | Cancel writer with delayed stop: successor waits for verified cleanup and required acknowledgement; ack releases only hold and wakes successor | `packages/core/test/v2/checkout-recovery.test.ts`: “serializes a successor behind a cancelled writer's delayed stop and keeps the hold after verified cleanup”, “preserves previously recorded verified stop evidence when a later cleanup reply is unresolved”. `packages/core/test/e2e/v2/checkout-recovery.test.ts`: “delays a cancelled writer stop across daemon death and keeps the hold”. Phase 6 acknowledgement: `packages/core/test/v2/checkout-acknowledge.test.ts`: “W09 refuses acknowledgement for an unverified stop and rejects auth failure without mutation” (cancel/unverified stop refused, then verified cleanup/ack releases and wakes queued successor; stale ack against successor refused), “shows waiting mode/reason and a queued blocker with no assigned attempt, and keeps terminal holds discoverable after reopen”; `packages/core/test/e2e/v2/checkout-acknowledge.test.ts`: “W10 refuses acknowledgement while termination is unverified, then releases the terminal hold after cleanup and restart”. `packages/core/test/e2e/v2/hc-worker.test.ts`: “records explicit unresolved cleanup after cancellation when terminal removal is refused”. Successor launched only after verified termination + matching ack; ack does not retry director reset/clean/commit. |
+| W11 | Valid result before exit, restart after settlement: reservation outlives frame; replay starts no new worker | `packages/core/test/v2/checkout-recovery.test.ts`: “keeps ownership when a valid result exists without verified stop, then settles/replays after restart cleanup”, “keeps a delayed writer stop after result readable across cancellation without release until stop verification”. `packages/core/test/e2e/v2/checkout-recovery.test.ts`: “kills and reopens at pre-launch, launch-before-receipt and result-before-stop with one writer launch” (post-settlement replay barrier). `packages/core/test/e2e/v2/vertical.test.ts`: “kills after the first settlement, replays the stored value without relaunch and finishes the second call”. Observed ownership held until verified stop, then saved result replay with ledger count unchanged. |
+
+## Phase 6 visibility, privacy and new interface evidence
+
+- New authenticated RPC method `checkout.acknowledge` (strict protocol params/result, daemon route
+  and `V2_WORK_METHODS`) and CLI
+  `argos checkout acknowledge --run <id> --attempt <id> --generation <n> --checkout <opaque-id>`.
+  Host action is authenticated through the existing admission/authentication gate, re-resolves the
+  canonical checkout identity, compares the full current held owner/generation/lease/termination
+  proof, records bounded `checkoutAcknowledgement`, releases only the matching hold and wakes
+  successors. `request_conflict` (validation exit 2) refuses live/uncertain/mismatched/stale/
+  duplicate/already-released owners without mutation.
+- Status JSON/human and watch snapshot JSONL/human expose resolved mode, waiting/held state and
+  reason, blocking run and attempt when assigned (no blocking attempt/generation for a queued
+  blocker), assigned generation, opaque keyed checkout reference (`checkoutPublicRef`, never a
+  filesystem path), and `enforcesReadOnly: false` / `enforcesWorktreeIsolation: false`.
+  Durable events add `checkout_waiting`, `checkout_held`, `checkout_acknowledged` with bounded
+  refs/mode/reason/generation/attempt; terminal holds remain discoverable after daemon restart.
+- Tests: `packages/core/test/v2/checkout-acknowledge.test.ts`: “validates the authenticated
+  checkout.acknowledge RPC strictly and rejects malformed params or events” (plus the three
+  acknowledgement/visibility tests above); `packages/cli/test/v2/checkout.test.ts`: “sends a strict
+  checkout.acknowledge call and renders JSON/human success with exit 0”, “validates arguments
+  locally with zero daemon calls and maps daemon errors to stable exits”, “projects checkout
+  mode, waiting/held reason, blocker, generation, opaque reference and enforcement flags in status
+  JSON and human output”, “streams checkout snapshot/event visibility in watch JSONL and human
+  forms”.
+- Privacy asserted in core/CLI/E2E: no absolute checkout/project path, prompt sentinel, result
+  sentinel, diff, secret or replay payload in status/watch/ack events, summaries or errors; event
+  retention keeps the terminal-failure reserve.
+
+## Deviations / notes for review
+
+- Baseline `packages/core/test/e2e/v2/vertical.test.ts` contained a stale pre-Phase-5 expectation
+  for the `after-intent` crash barrier (it expected two launches and completion after a committed
+  launch crossing with no remote terminal). Phase 5 requires `launch_uncertain` suspension with no
+  replacement launch; the test was corrected and renamed “holds a committed launch crossing with no
+  observed terminal as launch_uncertain across restart and launches nothing”.
+- A pre-existing transient status race surfaced in `packages/core/test/e2e/v2/waits.test.ts`: the
+  root settle step projected `running` when no pending entry update existed even with only pending
+  gates. Phase 6 status visibility requires consistent waiting/held projection; the settle branch
+  now derives `deriveActiveRunStatus` (no task/checkpoint semantics changed).
+- `packages/core/src/v2/rpc/summary.ts`/protocol add `checkout` diagnostics and optional
+  attempt/operation mode/generation/hold fields; legacy histories without them remain valid.
+- W12 is intentionally missing (Phase 7): `packages/core/test/e2e/v2/hc.real.ts` and real `hc`
+  capability were not changed or run; `HC_BIN=... npm run test:v2:hc` is still the required gate
+  before accepting the enabled candidate.
+
+## Phase 7 blockers
+
+- Enable `shared-checkout` in `adapters/hc.ts` and matching dispatch guards only after this Phase 6
+  gate is accepted by the parent. W12 must then pass on that candidate before acceptance.
+- Run `HC_BIN=/abs/path/hc npm run test:v2:hc` with explicitly provisioned hc 0.1.23, then repeat
+  build/unit/typecheck/E2E plus version/audit/package/release checks and update rollout docs only
+  in Phase 7.
