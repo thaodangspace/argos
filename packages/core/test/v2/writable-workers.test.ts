@@ -8,11 +8,21 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
   AGENT_WRITE_MODES,
@@ -47,6 +57,34 @@ import {
   canonicalJsonDigest,
 } from "../../src/v2/json.js";
 import { legacyWritableWorkersFixture } from "./fixtures/writable-workers-legacy.js";
+import {
+  resolveCallWorkerWriteMode,
+  validateV2Policy,
+  type WorkerWriteMode,
+} from "../../src/v2/policy.js";
+import {
+  decideSharedWorkerAccess,
+  resolveWorkerAccess,
+} from "../../src/v2/adapters/access.js";
+import type {
+  WorkerAttemptAdapter,
+  WorkerAttemptIdentity,
+} from "../../src/v2/adapters/port.js";
+import { createHcWorkerAdapter, HC_WORKER_CAPABILITIES } from "../../src/v2/adapters/hc.js";
+import { createArtifactEnvelope } from "../../src/v2/evaluator/artifact.js";
+import {
+  PINNED_COMPILER_VERSION,
+  PINNED_SDK_VERSION,
+} from "../../src/v2/evaluator/compiler.js";
+import { V2_PROPOSED_LIMITS } from "../../src/v2/limits.js";
+import { V2Host } from "../../src/v2/durable/host.js";
+import type {
+  V2EvaluateRequest,
+  V2EvaluateResult,
+  V2WorkflowEvaluator,
+} from "../../src/v2/durable/root.js";
+import type { ReplayConsumedEntry } from "../../src/v2/evaluator/bridge.js";
+import { createFakeHcPort } from "./fakes/hc.js";
 
 const fixture = legacyWritableWorkersFixture;
 const ROOT_SCHEMA = fixture.operations.root.schema as unknown as SchemaDescriptor;
@@ -707,3 +745,913 @@ describe("writable-workers bundled SDK runtime asset", () => {
 function replayFailure(code: string, reason: string | null) {
   return runtimeFailure(code, reason);
 }
+
+// ------------------------------------------------------------------ Phase 2
+
+const PHASE2_NOW = 1_700_000_000_000;
+const PHASE2_SOURCE = "export default {};\n";
+const PHASE2_INPUT_SCHEMA = {
+  kind: "object" as const,
+  shape: { goal: { kind: "string" as const } },
+};
+const PHASE2_PLAN_SCHEMA = {
+  kind: "object" as const,
+  shape: { area: { kind: "string" as const } },
+};
+const phase2TempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of phase2TempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+interface Phase2Fixture {
+  readonly base: string;
+  readonly home: string;
+  readonly project: string;
+}
+
+function makePhase2Fixture(write: WorkerWriteMode = "read-only"): Phase2Fixture {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "argos-v2-phase2-writable-")));
+  phase2TempDirs.push(base);
+  chmodSync(base, 0o700);
+  const home = join(base, "v2home");
+  const project = join(base, "project");
+  mkdirSync(home, { mode: 0o700 });
+  chmodSync(home, 0o700);
+  mkdirSync(project, { recursive: true, mode: 0o700 });
+  chmodSync(project, 0o700);
+  const fixture = { base, home, project };
+  writePhase2Policy(fixture, write);
+  return fixture;
+}
+
+function writePhase2Policy(fixture: Phase2Fixture, write: WorkerWriteMode): void {
+  const policy = {
+    version: 1,
+    allowedProjectRoots: [fixture.project],
+    roles: { planner: { executor: "hc", target: "hc/claude" } },
+    workers: { trust: "trusted", write },
+    approvals: { mode: "voluntary" },
+    limits: { ...V2_PROPOSED_LIMITS },
+  };
+  const path = join(fixture.home, "policy.json");
+  writeFileSync(path, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+function phase2TraceOf(entry: V2EvaluateRequest["history"][number]): ReplayConsumedEntry {
+  return {
+    key: entry.key,
+    branchPath: entry.branchPath,
+    ordinal: entry.ordinal,
+    kind: entry.kind,
+    args: JSON.parse(entry.argCanonical) as ReplayConsumedEntry["args"],
+    schema:
+      entry.schemaCanonical === null
+        ? null
+        : (JSON.parse(entry.schemaCanonical) as ReplayConsumedEntry["schema"]),
+  };
+}
+
+function phase2EvaluateResult(
+  request: V2EvaluateRequest,
+  outcome: ReplayOutcome,
+): V2EvaluateResult {
+  return {
+    ok: true,
+    invocationId: request.invocationId,
+    runId: request.runId,
+    runtimeVersion: process.version,
+    outcome,
+  };
+}
+
+function phase2SingleEvaluator(args: Record<string, unknown>): V2WorkflowEvaluator {
+  return async (request) => {
+    const first = request.history.find(
+      (entry) => entry.kind === "agent" && entry.branchPath === "" && entry.ordinal === 0,
+    );
+    if (first === undefined) {
+      return phase2EvaluateResult(request, {
+        kind: "blocked",
+        consumed: [],
+        pendingKeys: [],
+        commands: [
+          {
+            kind: "agent",
+            branchPath: "",
+            ordinal: 0,
+            args: args as never,
+            schema: PHASE2_PLAN_SCHEMA as never,
+          },
+        ],
+      });
+    }
+    if (first.status === "pending") {
+      return phase2EvaluateResult(request, {
+        kind: "blocked",
+        consumed: [phase2TraceOf(first)],
+        pendingKeys: [first.key],
+        commands: [],
+      });
+    }
+    if (first.status === "failed") {
+      return phase2EvaluateResult(request, {
+        kind: "operation_failure",
+        failure: first.failure ?? { code: "operation_failed", message: "failed" },
+        consumed: [phase2TraceOf(first)],
+      });
+    }
+    return phase2EvaluateResult(request, {
+      kind: "complete",
+      consumed: [phase2TraceOf(first)],
+      result: { plan: first.result },
+    });
+  };
+}
+
+function phase2MixedBranchEvaluator(): V2WorkflowEvaluator {
+  const branchArgs: readonly Record<string, unknown>[] = [
+    { role: "planner", prompt: "Read branch" },
+    { role: "planner", prompt: "Write branch", write: "shared-checkout" },
+  ];
+  return async (request) => {
+    const container = request.history.find(
+      (entry) => entry.kind === "parallel" && entry.branchPath === "" && entry.ordinal === 0,
+    );
+    if (container === undefined) {
+      return phase2EvaluateResult(request, {
+        kind: "blocked",
+        consumed: [],
+        pendingKeys: [],
+        commands: [
+          {
+            kind: "parallel",
+            branchPath: "",
+            ordinal: 0,
+            args: { items: ["a", "b"], concurrency: 2 } as never,
+            schema: null,
+          },
+        ],
+      });
+    }
+    const branches = [0, 1].map((index) =>
+      request.history.find(
+        (entry) => entry.branchPath === `0.${String(index)}` && entry.ordinal === 0,
+      ),
+    );
+    const pendingKeys = request.history
+      .filter((entry) => entry.kind === "agent" && entry.status === "pending")
+      .map((entry) => entry.key);
+    const commands: Extract<ReplayOutcome, { kind: "blocked" }>["commands"] = [];
+    for (let index = 0; index < 2; index += 1) {
+      if (branches[index] !== undefined) continue;
+      commands.push({
+        kind: "agent",
+        branchPath: `0.${String(index)}`,
+        ordinal: 0,
+        args: branchArgs[index] as never,
+        schema: PHASE2_PLAN_SCHEMA as never,
+      });
+    }
+    if (branches.some((entry) => entry === undefined) || pendingKeys.length > 0) {
+      return phase2EvaluateResult(request, {
+        kind: "blocked",
+        consumed: request.history.map(phase2TraceOf),
+        pendingKeys,
+        commands,
+      });
+    }
+    const rows = branches.map((entry) => entry?.result ?? null);
+    return phase2EvaluateResult(request, {
+      kind: "complete",
+      consumed: request.history.map(phase2TraceOf),
+      result: { rows },
+    });
+  };
+}
+
+interface Phase2AdapterOptions {
+  readonly accessModes?: readonly WorkerWriteMode[];
+  readonly enforcesReadOnly?: boolean;
+  readonly enforcesWorktreeIsolation?: boolean;
+  readonly running?: boolean;
+  readonly prepare?: (request: WorkerAttemptIdentity) => Promise<void>;
+}
+
+interface Phase2Launch {
+  readonly workerWriteMode: string;
+  readonly prompt: string;
+  readonly branchPath: string;
+  readonly labelMode: string | undefined;
+}
+
+function phase2CapableAdapter(
+  options: Phase2AdapterOptions,
+): {
+  readonly adapter: WorkerAttemptAdapter;
+  readonly launches: Phase2Launch[];
+  readonly cleanupModes: string[];
+} {
+  const launches: Phase2Launch[] = [];
+  const cleanupModes: string[] = [];
+  let sequence = 0;
+  const adapter: WorkerAttemptAdapter = {
+    executor: "hc",
+    routingIdentity: "a".repeat(64),
+    capabilities: {
+      executor: "hc",
+      identity: "labels",
+      adoption: "verified-unique",
+      status: "poll",
+      result: "structured-json",
+      cleanup: "kill-then-remove",
+      metering: "none",
+      accessModes: options.accessModes ?? ["read-only", "shared-checkout"],
+      enforcesReadOnly: options.enforcesReadOnly ?? false,
+      enforcesWorktreeIsolation: options.enforcesWorktreeIsolation ?? false,
+    },
+    ...(options.prepare === undefined
+      ? {}
+      : {
+          prepare: async (request: WorkerAttemptIdentity) => {
+            await options.prepare!(request);
+            return { status: "ready" as const };
+          },
+        }),
+    async adopt() {
+      return { status: "absent" };
+    },
+    async launch(request) {
+      const args = request.args as Record<string, unknown>;
+      launches.push({
+        workerWriteMode: request.workerWriteMode,
+        prompt: typeof args["prompt"] === "string" ? args["prompt"] : "",
+        branchPath: request.branchPath,
+        labelMode: request.labels["argos/v2/mode"],
+      });
+      sequence += 1;
+      return {
+        status: "launched",
+        handle: {
+          address: `phase2-terminal-${String(sequence)}`,
+          name: request.name,
+          target: request.target,
+          projectRoot: request.projectRoot,
+        },
+      };
+    },
+    async status() {
+      if (options.running === true) {
+        return { status: "running" };
+      }
+      return {
+        status: "terminal",
+        exitCode: 0,
+        signal: null,
+        reason: null,
+        protocolState: null,
+        ok: true,
+      };
+    },
+    async result() {
+      return { status: "settled", value: { area: "auth" } };
+    },
+    async cleanup(request) {
+      cleanupModes.push(request.workerWriteMode);
+      return { status: "cleaned" };
+    },
+  };
+  return { adapter, launches, cleanupModes };
+}
+
+function phase2ArtifactProvider(): () => Promise<ReturnType<typeof createArtifactEnvelope>> {
+  return async () =>
+    createArtifactEnvelope({
+      source: PHASE2_SOURCE,
+      compiled: '"use strict";exports.default={};',
+      inputSchema: PHASE2_INPUT_SCHEMA,
+      versions: {
+        sdk: PINNED_SDK_VERSION,
+        compiler: PINNED_COMPILER_VERSION,
+        runtime: process.version,
+      },
+    });
+}
+
+async function openPhase2Host(
+  fixture: Phase2Fixture,
+  evaluator: V2WorkflowEvaluator,
+  adapter: WorkerAttemptAdapter,
+): Promise<V2Host> {
+  return await V2Host.open({
+    home: fixture.home,
+    clock: { now: () => PHASE2_NOW },
+    authenticate: () => undefined,
+    adapters: { hc: adapter },
+    artifactProvider: phase2ArtifactProvider(),
+    workflowEvaluator: evaluator,
+    workerPollMs: 1,
+  });
+}
+
+async function phase2WaitTerminal(
+  host: V2Host,
+  runId: string,
+): Promise<NonNullable<Awaited<ReturnType<V2Host["getRunState"]>>>> {
+  for (let attempt = 0; attempt < 12_000; attempt += 1) {
+    const state = await host.getRunState(runId);
+    if (
+      state !== undefined &&
+      (state.status === "completed" ||
+        state.status === "failed" ||
+        state.status === "suspended" ||
+        state.status === "cancelled")
+    ) {
+      return state;
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  throw new Error("timed out waiting for Phase 2 terminal state");
+}
+
+async function phase2FlushUntil(predicate: () => boolean | Promise<boolean>, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 12_000; attempt += 1) {
+    if (await predicate()) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+describe("writable-workers Phase 2 per-call authorization matrix", () => {
+  const modes: readonly WorkerWriteMode[] = [
+    "read-only",
+    "shared-checkout",
+    "isolated-worktree",
+  ];
+
+  it("resolves every policy grant and call intent exactly per the specification table", () => {
+    for (const grant of modes) {
+      for (const call of modes) {
+        const decision = resolveCallWorkerWriteMode(call, grant, grant);
+        if (call === "read-only") {
+          expect(decision, `${grant}/${call}`).toEqual({
+            ok: true,
+            workerWriteMode: grant === "isolated-worktree" ? "isolated-worktree" : "read-only",
+          });
+        } else if (call === "shared-checkout") {
+          if (grant === "shared-checkout") {
+            expect(decision, `${grant}/${call}`).toEqual({
+              ok: true,
+              workerWriteMode: "shared-checkout",
+            });
+          } else {
+            expect(decision, `${grant}/${call}`).toMatchObject({
+              ok: false,
+              code: "policy_denied",
+              deniedBy: "frozen",
+            });
+          }
+        } else if (grant === "isolated-worktree") {
+          expect(decision, `${grant}/${call}`).toEqual({
+            ok: true,
+            workerWriteMode: "isolated-worktree",
+          });
+        } else {
+          expect(decision, `${grant}/${call}`).toMatchObject({
+            ok: false,
+            code: "policy_denied",
+            deniedBy: "frozen",
+          });
+        }
+      }
+    }
+  });
+
+  it("table-tests frozen/current combinations, expansion denial and missing fields", () => {
+    for (const frozen of modes) {
+      for (const current of modes) {
+        for (const call of modes) {
+          const decision = resolveCallWorkerWriteMode(call, frozen, current);
+          const label = `${frozen}/${current}/${call}`;
+          if (call === "read-only") {
+            let expected: WorkerWriteMode;
+            if (frozen === "read-only" || current === "read-only") expected = "read-only";
+            else if (frozen === "isolated-worktree" || current === "isolated-worktree") {
+              expected = "isolated-worktree";
+            } else expected = "read-only";
+            expect(decision, label).toEqual({ ok: true, workerWriteMode: expected });
+          } else if (call === "shared-checkout") {
+            if (frozen === "shared-checkout" && current === "shared-checkout") {
+              expect(decision, label).toEqual({ ok: true, workerWriteMode: "shared-checkout" });
+            } else {
+              expect(decision, label).toMatchObject({
+                ok: false,
+                code: "policy_denied",
+                deniedBy: frozen === "shared-checkout" ? "current" : "frozen",
+              });
+            }
+          } else if (frozen === "isolated-worktree" && current === "isolated-worktree") {
+            expect(decision, label).toEqual({ ok: true, workerWriteMode: "isolated-worktree" });
+          } else {
+            expect(decision, label).toMatchObject({
+              ok: false,
+              code: "policy_denied",
+              deniedBy: frozen === "isolated-worktree" ? "current" : "frozen",
+            });
+          }
+        }
+      }
+    }
+    // Grant expansion never elevates a frozen reader or downgrades isolation.
+    expect(resolveCallWorkerWriteMode("shared-checkout", "read-only", "shared-checkout")).toMatchObject({
+      ok: false,
+      code: "policy_denied",
+      deniedBy: "frozen",
+    });
+    expect(resolveCallWorkerWriteMode("read-only", "shared-checkout", "isolated-worktree")).toEqual({
+      ok: true,
+      workerWriteMode: "isolated-worktree",
+    });
+    expect(resolveCallWorkerWriteMode("isolated-worktree", "shared-checkout", "isolated-worktree")).toMatchObject({
+      ok: false,
+      code: "policy_denied",
+      deniedBy: "frozen",
+    });
+
+    for (const badCall of [undefined, null, "shared", "", 1, {}]) {
+      expect(resolveCallWorkerWriteMode(badCall, "shared-checkout", "shared-checkout")).toMatchObject({
+        ok: false,
+        code: "invalid_command",
+        deniedBy: "call",
+      });
+    }
+    for (const missingFrozen of [undefined, null, "shared", 1]) {
+      expect(resolveCallWorkerWriteMode("read-only", missingFrozen, "read-only")).toMatchObject({
+        ok: false,
+        code: "policy_denied",
+        deniedBy: "frozen",
+      });
+    }
+    for (const missingCurrent of [undefined, null, "shared", 1]) {
+      expect(resolveCallWorkerWriteMode("read-only", "read-only", missingCurrent)).toMatchObject({
+        ok: false,
+        code: "policy_invalid",
+        deniedBy: "current",
+      });
+    }
+  });
+
+  it("accepts shared-checkout in the strict six-key policy and rejects missing or unknown values", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "argos-v2-phase2-policy-")));
+    phase2TempDirs.push(root);
+    chmodSync(root, 0o700);
+    const project = join(root, "project");
+    mkdirSync(project, { mode: 0o700 });
+    const base = {
+      version: 1,
+      allowedProjectRoots: [project],
+      roles: { planner: { executor: "hc", target: "hc/claude" } },
+      workers: { trust: "trusted", write: "shared-checkout" },
+      approvals: { mode: "voluntary" },
+      limits: { ...V2_PROPOSED_LIMITS },
+    };
+    expect(validateV2Policy(base).workers.write).toBe("shared-checkout");
+    const missingWrite = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
+    delete (missingWrite["workers"] as Record<string, unknown>)["write"];
+    expectCode(() => validateV2Policy(missingWrite), "policy_invalid");
+    expectCode(
+      () => validateV2Policy({ ...base, workers: { trust: "trusted", write: "shared" } }),
+      "write_mode_unsupported",
+    );
+    expectCode(
+      () => validateV2Policy({ ...base, workers: { trust: "trusted", write: 1 } }),
+      "policy_invalid",
+    );
+  });
+
+  it("checks adapter capabilities separately from policy denial and fails closed on missing capabilities", () => {
+    const capabilities = (accessModes: unknown, overrides: Record<string, unknown> = {}) => ({
+      accessModes,
+      enforcesReadOnly: false,
+      enforcesWorktreeIsolation: false,
+      ...overrides,
+    }) as never;
+    const resolve = (
+      call: unknown,
+      frozen: unknown,
+      current: unknown,
+      caps?: unknown,
+    ) =>
+      resolveWorkerAccess({
+        callWriteMode: call,
+        frozenWorkerWriteGrant: frozen,
+        currentWorkerWriteGrant: current,
+        ...(caps === undefined ? {} : { capabilities: caps as never }),
+        branchConcurrent: false,
+        verifiedCheckout: false,
+        maxConcurrentWorkersPerRun: 3,
+      });
+
+    expect(resolve("shared-checkout", "read-only", "read-only", capabilities(["shared-checkout"]))).toMatchObject({
+      ok: false,
+      code: "policy_denied",
+      stage: "policy",
+      deniedBy: "frozen",
+    });
+    expect(resolve("shared-checkout", "shared-checkout", "shared-checkout", capabilities(["read-only"]))).toMatchObject({
+      ok: false,
+      code: "write_mode_unsupported",
+      stage: "capability",
+    });
+    expect(resolve("shared-checkout", "shared-checkout", "shared-checkout", capabilities(["read-only", "shared-checkout"]))).toEqual({
+      ok: true,
+      workerWriteMode: "shared-checkout",
+      mode: "exclusive-writer",
+      maxConcurrentWorkers: 1,
+      exclusiveCheckout: true,
+    });
+    expect(resolve("shared-checkout", "shared-checkout", "shared-checkout", capabilities(undefined))).toMatchObject({
+      ok: false,
+      code: "write_mode_unsupported",
+      stage: "capability",
+    });
+    expect(resolve("read-only", "isolated-worktree", "isolated-worktree", capabilities(["read-only"]))).toMatchObject({
+      ok: false,
+      code: "write_mode_unsupported",
+      stage: "capability",
+    });
+    expect(resolve("isolated-worktree", "isolated-worktree", "isolated-worktree", capabilities(["read-only"]))).toMatchObject({
+      ok: false,
+      code: "write_mode_unsupported",
+      stage: "capability",
+    });
+    expect(resolve("isolated-worktree", "shared-checkout", "isolated-worktree", capabilities(["isolated-worktree"]))).toMatchObject({
+      ok: false,
+      code: "policy_denied",
+      stage: "policy",
+      deniedBy: "frozen",
+    });
+    expect(resolve("isolated-worktree", "isolated-worktree", "isolated-worktree", capabilities(["isolated-worktree"], { enforcesWorktreeIsolation: true }))).toMatchObject({
+      ok: true,
+      workerWriteMode: "isolated-worktree",
+      exclusiveCheckout: true,
+    });
+    expect(resolve("read-only", "shared-checkout", "shared-checkout", capabilities(["read-only"], { enforcesReadOnly: true }))).toEqual({
+      ok: true,
+      workerWriteMode: "read-only",
+      mode: "enforced-read-only",
+      maxConcurrentWorkers: 3,
+      exclusiveCheckout: false,
+    });
+
+    const sharedRefused = decideSharedWorkerAccess({
+      workerWriteMode: "shared-checkout",
+      capabilities: capabilities(["read-only"]),
+      branchConcurrent: false,
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: 3,
+    });
+    expect(sharedRefused).toMatchObject({ ok: false, code: "write_mode_unsupported" });
+    const sharedAllowed = decideSharedWorkerAccess({
+      workerWriteMode: "shared-checkout",
+      capabilities: capabilities(["read-only", "shared-checkout"]),
+      branchConcurrent: true,
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: 3,
+    });
+    expect(sharedAllowed).toEqual({ ok: true, mode: "exclusive-writer", maxConcurrentWorkers: 1 });
+  });
+});
+
+describe("writable-workers Phase 2 host boundaries", () => {
+  it("W02/W04 denies writer and isolation requests under read-only or shared policies with zero launches", async () => {
+    const deniedCases: Array<{
+      readonly policy: WorkerWriteMode;
+      readonly write: string;
+      readonly expectedCode: string;
+    }> = [
+      { policy: "read-only", write: "shared-checkout", expectedCode: "policy_denied" },
+      { policy: "read-only", write: "isolated-worktree", expectedCode: "policy_denied" },
+      { policy: "shared-checkout", write: "isolated-worktree", expectedCode: "policy_denied" },
+    ];
+    for (const testCase of deniedCases) {
+      const fixture = makePhase2Fixture(testCase.policy);
+      const { adapter, launches } = phase2CapableAdapter({
+        accessModes: ["read-only", "shared-checkout", "isolated-worktree"],
+      });
+      const host = await openPhase2Host(
+        fixture,
+        phase2SingleEvaluator({ role: "planner", prompt: "Write", write: testCase.write }),
+        adapter,
+      );
+      try {
+        const admitted = await host.admit({
+          requestId: `req-phase2-denied-${testCase.policy}-${testCase.write}`,
+          source: PHASE2_SOURCE,
+          cwd: fixture.project,
+          input: { goal: "login" },
+        });
+        const state = await phase2WaitTerminal(host, admitted.runId);
+        expect(state.status, `${testCase.policy}/${testCase.write}`).toBe("failed");
+        expect(state.failure?.code, `${testCase.policy}/${testCase.write}`).toBe(testCase.expectedCode);
+        expect(launches, `${testCase.policy}/${testCase.write}`).toEqual([]);
+        expect((await host.getHistory(admitted.runId))?.entries).toEqual([]);
+      } finally {
+        await host.close();
+      }
+    }
+
+    // Production hc keeps shared-checkout closed even when the operator policy grants it.
+    expect(HC_WORKER_CAPABILITIES.accessModes).toEqual(["read-only"]);
+    const fixture = makePhase2Fixture("shared-checkout");
+    const fake = createFakeHcPort();
+    const base = createHcWorkerAdapter({ port: fake, templates: [] });
+    const launches: string[] = [];
+    const host = await openPhase2Host(
+      fixture,
+      phase2SingleEvaluator({ role: "planner", prompt: "Write", write: "shared-checkout" }),
+      {
+        ...base,
+        launch: async (request) => {
+          launches.push(request.launchId);
+          return await base.launch(request);
+        },
+      },
+    );
+    try {
+      const admitted = await host.admit({
+        requestId: "req-phase2-hc-closed",
+        source: PHASE2_SOURCE,
+        cwd: fixture.project,
+        input: { goal: "login" },
+      });
+      const state = await phase2WaitTerminal(host, admitted.runId);
+      expect(state.status).toBe("suspended");
+      expect(state.suspensionReason).toContain("write_mode_unsupported");
+      expect(launches).toEqual([]);
+      expect(fake.launches).toEqual([]);
+      expect((await host.getHistory(admitted.runId))?.entries).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("W03 keeps omitted/read-only calls readers and passes exact shared mode to a capable adapter", async () => {
+    for (const [label, args, expected] of [
+      ["omitted", { role: "planner", prompt: "Read" }, "read-only"],
+      ["read-only", { role: "planner", prompt: "Read", write: "read-only" }, "read-only"],
+      ["shared", { role: "planner", prompt: "Write", write: "shared-checkout" }, "shared-checkout"],
+    ] as const) {
+      const fixture = makePhase2Fixture("shared-checkout");
+      const { adapter, launches } = phase2CapableAdapter({
+        accessModes: ["read-only", "shared-checkout"],
+      });
+      const host = await openPhase2Host(
+        fixture,
+        phase2SingleEvaluator(args as Record<string, unknown>),
+        adapter,
+      );
+      try {
+        const admitted = await host.admit({
+          requestId: `req-phase2-exact-${label}`,
+          source: PHASE2_SOURCE,
+          cwd: fixture.project,
+          input: { goal: "login" },
+        });
+        const state = await phase2WaitTerminal(host, admitted.runId);
+        expect(state.status, label).toBe("completed");
+        expect(launches, label).toEqual([
+          {
+            workerWriteMode: expected,
+            prompt: label === "shared" ? "Write" : "Read",
+            branchPath: "",
+            labelMode: expected,
+          },
+        ]);
+        const history = await host.getHistory(admitted.runId);
+        expect(history?.entries[0]?.workerWriteMode, label).toBe(expected);
+        expect(history?.workerAttempts[0]?.workerWriteMode, label).toBe(expected);
+        expect(history?.workerAttempts[0]?.labels["argos/v2/mode"], label).toBe(expected);
+      } finally {
+        await host.close();
+      }
+    }
+  });
+
+  it("reauthorizes after a wait and immediately before the launch fence, denying revoked writers with zero launches", async () => {
+    // Revocation between two workflow operations blocks the second shared writer.
+    {
+      const fixture = makePhase2Fixture("shared-checkout");
+      const { adapter, launches } = phase2CapableAdapter({
+        accessModes: ["read-only", "shared-checkout"],
+      });
+      let revoked = false;
+      const evaluator: V2WorkflowEvaluator = async (request) => {
+        const first = request.history.find(
+          (entry) => entry.kind === "agent" && entry.branchPath === "" && entry.ordinal === 0,
+        );
+        if (first === undefined) {
+          return phase2EvaluateResult(request, {
+            kind: "blocked",
+            consumed: [],
+            pendingKeys: [],
+            commands: [
+              {
+                kind: "agent",
+                branchPath: "",
+                ordinal: 0,
+                args: { role: "planner", prompt: "Read first" } as never,
+                schema: PHASE2_PLAN_SCHEMA as never,
+              },
+            ],
+          });
+        }
+        if (first.status === "pending") {
+          return phase2EvaluateResult(request, {
+            kind: "blocked",
+            consumed: [phase2TraceOf(first)],
+            pendingKeys: [first.key],
+            commands: [],
+          });
+        }
+        const second = request.history.find(
+          (entry) => entry.kind === "agent" && entry.branchPath === "" && entry.ordinal === 1,
+        );
+        if (second === undefined) {
+          if (!revoked) {
+            revoked = true;
+            writePhase2Policy(fixture, "read-only");
+          }
+          return phase2EvaluateResult(request, {
+            kind: "blocked",
+            consumed: [phase2TraceOf(first)],
+            pendingKeys: [],
+            commands: [
+              {
+                kind: "agent",
+                branchPath: "",
+                ordinal: 1,
+                args: { role: "planner", prompt: "Write second", write: "shared-checkout" } as never,
+                schema: PHASE2_PLAN_SCHEMA as never,
+              },
+            ],
+          });
+        }
+        return phase2EvaluateResult(request, {
+          kind: "complete",
+          consumed: [phase2TraceOf(first), phase2TraceOf(second)],
+          result: { done: true },
+        });
+      };
+      const host = await openPhase2Host(fixture, evaluator, adapter);
+      try {
+        const admitted = await host.admit({
+          requestId: "req-phase2-revoke-after-wait",
+          source: PHASE2_SOURCE,
+          cwd: fixture.project,
+          input: { goal: "login" },
+        });
+        const state = await phase2WaitTerminal(host, admitted.runId);
+        expect(state.status).toBe("suspended");
+        expect(state.suspensionReason).toContain("policy_denied");
+        expect(launches.map((launch) => launch.workerWriteMode)).toEqual(["read-only"]);
+        const history = await host.getHistory(admitted.runId);
+        expect(history?.entries).toHaveLength(1);
+        expect(history?.entries[0]?.workerWriteMode).toBe("read-only");
+      } finally {
+        await host.close();
+      }
+    }
+
+    // Revocation during preparation is rechecked inside the launch fence before crossing.
+    {
+      const fixture = makePhase2Fixture("shared-checkout");
+      let releasePrepare: (() => void) | undefined;
+      let prepareEntered = false;
+      const gate = new Promise<void>((resolve) => {
+        releasePrepare = resolve;
+      });
+      const { adapter, launches } = phase2CapableAdapter({
+        accessModes: ["read-only", "shared-checkout"],
+        prepare: async () => {
+          prepareEntered = true;
+          await gate;
+        },
+      });
+      const host = await openPhase2Host(
+        fixture,
+        phase2SingleEvaluator({ role: "planner", prompt: "Write", write: "shared-checkout" }),
+        adapter,
+      );
+      try {
+        const admitted = await host.admit({
+          requestId: "req-phase2-revoke-before-fence",
+          source: PHASE2_SOURCE,
+          cwd: fixture.project,
+          input: { goal: "login" },
+        });
+        await phase2FlushUntil(() => prepareEntered, "prepare barrier");
+        writePhase2Policy(fixture, "read-only");
+        releasePrepare?.();
+        const state = await phase2WaitTerminal(host, admitted.runId);
+        expect(state.status).toBe("suspended");
+        expect(state.suspensionReason).toContain("policy_denied");
+        expect(launches).toEqual([]);
+        const history = await host.getHistory(admitted.runId);
+        expect(history?.entries[0]?.workerWriteMode).toBe("shared-checkout");
+        expect(history?.workerAttempts[0]?.workerWriteMode).toBe("shared-checkout");
+        expect(history?.workerAttempts[0]?.crossed).toBe(false);
+      } finally {
+        await host.close();
+      }
+    }
+  });
+
+  it("keeps cleanup and adoption on the frozen snapshot after a revocation", async () => {
+    const fixture = makePhase2Fixture("shared-checkout");
+    const { adapter, launches, cleanupModes } = phase2CapableAdapter({
+      accessModes: ["read-only", "shared-checkout"],
+      running: true,
+    });
+    const host = await openPhase2Host(
+      fixture,
+      phase2SingleEvaluator({ role: "planner", prompt: "Write", write: "shared-checkout" }),
+      adapter,
+    );
+    try {
+      const admitted = await host.admit({
+        requestId: "req-phase2-cleanup-after-revocation",
+        source: PHASE2_SOURCE,
+        cwd: fixture.project,
+        input: { goal: "login" },
+      });
+      await phase2FlushUntil(() => launches.length === 1, "shared writer launch");
+      const history = await host.getHistory(admitted.runId);
+      expect(history?.workerAttempts[0]).toMatchObject({
+        workerWriteMode: "shared-checkout",
+        crossed: true,
+      });
+      writePhase2Policy(fixture, "read-only");
+      const cancelled = await host.cancel(admitted.runId);
+      expect(cancelled.status).toBe("cancelled");
+      await phase2FlushUntil(() => cleanupModes.length === 1, "cleanup after revocation");
+      expect(launches.map((launch) => launch.workerWriteMode)).toEqual(["shared-checkout"]);
+      expect(cleanupModes).toEqual(["shared-checkout"]);
+      const after = await host.getHistory(admitted.runId);
+      expect(after?.workerAttempts[0]?.workerWriteMode).toBe("shared-checkout");
+      expect(after?.workerAttempts[0]?.cleanup).toBe("done");
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("resolves mixed parallel branches independently with exact requested modes and no group mode", async () => {
+    const fixture = makePhase2Fixture("shared-checkout");
+    const { adapter, launches } = phase2CapableAdapter({
+      accessModes: ["read-only", "shared-checkout"],
+      enforcesReadOnly: true,
+    });
+    const host = await openPhase2Host(fixture, phase2MixedBranchEvaluator(), adapter);
+    try {
+      const admitted = await host.admit({
+        requestId: "req-phase2-mixed-branches",
+        source: PHASE2_SOURCE,
+        cwd: fixture.project,
+        input: { goal: "login" },
+      });
+      const state = await phase2WaitTerminal(host, admitted.runId);
+      expect(state.status).toBe("completed");
+      expect(state.result?.value).toEqual({ rows: [{ area: "auth" }, { area: "auth" }] });
+      expect(launches).toHaveLength(2);
+      const byPrompt = new Map(launches.map((launch) => [launch.prompt, launch]));
+      expect(byPrompt.get("Read branch")).toMatchObject({
+        workerWriteMode: "read-only",
+        branchPath: "0.0",
+        labelMode: "read-only",
+      });
+      expect(byPrompt.get("Write branch")).toMatchObject({
+        workerWriteMode: "shared-checkout",
+        branchPath: "0.1",
+        labelMode: "shared-checkout",
+      });
+      const history = await host.getHistory(admitted.runId);
+      expect(history?.entries.find((entry) => entry.kind === "parallel")?.workerWriteMode).toBeUndefined();
+      const agents = history?.entries.filter((entry) => entry.kind === "agent") ?? [];
+      expect(agents.map((entry) => [entry.branchPath, entry.workerWriteMode])).toEqual([
+        ["0.0", "read-only"],
+        ["0.1", "shared-checkout"],
+      ]);
+      expect(
+        history?.workerAttempts.map((attempt) => [attempt.branchPath, attempt.workerWriteMode]),
+      ).toEqual([
+        ["0.0", "read-only"],
+        ["0.1", "shared-checkout"],
+      ]);
+    } finally {
+      await host.close();
+    }
+  });
+});

@@ -7,6 +7,7 @@
  * by own-key lookup so inherited names can never select a port.
  */
 
+import { isAgentWriteMode } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import { sha256HexText } from "../json.js";
 import type { PolicyExecutorId } from "../policy.js";
@@ -274,6 +275,18 @@ export function assertWorkerAdapterCapabilities(
   }
   if (caps.cleanup !== "kill-then-remove" && caps.cleanup !== "adapter-owned") {
     throw new ArgosV2Error("invalid_run_state", "worker adapter does not support cleanup");
+  }
+  if (!isAgentWriteMode(request.workerWriteMode)) {
+    throw new ArgosV2Error(
+      "invalid_request",
+      "worker adapter access mode is not a normalized write mode",
+    );
+  }
+  if (!Array.isArray(caps.accessModes)) {
+    throw new ArgosV2Error(
+      "write_mode_unsupported",
+      "worker adapter does not report access mode capabilities",
+    );
   }
   if (!caps.accessModes.includes(request.workerWriteMode)) {
     throw new ArgosV2Error(

@@ -41,6 +41,8 @@ import {
 } from "../../../src/v2/contracts.js";
 import { canonicalJson, canonicalJsonDigest } from "../../../src/v2/json.js";
 import { createTestWorkerPort } from "../../v2/fakes/worker.js";
+import { createFakeHcPort } from "../../v2/fakes/hc.js";
+import { createHcWorkerAdapter } from "../../../src/v2/adapters/hc.js";
 import { legacyWritableWorkersFixture } from "../../v2/fixtures/writable-workers-legacy.js";
 
 const fixture = legacyWritableWorkersFixture;
@@ -80,7 +82,7 @@ interface Fixture {
   readonly project: string;
 }
 
-function makeFixture(): Fixture {
+function makeFixture(write: "read-only" | "shared-checkout" = "read-only"): Fixture {
   const base = makeTempRoot("argos-v2-writable-workers-");
   const home = join(base, "v2home");
   const project = join(base, "project");
@@ -95,7 +97,7 @@ function makeFixture(): Fixture {
       planner: { executor: "hc", target: "hc/planner" },
       reviewer: { executor: "hc", target: "hc/reviewer" },
     },
-    workers: { trust: "trusted", write: "read-only" },
+    workers: { trust: "trusted", write },
     approvals: { mode: "voluntary" },
     limits: { ...V2_PROPOSED_LIMITS },
   };
@@ -717,8 +719,8 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         readonly writeLiteral: string;
         readonly expectedCode: string;
       }> = [
-        { label: "shared-checkout", writeLiteral: "'shared-checkout'", expectedCode: "write_mode_unsupported" },
-        { label: "isolated-worktree", writeLiteral: "'isolated-worktree'", expectedCode: "write_mode_unsupported" },
+        { label: "shared-checkout", writeLiteral: "'shared-checkout'", expectedCode: "policy_denied" },
+        { label: "isolated-worktree", writeLiteral: "'isolated-worktree'", expectedCode: "policy_denied" },
         { label: "unknown-untyped", writeLiteral: "'shared' as any", expectedCode: "policy_violation" },
       ];
       for (const testCase of cases) {
@@ -750,6 +752,102 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         } finally {
           await host.close();
         }
+      }
+    },
+    120_000,
+  );
+
+  it(
+    "W03 enables shared-checkout policy while omitted-call workflows remain readers and hc keeps shared writers closed",
+    async () => {
+      const root = makeFixture("shared-checkout");
+      const artifact = deriveArtifactForRuntime(fixture.completed.artifact, process.version);
+      const modes: string[] = [];
+      const port = createTestWorkerPort({
+        executor: "hc",
+        respond: async (request) => {
+          modes.push(request.workerWriteMode);
+          if (request.role === "planner") return { status: "settled", value: { area: "auth" } };
+          if (request.role === "reviewer") return { status: "settled", value: { ok: true } };
+          return { status: "failed", failure: { code: "operation_failed", message: "unknown role" } };
+        },
+      });
+      const host = await V2Host.open({
+        home: root.home,
+        clock: { now: () => NOW },
+        authenticate: () => undefined,
+        adapters: { hc: port },
+        artifactProvider: async () => cloneFixtureArtifact(artifact.artifact),
+        workerPollMs: 1,
+      });
+      try {
+        const admitted = await host.admit({
+          requestId: "req-ww-w03-reader",
+          source: fixture.completed.source,
+          cwd: root.project,
+          input: fixture.completed.input,
+        });
+        const state = await waitTerminal(host, admitted.runId);
+        expect(state.status).toBe("completed");
+        expect(state.result?.value).toEqual(fixture.completed.result);
+        expect(modes).toEqual(["read-only", "read-only"]);
+        const history = await host.getHistory(admitted.runId);
+        expect(
+          history?.entries
+            .filter((entry) => entry.kind === "agent")
+            .map((entry) => entry.workerWriteMode),
+        ).toEqual(["read-only", "read-only"]);
+      } finally {
+        await host.close();
+      }
+
+      const source = [
+        "import { workflow, z } from '@thaodangspace/argos-sdk';",
+        "export default workflow({",
+        "  input: z.object({ goal: z.string() }),",
+        "  async run(ctx, { goal }) {",
+        "    const plan = await ctx.agent({ role: 'planner', prompt: goal, write: 'shared-checkout', output: z.object({ area: z.string() }) });",
+        "    return { plan };",
+        "  },",
+        "});",
+        "",
+      ].join("\n");
+      const compiled = await validateWorkflowSource(source);
+      const closedRoot = makeFixture("shared-checkout");
+      const launches: string[] = [];
+      const fake = createFakeHcPort();
+      const base = createHcWorkerAdapter({ port: fake, templates: [] });
+      const closedHost = await V2Host.open({
+        home: closedRoot.home,
+        clock: { now: () => NOW },
+        authenticate: () => undefined,
+        adapters: {
+          hc: {
+            ...base,
+            launch: async (request) => {
+              launches.push(request.launchId);
+              return await base.launch(request);
+            },
+          },
+        },
+        artifactProvider: async () => cloneFixtureArtifact(compiled),
+        workerPollMs: 1,
+      });
+      try {
+        const admitted = await closedHost.admit({
+          requestId: "req-ww-w03-hc-closed",
+          source,
+          cwd: closedRoot.project,
+          input: { goal: "write request" },
+        });
+        const state = await waitTerminal(closedHost, admitted.runId);
+        expect(state.status).toBe("suspended");
+        expect(state.suspensionReason).toContain("write_mode_unsupported");
+        expect(launches).toEqual([]);
+        const history = await closedHost.getHistory(admitted.runId);
+        expect(history?.entries).toEqual([]);
+      } finally {
+        await closedHost.close();
       }
     },
     120_000,

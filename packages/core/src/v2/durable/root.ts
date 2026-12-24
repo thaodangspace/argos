@@ -37,6 +37,8 @@ import {
   V2_LIMITS,
   V2_PROTOCOL_MAJOR,
   agentWriteModeOfArgs,
+  isAgentWriteMode,
+  normalizeAgentCommandArgs,
   operationKey,
   schemaDigest,
   validateCommandEnvelope,
@@ -249,6 +251,7 @@ export interface V2DispatchAuthorizationEntry {
   readonly executor: string;
   readonly target: string;
   readonly limits: V2PolicyLimits;
+  /** Frozen resolved per-call mode for agent commands; empty for non-agent containers. */
   readonly workerWriteMode: string;
   /** Shared-access concurrency allowance for this command's role (defaults to the limit). */
   readonly maxConcurrentWorkers?: number;
@@ -916,7 +919,8 @@ function buildReplayCommandEnvelope(
 ): CommandEnvelope {
   if (draft.kind === "agent") {
     const schema: SchemaDescriptor = validateSchemaDescriptor(draft.schema);
-    const args = validateJsonValue(draft.args, { maxDepth: JSON_MAX_DEPTH });
+    const rawArgs = validateJsonValue(draft.args, { maxDepth: JSON_MAX_DEPTH });
+    const args = normalizeAgentCommandArgs(rawArgs) as unknown as JsonValue;
     const argDigest = canonicalJsonDigest(args, { maxDepth: JSON_MAX_DEPTH });
     const sDigest = schemaDigest(schema);
     return validateCommandEnvelope({
@@ -1050,20 +1054,10 @@ function validateEvaluatorOutcome(
   const pendingEntries = history.entries.filter((entry) => entry.status === "pending");
   for (const entry of pendingEntries) {
     if (entry.kind !== "agent") continue;
-    let writeMode: string;
     try {
-      writeMode = agentWriteModeOfArgs(entry.args);
+      agentWriteModeOfArgs(entry.args);
     } catch {
       return { ok: false, failure: failure("invalid_run_state", "pending agent intent is invalid") };
-    }
-    if (writeMode !== "read-only") {
-      return {
-        ok: false,
-        failure: failure(
-          "write_mode_unsupported",
-          "writable worker intents are not supported in this release",
-        ),
-      };
     }
   }
   const pendingKeys: string[] = [];
@@ -1144,15 +1138,6 @@ function validateEvaluatorOutcome(
       const code = isArgosV2Error(error) ? error.code : "invalid_command";
       const bounded = isV2ErrorCode(code) ? code : "invalid_command";
       return { ok: false, failure: failure(bounded, "evaluator command is invalid") };
-    }
-    if (envelope.kind === "agent" && envelope.args.write !== undefined) {
-      return {
-        ok: false,
-        failure: failure(
-          "write_mode_unsupported",
-          "writable worker intents are not supported in this release",
-        ),
-      };
     }
     if (envelope.runId !== runId || envelope.invocationId !== invocationId) {
       return { ok: false, failure: failure("invalid_command", "command invocation or run identity mismatch") };
@@ -1262,6 +1247,12 @@ function newOperationEntry(
   childTaskId: string,
   authorization: V2DispatchAuthorizationEntry,
 ): V2HistoryEntryValue {
+  if (!isAgentWriteMode(authorization.workerWriteMode)) {
+    throw new ArgosV2Error(
+      "invalid_run_state",
+      "agent dispatch authorization is missing its resolved write mode",
+    );
+  }
   const key = operationKey(command);
   return {
     key,
@@ -1275,6 +1266,7 @@ function newOperationEntry(
     schemaDigest: command.schemaDigest,
     executor: authorization.executor,
     target: authorization.target,
+    workerWriteMode: authorization.workerWriteMode,
     exclusiveCheckout: authorization.exclusiveCheckout === true,
     reservationReleased: false,
     branchCount: null,
@@ -1896,18 +1888,6 @@ export function createWorkflowRootTaskDefinition(
                   {
                     code: "worker_limit",
                     message: `parallel concurrency ${String(command.concurrency)} exceeds the frozen worker cap`,
-                  },
-                  commandLimits,
-                );
-              }
-              if (
-                authorization.workerWriteMode === "isolated-worktree" &&
-                command.branchCount > 0
-              ) {
-                return await failTerminalDispatch(
-                  {
-                    code: "write_mode_unsupported",
-                    message: "isolated-worktree parallel work requires a verified per-branch checkout",
                   },
                   commandLimits,
                 );
@@ -3474,20 +3454,10 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           return;
         }
         if (entry.kind === "agent") {
-          let writeMode: string;
           try {
-            writeMode = agentWriteModeOfArgs(entry.args);
+            agentWriteModeOfArgs(entry.args);
           } catch {
             await commitFatal(failure("invalid_run_state", "operation intent arguments are invalid"));
-            return;
-          }
-          if (writeMode !== "read-only") {
-            await commitFatal(
-              failure(
-                "write_mode_unsupported",
-                "writable worker intents are not supported in this release",
-              ),
-            );
             return;
           }
         }

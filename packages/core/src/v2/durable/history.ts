@@ -18,6 +18,7 @@ import {
   BRANCH_PATH_LIMIT,
   FAILURE_MESSAGE_LIMIT,
   V2_LIMITS,
+  isAgentWriteMode,
   normalizeAgentCommandArgs,
   validateSchemaDescriptor,
   type Failure,
@@ -36,6 +37,7 @@ import {
   type JsonValue,
 } from "../json.js";
 import type { V2PolicyLimits } from "../limits.js";
+import type { WorkerWriteMode } from "../policy.js";
 import type {
   V2HistoryDocumentValue,
   V2HistoryEntryValue,
@@ -265,6 +267,17 @@ export function validateHistoryEntry(
   if (target !== null && (typeof target !== "string" || target.length === 0 || target.length > 200)) {
     invalid(`entries[${String(index)}].target is invalid`);
   }
+  const workerWriteModeRaw = entry["workerWriteMode"];
+  let workerWriteMode: WorkerWriteMode | undefined;
+  if (workerWriteModeRaw !== undefined) {
+    if (!isAgentWriteMode(workerWriteModeRaw)) {
+      invalid(`entries[${String(index)}].workerWriteMode is invalid`);
+    }
+    if (kind !== "agent") {
+      invalid(`entries[${String(index)}] non-agent entry must not carry a workerWriteMode`);
+    }
+    workerWriteMode = workerWriteModeRaw;
+  }
   const exclusiveCheckoutRaw = entry["exclusiveCheckout"] ?? false;
   if (typeof exclusiveCheckoutRaw !== "boolean") {
     invalid(`entries[${String(index)}].exclusiveCheckout must be a boolean`);
@@ -436,6 +449,7 @@ export function validateHistoryEntry(
     schemaDigest: digests.schemaDigest,
     executor,
     target,
+    ...(workerWriteMode === undefined ? {} : { workerWriteMode }),
     exclusiveCheckout: exclusiveCheckoutRaw,
     reservationReleased: reservationReleasedRaw,
     branchCount: branchCountRaw as number | null,
@@ -537,7 +551,7 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
   const projectMatchedRoot = requireString(raw["projectMatchedRoot"], `${label}.projectMatchedRoot`, 1_024);
   if (!projectMatchedRoot.startsWith("/")) invalid(`${label}.projectMatchedRoot is invalid`);
   const workerWriteMode = raw["workerWriteMode"];
-  if (workerWriteMode !== "read-only" && workerWriteMode !== "isolated-worktree") {
+  if (!isAgentWriteMode(workerWriteMode)) {
     invalid(`${label}.workerWriteMode is invalid`);
   }
   const exclusiveCheckoutRaw = raw["exclusiveCheckout"] ?? false;

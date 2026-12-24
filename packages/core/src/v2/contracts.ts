@@ -340,6 +340,14 @@ export const AGENT_WRITE_MODES = Object.freeze([
   "isolated-worktree",
 ] as const);
 
+/** Narrowing guard for the closed set of normalized agent write modes. */
+export function isAgentWriteMode(value: unknown): value is AgentWriteMode {
+  return (
+    typeof value === "string" &&
+    (AGENT_WRITE_MODES as readonly string[]).includes(value)
+  );
+}
+
 const AGENT_ROLE_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/u;
 
 function invalidAgentArgs(message: string): never {
@@ -381,7 +389,7 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
   if (typeof prompt !== "string") invalidAgentArgs("agent prompt must be a string");
   if (!hasWrite) return { role, prompt };
   const write = ownAgentArgument(value, "write");
-  if (write !== "read-only" && write !== "shared-checkout" && write !== "isolated-worktree") {
+  if (!isAgentWriteMode(write)) {
     invalidAgentArgs("agent write mode must be read-only, shared-checkout or isolated-worktree");
   }
   return write === "read-only" ? { role, prompt } : { role, prompt, write };

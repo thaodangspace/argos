@@ -33,6 +33,7 @@ import {
   GATE_CHOICE_LIMIT,
   GATE_ID_LIMIT,
   TERMINAL_FAILURE_RESERVE_BYTES,
+  agentWriteModeOfArgs,
   operationKey,
   schemaDigest,
   validateEventSequence,
@@ -67,10 +68,10 @@ import {
 import {
   authorizeFrozenProject,
   createPolicySnapshot,
-  intersectWorkerWriteMode,
   loadV2Policy,
   requireFrozenRoleGrant,
   requireRoleGrant,
+  resolveCallWorkerWriteMode,
   type PolicyExecutorId,
   type PolicySnapshotValue,
   type RoleGrantValue,
@@ -89,7 +90,7 @@ import {
   type WorkerLaunchResult,
   type WorkerPortRegistry,
 } from "../adapters/port.js";
-import { decideSharedWorkerAccess } from "../adapters/access.js";
+import { resolveWorkerAccess } from "../adapters/access.js";
 import {
   assertWorkerAdapterCapabilities,
   deriveWorkerLabels,
@@ -1122,15 +1123,30 @@ export class V2Host {
     if (snapshot.workers?.trust !== "trusted") {
       throw new ArgosV2Error("policy_denied", "the frozen worker trust mode is invalid");
     }
-    const workerWriteMode = intersectWorkerWriteMode(snapshot.workers.write, policy.workers.write);
+    const effectiveLimits = tightenLimits(frozenLimits, policy.limits);
+    const port = resolveWorkerAdapter(this.#adapters, frozenGrant.executor);
+    const access = resolveWorkerAccess({
+      callWriteMode: "read-only",
+      frozenWorkerWriteGrant: snapshot.workers?.write,
+      currentWorkerWriteGrant: policy.workers.write,
+      ...(port !== undefined && isWorkerAttemptAdapter(port)
+        ? { capabilities: port.capabilities }
+        : {}),
+      branchConcurrent: false,
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+    });
+    if (!access.ok) {
+      throw new ArgosV2Error(access.code, access.message);
+    }
     return Object.freeze({
       runId,
       role,
       projectRoot: project.projectRoot,
       matchedRoot: project.matchedRoot,
       grant: frozenGrant,
-      workerWriteMode,
-      limits: tightenLimits(frozenLimits, policy.limits),
+      workerWriteMode: access.workerWriteMode,
+      limits: effectiveLimits,
     });
   }
 
@@ -1254,47 +1270,80 @@ export class V2Host {
         suspend: { reason: "policy_invalid: the current operator policy is invalid", code: "policy_invalid" },
       };
     }
-    let workerWriteMode: WorkerWriteMode;
-    try {
-      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
-    } catch {
-      return {
-        ok: false,
-        suspend: { reason: "policy_denied: worker write mode is invalid", code: "policy_denied" },
-      };
-    }
+    const frozenWorkerWriteGrant = snapshot.workers?.write;
+    const currentWorkerWriteGrant = currentPolicy.workers.write;
     const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
-    const accessFor = (
+    const resolveAccessFor = (
+      callWriteMode: unknown,
       executor: string,
       branchConcurrent: boolean,
-    ): ReturnType<typeof decideSharedWorkerAccess> => {
+    ) => {
       const port = resolveWorkerAdapter(this.#adapters, executor);
       const capabilities =
         port !== undefined && isWorkerAttemptAdapter(port) ? port.capabilities : undefined;
-      return decideSharedWorkerAccess({
-        workerWriteMode,
+      return resolveWorkerAccess({
+        callWriteMode,
+        frozenWorkerWriteGrant,
+        currentWorkerWriteGrant,
         ...(capabilities === undefined ? {} : { capabilities }),
         branchConcurrent,
         verifiedCheckout: false,
         maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
       });
     };
+    const accessRefusal = (
+      decision: Extract<ReturnType<typeof resolveAccessFor>, { readonly ok: false }>,
+      frozenIsFatal: boolean,
+    ): V2DispatchCheckResult => {
+      const message = decision.message.replaceAll("\0", " ").slice(0, 500) || decision.code;
+      if (
+        decision.code === "invalid_command" ||
+        (decision.code === "policy_denied" &&
+          decision.stage === "policy" &&
+          decision.deniedBy === "frozen" &&
+          frozenIsFatal)
+      ) {
+        return { ok: false, fatal: { code: decision.code, message } };
+      }
+      return {
+        ok: false,
+        suspend: { reason: `${decision.code}: ${message}`, code: decision.code },
+      };
+    };
     let sharedCap = effectiveLimits.maxConcurrentWorkersPerRun;
     let anyExclusive = false;
     for (const entry of history.entries) {
       if (entry.status !== "pending" || entry.kind !== "agent" || entry.executor === null) continue;
-      const entryAccess = accessFor(entry.executor, entry.branchPath !== "");
-      if (!entryAccess.ok) {
+      let entryCallMode: unknown;
+      try {
+        entryCallMode = agentWriteModeOfArgs(entry.args);
+      } catch {
         return {
           ok: false,
           suspend: {
-            reason: `${entryAccess.code}: ${entryAccess.message}`,
-            code: entryAccess.code,
+            reason: "invalid_run_state: pending agent intent is invalid",
+            code: "invalid_run_state",
+          },
+        };
+      }
+      const entryAccess = resolveAccessFor(entryCallMode, entry.executor, entry.branchPath !== "");
+      if (!entryAccess.ok) {
+        return accessRefusal(entryAccess, false);
+      }
+      if (
+        entry.workerWriteMode !== undefined &&
+        entry.workerWriteMode !== entryAccess.workerWriteMode
+      ) {
+        return {
+          ok: false,
+          suspend: {
+            reason: "policy_denied: the frozen operation write mode is no longer authorized",
+            code: "policy_denied",
           },
         };
       }
       sharedCap = Math.min(sharedCap, entryAccess.maxConcurrentWorkers);
-      if (entryAccess.mode !== "enforced-read-only" || entry.exclusiveCheckout) anyExclusive = true;
+      if (entryAccess.exclusiveCheckout || entry.exclusiveCheckout) anyExclusive = true;
     }
     const draftAuthorizations: Array<
       Omit<V2DispatchAuthorizationEntry, "maxConcurrentWorkers"> & {
@@ -1321,7 +1370,27 @@ export class V2Host {
             },
           };
         }
-        if (workerWriteMode === "isolated-worktree" && command.branchCount > 0) {
+        const readerResolution = resolveCallWorkerWriteMode(
+          "read-only",
+          frozenWorkerWriteGrant,
+          currentWorkerWriteGrant,
+        );
+        if (!readerResolution.ok) {
+          if (readerResolution.code === "invalid_command" || readerResolution.deniedBy === "frozen") {
+            return {
+              ok: false,
+              fatal: { code: readerResolution.code, message: readerResolution.message },
+            };
+          }
+          return {
+            ok: false,
+            suspend: {
+              reason: `${readerResolution.code}: ${readerResolution.message}`,
+              code: readerResolution.code,
+            },
+          };
+        }
+        if (readerResolution.workerWriteMode === "isolated-worktree" && command.branchCount > 0) {
           return {
             ok: false,
             suspend: {
@@ -1336,7 +1405,7 @@ export class V2Host {
           executor: "",
           target: "",
           limits: effectiveLimits,
-          workerWriteMode,
+          workerWriteMode: "",
           maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
           exclusiveCheckout: false,
         });
@@ -1348,7 +1417,7 @@ export class V2Host {
           executor: "",
           target: "",
           limits: effectiveLimits,
-          workerWriteMode,
+          workerWriteMode: "",
           maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
           exclusiveCheckout: false,
         });
@@ -1429,6 +1498,21 @@ export class V2Host {
           };
         }
       }
+      let callWriteMode: unknown;
+      try {
+        callWriteMode = agentWriteModeOfArgs(command.args);
+      } catch {
+        return {
+          ok: false,
+          fatal: { code: "invalid_command", message: "agent command write intent is invalid" },
+        };
+      }
+      const branchConcurrent = command.branchPath !== "";
+      const access = resolveAccessFor(callWriteMode, executor, branchConcurrent);
+      if (!access.ok) {
+        return accessRefusal(access, true);
+      }
+      const workerWriteMode = access.workerWriteMode;
       if (isWorkerAttemptAdapter(port)) {
         const commandKey = operationKey(command);
         const launchId = `${commandKey}#1`;
@@ -1468,19 +1552,8 @@ export class V2Host {
           };
         }
       }
-      const branchConcurrent = command.branchPath !== "";
-      const access = accessFor(executor, branchConcurrent);
-      if (!access.ok) {
-        return {
-          ok: false,
-          suspend: {
-            reason: `${access.code}: ${access.message}`,
-            code: access.code,
-          },
-        };
-      }
       sharedCap = Math.min(sharedCap, access.maxConcurrentWorkers);
-      const exclusiveCheckout = access.mode !== "enforced-read-only";
+      const exclusiveCheckout = access.exclusiveCheckout;
       if (exclusiveCheckout) anyExclusive = true;
       draftAuthorizations.push({
         role,
@@ -1591,6 +1664,12 @@ export class V2Host {
     if (typeof role !== "string" || typeof prompt !== "string") {
       return fatal(silentFailure("invalid_run_state", "agent operation arguments are invalid"));
     }
+    let callWriteMode: unknown;
+    try {
+      callWriteMode = agentWriteModeOfArgs(entry.args);
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "agent operation write intent is invalid"));
+    }
     if (
       run.versions.sdk !== this.#engineVersions.sdk ||
       run.versions.compiler !== this.#engineVersions.compiler ||
@@ -1651,12 +1730,6 @@ export class V2Host {
         "policy_denied",
       );
     }
-    let workerWriteMode: WorkerWriteMode;
-    try {
-      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
-    } catch {
-      return suspend("policy_denied: worker write mode is invalid", "policy_denied");
-    }
     const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
     const executor = entry.executor as PolicyExecutorId;
     const port = resolveWorkerAdapter(this.#adapters, executor);
@@ -1684,6 +1757,32 @@ export class V2Host {
         );
       }
     }
+    const access = resolveWorkerAccess({
+      callWriteMode,
+      frozenWorkerWriteGrant: snapshot.workers?.write,
+      currentWorkerWriteGrant: currentPolicy.workers.write,
+      ...(isWorkerAttemptAdapter(port) ? { capabilities: port.capabilities } : {}),
+      branchConcurrent: entry.branchPath !== "",
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+    });
+    if (!access.ok) {
+      if (
+        access.stage === "policy" &&
+        (access.code === "invalid_command" ||
+          (access.code === "policy_denied" && access.deniedBy === "frozen"))
+      ) {
+        return fatal(silentFailure(access.code, access.message));
+      }
+      return suspend(`${access.code}: ${access.message}`, access.code);
+    }
+    const workerWriteMode: WorkerWriteMode = access.workerWriteMode;
+    if (entry.workerWriteMode !== undefined && entry.workerWriteMode !== workerWriteMode) {
+      return suspend(
+        "policy_denied: the frozen operation write mode is no longer authorized",
+        "policy_denied",
+      );
+    }
     const launchRequest: WorkerLaunchRequest = {
       runId: history.runId,
       operationKey: entry.key,
@@ -1703,7 +1802,7 @@ export class V2Host {
       projectRoot: project.projectRoot,
       projectMatchedRoot: project.matchedRoot,
       workerWriteMode,
-      exclusiveCheckout: entry.exclusiveCheckout,
+      exclusiveCheckout: entry.exclusiveCheckout === true || access.exclusiveCheckout,
       limits: effectiveLimits,
       deadlineAt: history.deadlineAt,
       requireCostCap: requireCostCapOf(run),
@@ -1925,6 +2024,12 @@ export class V2Host {
         "version_incompatible",
       );
     }
+    let callWriteMode: unknown;
+    try {
+      callWriteMode = agentWriteModeOfArgs(identity.args);
+    } catch {
+      return fatal("invalid_run_state", "worker attempt write intent is invalid");
+    }
     const snapshot = run.policy as PolicySnapshotValue;
     let frozenLimits: V2PolicyLimits;
     try {
@@ -1973,11 +2078,35 @@ export class V2Host {
         "policy_denied",
       );
     }
-    let workerWriteMode: WorkerWriteMode;
-    try {
-      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
-    } catch {
-      return suspend("policy_denied: worker write mode is invalid", "policy_denied");
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const access = resolveWorkerAccess({
+      callWriteMode,
+      frozenWorkerWriteGrant: snapshot.workers?.write,
+      currentWorkerWriteGrant: currentPolicy.workers.write,
+      capabilities: adapter.capabilities,
+      branchConcurrent: identity.branchPath !== "",
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+    });
+    if (!access.ok) {
+      if (
+        access.stage === "policy" &&
+        (access.code === "invalid_command" ||
+          (access.code === "policy_denied" && access.deniedBy === "frozen"))
+      ) {
+        return fatal(access.code, access.message);
+      }
+      if (access.stage === "policy") {
+        return suspend(`${access.code}: ${access.message}`, access.code);
+      }
+      return fatal(access.code, access.message);
+    }
+    const workerWriteMode: WorkerWriteMode = access.workerWriteMode;
+    if (workerWriteMode !== identity.workerWriteMode) {
+      return suspend(
+        "policy_denied: the frozen operation write mode is no longer authorized",
+        "policy_denied",
+      );
     }
     if (adapter.isCompatible !== undefined) {
       let compatible = false;
@@ -2002,7 +2131,8 @@ export class V2Host {
       projectRoot: project.projectRoot,
       projectMatchedRoot: project.matchedRoot,
       workerWriteMode,
-      limits: tightenLimits(frozenLimits, currentPolicy.limits),
+      exclusiveCheckout: identity.exclusiveCheckout === true || access.exclusiveCheckout,
+      limits: effectiveLimits,
       requireCostCap: requireCostCapOf(run),
     };
     try {

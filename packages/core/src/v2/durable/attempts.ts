@@ -10,6 +10,7 @@
  */
 
 import {
+  isAgentWriteMode,
   validateSchemaDescriptor,
   type SchemaDescriptor,
 } from "../contracts.js";
@@ -55,6 +56,12 @@ export function recordWorkerAttemptIntent(
   request: WorkerAttemptIdentity,
   now: number,
 ): V2WorkerAttemptState {
+  if (!isAgentWriteMode(request.workerWriteMode)) {
+    throw new ArgosV2Error(
+      "invalid_request",
+      "worker attempt write mode must be a normalized write mode",
+    );
+  }
   const existing = findWorkerAttempt(history, request.launchId);
   if (existing !== undefined) return existing;
   const labels: Record<string, string> = {};
@@ -265,6 +272,7 @@ export function workerAttemptRequestFromHistory(
     const value = attempt.labels[key];
     if (value !== undefined) labels[key] = value;
   }
+  if (!isAgentWriteMode(attempt.workerWriteMode)) return null;
   const options =
     typeof run.submittedOptions === "object" && run.submittedOptions !== null && !Array.isArray(run.submittedOptions)
       ? (run.submittedOptions as Record<string, unknown>)

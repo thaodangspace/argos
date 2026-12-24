@@ -13,7 +13,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineDocFamily, defineTask, type SignalKey } from "@earendil-works/pi-durable";
 
 import type { Failure, OperationKind, RunStatus } from "../contracts.js";
-import type { PolicySnapshotValue } from "../policy.js";
+import type { PolicySnapshotValue, WorkerWriteMode } from "../policy.js";
 import type { WorkerHandle } from "../adapters/port.js";
 
 export const V2_RUN_DOC_KIND = "argos.v2.run";
@@ -255,6 +255,8 @@ export type V2HistoryEntryValue = {
   schemaDigest: string | null;
   executor: string | null;
   target: string | null;
+  /** Frozen resolved write mode for a new agent operation; omitted for legacy or non-agent entries. */
+  workerWriteMode?: WorkerWriteMode;
   /** True when the operation must hold the home-wide canonical checkout exclusively. */
   exclusiveCheckout: boolean;
   /** True once this operation's active-worker reservation has been durably released. */
@@ -382,6 +384,7 @@ function cloneHistoryEntry(entry: V2HistoryEntryValue): V2HistoryEntryValue {
     schemaDigest: entry.schemaDigest,
     executor: entry.executor,
     target: entry.target,
+    ...(entry.workerWriteMode === undefined ? {} : { workerWriteMode: entry.workerWriteMode }),
     exclusiveCheckout: entry.exclusiveCheckout,
     reservationReleased: entry.reservationReleased,
     branchCount: entry.branchCount,

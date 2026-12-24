@@ -206,6 +206,7 @@ function identityMatches(request: WorkerAttemptIdentity, attempt: V2WorkerAttemp
     attempt.role !== request.role ||
     attempt.projectRoot !== request.projectRoot ||
     attempt.projectMatchedRoot !== request.projectMatchedRoot ||
+    attempt.workerWriteMode !== request.workerWriteMode ||
     attempt.name !== request.name
   ) {
     return false;
@@ -413,12 +414,17 @@ export async function commitWorkerAttemptCrossed(
       outcome = { kind: "fatal", failure: failure("invalid_run_state", "the frozen policy snapshot is invalid") };
       return;
     }
+    if (attempt.workerWriteMode !== request.workerWriteMode) {
+      outcome = {
+        kind: "fatal",
+        failure: failure("invalid_run_state", "frozen worker write mode changed before launch crossing"),
+      };
+      return;
+    }
     const priorPhase = attempt.phase;
     const priorCrossed = attempt.crossed;
     const priorRoutingDigest = attempt.routingDigest;
-    const priorWriteMode = attempt.workerWriteMode;
     const priorUpdatedAt = attempt.updatedAt;
-    attempt.workerWriteMode = request.workerWriteMode;
     attempt.routingDigest = routingDigest;
     markWorkerAttemptIssued(history, request.launchId, now);
     const capacityError = checkCapacity(history, limits, false);
@@ -426,7 +432,6 @@ export async function commitWorkerAttemptCrossed(
       attempt.phase = priorPhase;
       attempt.crossed = priorCrossed;
       attempt.routingDigest = priorRoutingDigest;
-      attempt.workerWriteMode = priorWriteMode;
       attempt.updatedAt = priorUpdatedAt;
       outcome = { kind: "fatal", failure: failure(capacityError.code, capacityError.message) };
       return;
@@ -436,7 +441,6 @@ export async function commitWorkerAttemptCrossed(
       attempt.phase = priorPhase;
       attempt.crossed = priorCrossed;
       attempt.routingDigest = priorRoutingDigest;
-      attempt.workerWriteMode = priorWriteMode;
       attempt.updatedAt = priorUpdatedAt;
       outcome = { kind: "blocked" };
       return;
