@@ -72,7 +72,13 @@ import {
   checkReplayCapacity,
   releaseActiveWorker,
   reserveOperation,
+  reserveRetryAttempt,
 } from "./budgets.js";
+import {
+  findWorkerAttempt,
+  markWorkerAttemptOutcome,
+  recordUnresolvedWorker,
+} from "./attempts.js";
 import {
   EventsDocumentFamily,
   HistoryDocumentFamily,
@@ -126,7 +132,15 @@ export const V2_OPERATION_RESUME_SIGNAL = defineSignal({
 
 export type V2RootCheckpoint =
   | { readonly version: 1; readonly phase: "evaluate"; readonly step: number }
-  | { readonly version: 1; readonly phase: "settle"; readonly step: number };
+  | { readonly version: 1; readonly phase: "settle"; readonly step: number }
+  | {
+      readonly version: 1;
+      readonly phase: "retry";
+      readonly step: number;
+      readonly operationKey: string;
+      readonly launchId: string;
+      readonly attempt: number;
+    };
 
 export interface V2RootTaskInput {
   readonly runId: string;
@@ -211,12 +225,19 @@ export interface V2OperationTaskParams {
   readonly history: V2HistoryDocumentValue;
   readonly entry: V2HistoryEntryValue;
   readonly limits: V2PolicyLimits;
+  readonly signal?: AbortSignal;
 }
 
 export type V2OperationExecutionResult =
-  | { readonly kind: "result"; readonly envelope: ResultEnvelope }
+  | {
+      readonly kind: "result";
+      readonly envelope: ResultEnvelope;
+      /** Explicit phase 10 retry eligibility; absent only for legacy deterministic ports. */
+      readonly retryEligible?: boolean;
+    }
   | { readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } }
-  | { readonly kind: "fatal"; readonly failure: Failure };
+  | { readonly kind: "fatal"; readonly failure: Failure }
+  | { readonly kind: "aborted" };
 
 export interface V2RootTaskServices {
   readonly now: () => number;
@@ -228,6 +249,10 @@ export interface V2RootTaskServices {
     commands: readonly CommandEnvelope[],
   ) => V2DispatchCheckResult | Promise<V2DispatchCheckResult>;
   readonly runOperation: (params: V2OperationTaskParams) => Promise<V2OperationExecutionResult>;
+  readonly cleanupWorkerAttempts?: (
+    runId: string,
+    launchIds?: readonly string[],
+  ) => Promise<void> | void;
   readonly hooks?: V2WorkflowHooks;
   readonly notifyWorkChanged?: () => void;
 }
@@ -483,6 +508,11 @@ async function commitTerminalFailure(
     markRunFailed(docs.history, docs.run, docs.events, effectiveFailure, now, limits);
     return terminalOutcomeFromHistory(docs.history);
   }, context);
+  try {
+    await services.cleanupWorkerAttempts?.(runId);
+  } catch {
+    // Cleanup is best effort after durable terminal failure; unresolved records are persisted by host.
+  }
   services.notifyWorkChanged?.();
 }
 
@@ -542,6 +572,11 @@ async function commitTerminalComplete(
     markRunCompleted(docs.history, docs.run, docs.events, result, now, limits);
     return terminalOutcomeFromHistory(docs.history);
   }, context);
+  try {
+    await services.cleanupWorkerAttempts?.(runId);
+  } catch {
+    // Cleanup is best effort after durable completion; unresolved records are persisted by host.
+  }
   services.notifyWorkChanged?.();
 }
 
@@ -1510,6 +1545,8 @@ export function createWorkflowRootTaskDefinition(
             failure: null,
             fence: { cancelled: false, at: null },
             suspension: null,
+            workerAttempts: drafts.history.workerAttempts,
+            unresolvedWorkers: drafts.history.unresolvedWorkers,
           };
           let tentativeBytes: number;
           try {
@@ -1744,6 +1781,45 @@ export function createWorkflowRootTaskDefinition(
               checkpoint: { version: 1, phase: "evaluate", step },
             };
           }
+          if (updates.length === 1) {
+            const only = updates[0] as SettlementUpdate;
+            const latestLaunchId = only.entry.launchIds[only.entry.launchIds.length - 1];
+            const attempt =
+              latestLaunchId === undefined
+                ? undefined
+                : findWorkerAttempt(drafts.history, latestLaunchId);
+            const eligible =
+              only.status === "failed" &&
+              only.failure !== null &&
+              isRecoverableOperationFailure(only.failure.code) &&
+              attempt !== undefined &&
+              attempt.retryEligible &&
+              attempt.phase === "failed" &&
+              attempt.cleanup !== "unresolved";
+            if (eligible && latestLaunchId !== undefined) {
+              const retryReservation = reserveRetryAttempt(
+                drafts.history.reservations,
+                limits,
+                only.entry.attempts,
+              );
+              if (retryReservation.ok) {
+                // The operation task already committed the failed attempt result durably. Enter
+                // the retry phase so destructive cleanup runs and must resolve before any new
+                // attempt is created.
+                return {
+                  status: "running",
+                  checkpoint: {
+                    version: 1,
+                    phase: "retry",
+                    step,
+                    operationKey: only.entry.key,
+                    launchId: latestLaunchId,
+                    attempt: only.entry.attempt,
+                  },
+                };
+              }
+            }
+          }
           const eventsNeeded = updates.length;
           if (checkEventCapacity(drafts.events.events.length + eventsNeeded, limits, false) !== null) {
             markRunFailed(
@@ -1850,6 +1926,284 @@ export function createWorkflowRootTaskDefinition(
         if (settledAnything && services.hooks?.afterSettlement !== undefined) {
           await services.hooks.afterSettlement({ runId, operationKeys });
         }
+        try {
+          await services.cleanupWorkerAttempts?.(runId);
+        } catch {
+          // Cleanup failure is recorded as an unresolved worker by the host; durable state stays.
+        }
+      },
+
+      retry: async (task, runtime, context) => {
+        const runId = task.input.runId;
+        const checkpoint = task.state.checkpoint as V2RootCheckpoint;
+        const rootRuntime = runtime as RootRuntime;
+        if (checkpoint.phase !== "retry") {
+          await rootRuntime.commit(() => responselessAbort(), context);
+          return;
+        }
+        const step = checkpoint.step;
+        const docs = await snapshotRootDocs(rootRuntime, runId, context);
+        if (isTerminalStatus(docs.history.status) || docs.history.fence.cancelled) {
+          await rootRuntime.commit(() => responselessAbort(), context);
+          return;
+        }
+        if (services.now() >= docs.history.deadlineAt) {
+          await commitTerminalFailure(rootRuntime, context, services, runId, {
+            code: "run_deadline_exceeded",
+            message: "the run deadline elapsed",
+          });
+          return;
+        }
+        // The operation task already committed the failed attempt result durably. Destructive
+        // cleanup must resolve before a new attempt can be created; an unresolved cleanup keeps
+        // the confirmed failure as the terminal attempt outcome.
+        try {
+          await services.cleanupWorkerAttempts?.(runId, [checkpoint.launchId]);
+        } catch {
+          // Unresolved cleanup is persisted by the host; the commit below re-reads it.
+        }
+        await rootRuntime.commit(async (tx: Tx) => {
+          const drafts = await loadDraftDocs(tx, runId);
+          validateDraftDocs(drafts, runId);
+          if (isTerminalStatus(drafts.history.status) || drafts.history.fence.cancelled) {
+            return responselessAbort();
+          }
+          const commitNow = services.now();
+          const limits = limitsForRun(drafts.run);
+          if (commitNow >= drafts.history.deadlineAt) {
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+              commitNow,
+              limits,
+            );
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const entry = drafts.history.entries.find(
+            (candidate) => candidate.key === checkpoint.operationKey,
+          );
+          const attempt = findWorkerAttempt(drafts.history, checkpoint.launchId);
+          if (
+            entry === undefined ||
+            entry.status !== "pending" ||
+            entry.attempt !== checkpoint.attempt ||
+            attempt === undefined ||
+            attempt.phase !== "failed"
+          ) {
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "invalid_run_state", message: "worker retry intent no longer matches history" },
+              commitNow,
+              limits,
+            );
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const failureRecord = attempt.failure;
+          if (failureRecord === null) {
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "invalid_run_state", message: "failed worker attempt has no recorded failure" },
+              commitNow,
+              limits,
+            );
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const retryable =
+            attempt.retryEligible === true && isRecoverableOperationFailure(failureRecord.code);
+          const cleanupResolved = attempt.handle === null || attempt.cleanup === "done";
+          if (retryable && cleanupResolved) {
+            const retryReservation = reserveRetryAttempt(
+              drafts.history.reservations,
+              limits,
+              entry.attempts,
+            );
+            if (retryReservation.ok) {
+              if (checkEventCapacity(drafts.events.events.length + 1, limits, false) !== null) {
+                markRunFailed(
+                  drafts.history,
+                  drafts.run,
+                  drafts.events,
+                  { code: "event_queue_limit", message: "the event queue cannot hold the retry event" },
+                  commitNow,
+                  limits,
+                );
+                return terminalOutcomeFromHistory(drafts.history);
+              }
+              const oldAttempt = entry.attempt;
+              const newAttempt = oldAttempt + 1;
+              const newLaunchId = `${entry.key}#${String(newAttempt)}`;
+              const modifiedEntry: V2HistoryEntryValue = {
+                ...(JSON.parse(JSON.stringify(entry)) as V2HistoryEntryValue),
+                attempt: newAttempt,
+                attempts: newAttempt,
+                launchIds: [...entry.launchIds, newLaunchId],
+                attemptFailures: [
+                  ...entry.attemptFailures,
+                  {
+                    attempt: oldAttempt,
+                    launchId: checkpoint.launchId,
+                    failure: failureRecord,
+                  },
+                ],
+              };
+              const tentativeEntries = drafts.history.entries.map((candidate) =>
+                candidate.key === entry.key ? modifiedEntry : candidate,
+              );
+              const tentativeHistory: V2HistoryDocumentValue = {
+                ...(JSON.parse(JSON.stringify(drafts.history)) as V2HistoryDocumentValue),
+                cursor: drafts.history.cursor + 1,
+                updatedAt: commitNow,
+                status: "waiting",
+                entries: tentativeEntries,
+                reservations: retryReservation.reservations,
+              };
+              let tentativeBytes: number;
+              try {
+                tentativeBytes = historyDocumentBytes(tentativeHistory);
+              } catch {
+                markRunFailed(
+                  drafts.history,
+                  drafts.run,
+                  drafts.events,
+                  { code: "invalid_run_state", message: "projected retry history is not finite JSON" },
+                  commitNow,
+                  limits,
+                );
+                return terminalOutcomeFromHistory(drafts.history);
+              }
+              const replayFailure = checkReplayCapacity(tentativeBytes, limits, false);
+              if (replayFailure !== null) {
+                markRunFailed(drafts.history, drafts.run, drafts.events, replayFailure, commitNow, limits);
+                return terminalOutcomeFromHistory(drafts.history);
+              }
+              const newChildInput: V2OperationTaskInput = {
+                runId,
+                operationKey: entry.key,
+                branchPath: entry.branchPath,
+                ordinal: entry.ordinal,
+                kind: entry.kind,
+                attempt: newAttempt,
+                launchId: newLaunchId,
+              };
+              const newChildId = await tx.createTask(childTask, newChildInput, {
+                ownership: { kind: "task" as const, taskId: task.id },
+              });
+              modifiedEntry.childTaskId = String(newChildId);
+              Object.assign(entry, modifiedEntry);
+              drafts.history.reservations = retryReservation.reservations;
+              appendRunEvent(
+                drafts.history,
+                drafts.events,
+                {
+                  kind: "operation_failed",
+                  operationKey: entry.key,
+                  operationKind: entry.kind,
+                  code: failureRecord.code,
+                  attempt: oldAttempt,
+                },
+                commitNow,
+                limits,
+              );
+              drafts.history.status = "waiting";
+              drafts.history.updatedAt = commitNow;
+              drafts.run.status = "waiting";
+              drafts.run.updatedAt = commitNow;
+              projectHistoryOntoRun(drafts.history, drafts.run);
+              drafts.run.cursor = drafts.history.cursor;
+              return {
+                status: "waiting",
+                on: [newChildId as TaskId<V2OperationTaskResult>],
+                policy: "allSettled",
+                checkpoint: { version: 1, phase: "settle", step },
+              };
+            }
+          }
+          if (checkEventCapacity(drafts.events.events.length + 1, limits, false) !== null) {
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "event_queue_limit", message: "the event queue cannot hold the settlement events" },
+              commitNow,
+              limits,
+            );
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const tentativeReservations = {
+            ...drafts.history.reservations,
+            activeWorkers: Math.max(0, drafts.history.reservations.activeWorkers - 1),
+          };
+          const tentativeEntry: V2HistoryEntryValue = {
+            ...(JSON.parse(JSON.stringify(entry)) as V2HistoryEntryValue),
+            status: "failed",
+            result: null,
+            failure: failureRecord,
+          };
+          const tentativeEntries = drafts.history.entries.map((candidate) =>
+            candidate.key === entry.key ? tentativeEntry : candidate,
+          );
+          const tentativeHistory: V2HistoryDocumentValue = {
+            ...(JSON.parse(JSON.stringify(drafts.history)) as V2HistoryDocumentValue),
+            cursor: drafts.history.cursor + 1,
+            updatedAt: commitNow,
+            status: "running",
+            entries: tentativeEntries,
+            reservations: tentativeReservations,
+          };
+          let tentativeBytes: number;
+          try {
+            tentativeBytes = historyDocumentBytes(tentativeHistory);
+          } catch {
+            markRunFailed(
+              drafts.history,
+              drafts.run,
+              drafts.events,
+              { code: "invalid_run_state", message: "projected history is not finite JSON" },
+              commitNow,
+              limits,
+            );
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          const replayFailure = checkReplayCapacity(tentativeBytes, limits, false);
+          if (replayFailure !== null) {
+            markRunFailed(drafts.history, drafts.run, drafts.events, replayFailure, commitNow, limits);
+            return terminalOutcomeFromHistory(drafts.history);
+          }
+          entry.status = "failed";
+          entry.result = null;
+          entry.failure = failureRecord;
+          drafts.history.reservations = releaseActiveWorker(drafts.history.reservations);
+          appendRunEvent(
+            drafts.history,
+            drafts.events,
+            {
+              kind: "operation_failed",
+              operationKey: entry.key,
+              operationKind: entry.kind,
+              code: failureRecord.code,
+              attempt: entry.attempt,
+            },
+            commitNow,
+            limits,
+          );
+          drafts.history.status = "running";
+          drafts.history.updatedAt = commitNow;
+          drafts.run.status = "running";
+          drafts.run.updatedAt = commitNow;
+          projectHistoryOntoRun(drafts.history, drafts.run);
+          drafts.run.cursor = drafts.history.cursor;
+          return {
+            status: "running",
+            checkpoint: { version: 1, phase: "evaluate", step },
+          };
+        }, context);
+        services.notifyWorkChanged?.();
       },
     },
     abort: async (_task, runtime, context) => {
@@ -1937,27 +2291,31 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   },
                 };
               }
-              if (services.now() >= historyDraft.deadlineAt && fail.code !== "run_deadline_exceeded") {
-                return {
-                  status: "terminal" as const,
-                  outcome: {
-                    status: "failed" as const,
-                    error: {
-                      message: "run_deadline_exceeded",
-                      detail: {
-                        fatal: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
-                      } as unknown as JsonValue,
-                    },
+              const effectiveFail =
+                services.now() >= historyDraft.deadlineAt && fail.code !== "run_deadline_exceeded"
+                  ? { code: "run_deadline_exceeded" as const, message: "the run deadline elapsed" }
+                  : fail;
+              const attempt = findWorkerAttempt(historyDraft, input.launchId);
+              if (attempt !== undefined) {
+                markWorkerAttemptOutcome(
+                  historyDraft,
+                  input.launchId,
+                  {
+                    phase: "failed",
+                    failure: effectiveFail,
+                    retryEligible: false,
+                    cleanup: attempt.handle === null ? "none" : "pending",
                   },
-                };
+                  services.now(),
+                );
               }
               return {
                 status: "terminal" as const,
                 outcome: {
                   status: "failed" as const,
                   error: {
-                    message: fail.code,
-                    detail: { fatal: fail } as unknown as JsonValue,
+                    message: effectiveFail.code,
+                    detail: { fatal: effectiveFail } as unknown as JsonValue,
                   },
                 },
               };
@@ -1965,7 +2323,10 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
             context,
           );
         };
-        const commitEnvelope = async (envelope: ResultEnvelope): Promise<void> => {
+        const commitEnvelope = async (
+          envelope: ResultEnvelope,
+          attemptRetryEligible?: boolean,
+        ): Promise<void> => {
           await operationRuntime.commit(
             async (tx: Tx) => {
               const historyDraft = (await tx.doc(
@@ -1987,6 +2348,20 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 services.now() >= historyDraft.deadlineAt &&
                 !(envelope.status === "failed" && envelope.failure.code === "run_deadline_exceeded")
               ) {
+                const deadlineAttempt = findWorkerAttempt(historyDraft, input.launchId);
+                if (deadlineAttempt !== undefined) {
+                  markWorkerAttemptOutcome(
+                    historyDraft,
+                    input.launchId,
+                    {
+                      phase: "failed",
+                      failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+                      retryEligible: false,
+                      cleanup: deadlineAttempt.handle === null ? "none" : "pending",
+                    },
+                    services.now(),
+                  );
+                }
                 return {
                   status: "terminal" as const,
                   outcome: {
@@ -2000,7 +2375,22 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   },
                 };
               }
+              const attempt = findWorkerAttempt(historyDraft, input.launchId);
               if (envelope.status === "settled") {
+                if (attempt !== undefined) {
+                  markWorkerAttemptOutcome(
+                    historyDraft,
+                    input.launchId,
+                    {
+                      phase: "settled",
+                      failure: null,
+                      retryEligible: false,
+                      cleanup: attempt.handle === null ? "none" : "pending",
+                      cleanupReason: null,
+                    },
+                    services.now(),
+                  );
+                }
                 return {
                   status: "terminal" as const,
                   outcome: {
@@ -2008,6 +2398,21 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                     result: envelope as unknown as JsonValue,
                   },
                 };
+              }
+              if (attempt !== undefined) {
+                markWorkerAttemptOutcome(
+                  historyDraft,
+                  input.launchId,
+                  {
+                    phase: "failed",
+                    failure: envelope.failure,
+                    retryEligible:
+                      attemptRetryEligible === true &&
+                      isRecoverableOperationFailure(envelope.failure.code),
+                    cleanup: attempt.handle === null ? "none" : "pending",
+                  },
+                  services.now(),
+                );
               }
               if (!isRecoverableOperationFailure(envelope.failure.code)) {
                 return {
@@ -2071,6 +2476,29 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
               const publicReason =
                 suspension.reason.replaceAll("\0", " ").slice(0, 500) || suspension.code;
+              const suspendedAttempt = findWorkerAttempt(drafts.history, input.launchId);
+              if (suspendedAttempt !== undefined) {
+                const cleanup =
+                  suspension.code === "launch_uncertain"
+                    ? "unresolved"
+                    : suspendedAttempt.handle !== null
+                      ? "pending"
+                      : "none";
+                markWorkerAttemptOutcome(
+                  drafts.history,
+                  input.launchId,
+                  {
+                    phase: "suspended",
+                    retryEligible: false,
+                    cleanup,
+                    cleanupReason: cleanup === "unresolved" ? publicReason : null,
+                  },
+                  commitNow,
+                );
+                if (cleanup === "unresolved") {
+                  recordUnresolvedWorker(drafts.history, suspendedAttempt, publicReason, commitNow);
+                }
+              }
               markRunSuspended(
                 drafts.history,
                 drafts.run,
@@ -2120,6 +2548,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               history: JSON.parse(JSON.stringify(docs.history)) as V2HistoryDocumentValue,
               entry: JSON.parse(JSON.stringify(entry)) as V2HistoryEntryValue,
               limits,
+              signal: runtime.signal,
             }),
           )
           .then(
@@ -2166,6 +2595,10 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           await commitFatal(failure("run_deadline_exceeded", "the run deadline elapsed"));
           return;
         }
+        if (execution.kind === "aborted") {
+          await commitAborted();
+          return;
+        }
         if (execution.kind === "suspend") {
           await commitSuspended(execution.suspension);
           return;
@@ -2181,7 +2614,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           await commitFatal(failure("invalid_result", "operation result envelope is invalid"));
           return;
         }
-        await commitEnvelope(envelope);
+        await commitEnvelope(envelope, execution.retryEligible);
       },
     },
     abort: async (_task, runtime, context) => {

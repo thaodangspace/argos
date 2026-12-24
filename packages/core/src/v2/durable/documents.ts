@@ -14,6 +14,7 @@ import { defineDoc, defineDocFamily, defineTask, type SignalKey } from "@earendi
 
 import type { Failure, OperationKind, RunStatus } from "../contracts.js";
 import type { PolicySnapshotValue } from "../policy.js";
+import type { WorkerHandle } from "../adapters/port.js";
 
 export const V2_RUN_DOC_KIND = "argos.v2.run";
 export const V2_ARTIFACT_DOC_KIND = "argos.v2.artifact";
@@ -275,6 +276,57 @@ export type V2HistorySuspension = {
   code: string | null;
 };
 
+export type V2WorkerAttemptPhase =
+  | "intended"
+  | "issued"
+  | "adopted"
+  | "settled"
+  | "failed"
+  | "suspended"
+  | "abandoned";
+
+export type V2WorkerCleanupState = "none" | "pending" | "done" | "unresolved";
+
+export type V2WorkerAttemptState = {
+  launchId: string;
+  operationKey: string;
+  invocationId: string;
+  branchPath: string;
+  ordinal: number;
+  attempt: number;
+  executor: string;
+  target: string;
+  role: string;
+  projectRoot: string;
+  projectMatchedRoot: string;
+  workerWriteMode: string;
+  name: string;
+  labels: Record<string, string>;
+  phase: V2WorkerAttemptPhase;
+  /** False proves the launch call was never issued; true means it may have crossed transport. */
+  crossed: boolean;
+  handle: WorkerHandle | null;
+  failure: Failure | null;
+  retryEligible: boolean;
+  cleanup: V2WorkerCleanupState;
+  cleanupReason: string | null;
+  startedAt: number;
+  updatedAt: number;
+};
+
+export type V2UnresolvedWorker = {
+  launchId: string;
+  operationKey: string;
+  attempt: number;
+  executor: string;
+  target: string;
+  projectRoot: string;
+  name: string;
+  handle: WorkerHandle | null;
+  reason: string;
+  at: number;
+};
+
 export type V2HistoryDocumentValue = {
   version: 1;
   runId: string;
@@ -292,6 +344,8 @@ export type V2HistoryDocumentValue = {
   failure: Failure | null;
   fence: { cancelled: boolean; at: number | null };
   suspension: V2HistorySuspension | null;
+  workerAttempts: V2WorkerAttemptState[];
+  unresolvedWorkers: V2UnresolvedWorker[];
 };
 
 function cloneFailure(value: Failure | null): Failure | null {
@@ -349,6 +403,66 @@ function cloneHistory(seed: V2HistoryDocumentValue): V2HistoryDocumentValue {
       seed.suspension === null
         ? null
         : { reason: seed.suspension.reason, code: seed.suspension.code },
+    workerAttempts: seed.workerAttempts.map(cloneWorkerAttempt),
+    unresolvedWorkers: seed.unresolvedWorkers.map(cloneUnresolvedWorker),
+  };
+}
+
+function cloneWorkerHandle(handle: WorkerHandle | null): WorkerHandle | null {
+  return handle === null
+    ? null
+    : {
+        address: handle.address,
+        name: handle.name,
+        target: handle.target,
+        projectRoot: handle.projectRoot,
+      };
+}
+
+function cloneWorkerAttempt(attempt: V2WorkerAttemptState): V2WorkerAttemptState {
+  const labels: Record<string, string> = {};
+  for (const key of Object.keys(attempt.labels).sort()) {
+    labels[key] = attempt.labels[key] as string;
+  }
+  return {
+    launchId: attempt.launchId,
+    operationKey: attempt.operationKey,
+    invocationId: attempt.invocationId,
+    branchPath: attempt.branchPath,
+    ordinal: attempt.ordinal,
+    attempt: attempt.attempt,
+    executor: attempt.executor,
+    target: attempt.target,
+    role: attempt.role,
+    projectRoot: attempt.projectRoot,
+    projectMatchedRoot: attempt.projectMatchedRoot,
+    workerWriteMode: attempt.workerWriteMode,
+    name: attempt.name,
+    labels,
+    phase: attempt.phase,
+    crossed: attempt.crossed,
+    handle: cloneWorkerHandle(attempt.handle),
+    failure: cloneFailure(attempt.failure),
+    retryEligible: attempt.retryEligible,
+    cleanup: attempt.cleanup,
+    cleanupReason: attempt.cleanupReason,
+    startedAt: attempt.startedAt,
+    updatedAt: attempt.updatedAt,
+  };
+}
+
+function cloneUnresolvedWorker(worker: V2UnresolvedWorker): V2UnresolvedWorker {
+  return {
+    launchId: worker.launchId,
+    operationKey: worker.operationKey,
+    attempt: worker.attempt,
+    executor: worker.executor,
+    target: worker.target,
+    projectRoot: worker.projectRoot,
+    name: worker.name,
+    handle: cloneWorkerHandle(worker.handle),
+    reason: worker.reason,
+    at: worker.at,
   };
 }
 
@@ -370,6 +484,8 @@ export function emptyHistoryDocSeed(runId: string): V2HistoryDocumentValue {
     failure: null,
     fence: { cancelled: false, at: null },
     suspension: null,
+    workerAttempts: [],
+    unresolvedWorkers: [],
   };
 }
 

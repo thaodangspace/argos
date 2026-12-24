@@ -1,11 +1,13 @@
 /**
- * Argos v2 executor adapter port (Phase 9 test-port seam).
+ * Argos v2 executor adapter port.
  *
- * The daemon freezes one operation's identity, granted executor/target, arguments and output
- * schema before asking an adapter to execute it. An adapter returns either a finite JSON value
- * matching the frozen schema or one typed stable failure; it never chooses run, task, attempt or
- * request ids and never supplies its own authority. Real hc/Paseo/Rex adapters are later phases;
- * Phase 9 drives this port through a deterministic test worker.
+ * Phase 9 defines the deterministic `execute` seam used by process-free history tests. Phase 10
+ * adds the fenced attempt capability contract real adapters implement: the daemon freezes an
+ * attempt's identity, executor, target, project and stable launch ID before any external I/O,
+ * adopts only a unique verified match after an uncertain launch, polls protocol/exit status,
+ * validates one bounded structured result against the frozen schema, and performs cleanup after
+ * durable settlement. An adapter never chooses run, task, attempt or request ids and never
+ * supplies its own authority.
  */
 
 import type {
@@ -40,11 +42,19 @@ export interface WorkerLaunchRequest {
   readonly workerWriteMode: WorkerWriteMode;
   readonly limits: V2PolicyLimits;
   readonly deadlineAt: number;
+  /** Frozen requirement that a dollar cap be enforced; adapters without usage refuse it. */
+  readonly requireCostCap?: boolean;
 }
 
 export type WorkerPortResult =
   | { readonly status: "settled"; readonly value: JsonValue }
-  | { readonly status: "failed"; readonly failure: Failure };
+  | {
+      readonly status: "failed";
+      readonly failure: Failure;
+      /** Phase 10 attempts report confirmation and explicit retry eligibility. */
+      readonly confirmed?: boolean;
+      readonly retryable?: boolean;
+    };
 
 /**
  * Failures an ordinary operation may record and replay as a typed catchable failure. Everything
@@ -61,6 +71,7 @@ export function isRecoverableOperationFailure(code: V2ErrorCode): boolean {
   return RECOVERABLE_OPERATION_FAILURES.has(code);
 }
 
+/** Legacy Phase 9 deterministic test-port interface. */
 export interface WorkerPort {
   /** Stable executor id this port serves (must match the role grant executor). */
   readonly executor?: PolicyExecutorId | string;
@@ -70,4 +81,148 @@ export interface WorkerPort {
   execute(request: WorkerLaunchRequest): Promise<WorkerPortResult>;
 }
 
-export type WorkerPortRegistry = Readonly<Record<string, WorkerPort>>;
+// ------------------------------------------------------------------ Phase 10 attempt contract
+
+/** Executor identity, adoption, status, result, cleanup, metering and access capability report. */
+export interface WorkerAdapterCapabilities {
+  readonly executor: PolicyExecutorId | string;
+  /** How a launch identity is bound to a remote worker (`labels` for hc). */
+  readonly identity: "labels" | "labels+metadata" | "name" | "idempotency";
+  /** Whether a unique verified adoption can be performed after an uncertain launch. */
+  readonly adoption: "verified-unique" | "unsupported";
+  readonly status: "poll" | "wait" | "unsupported";
+  readonly result: "structured-json" | "unsupported";
+  readonly cleanup: "kill-then-remove" | "adapter-owned" | "unsupported";
+  readonly metering: "none" | "usage" | "cost";
+  /** Modes this adapter accepts for trusted workers; no mode is claimed as isolation. */
+  readonly accessModes: readonly WorkerWriteMode[];
+  /** Honest claim: false when the adapter cannot enforce read-only access on the worker. */
+  readonly enforcesReadOnly: boolean;
+  /** Honest claim: false when the adapter cannot enforce worktree isolation on the worker. */
+  readonly enforcesWorktreeIsolation: boolean;
+}
+
+/** Opaque-ish adopted worker handle persisted in the daemon's attempt record. */
+export type WorkerHandle = {
+  readonly address: string;
+  readonly name: string | null;
+  readonly target: string | null;
+  readonly projectRoot: string | null;
+};
+
+/** Frozen attempt identity passed to every attempt adapter method (no external I/O yet). */
+export interface WorkerAttemptIdentity extends WorkerLaunchRequest {
+  readonly requireCostCap: boolean;
+  /** Bounded deterministic terminal/worker name derived from the stable launch ID. */
+  readonly name: string;
+  /** Bounded deterministic labels binding the remote worker to this frozen launch identity. */
+  readonly labels: Readonly<Record<string, string>>;
+}
+
+export type WorkerAdoptionResult =
+  | { readonly status: "found"; readonly handle: WorkerHandle }
+  | { readonly status: "absent" }
+  | { readonly status: "mismatch"; readonly reason: string }
+  | { readonly status: "uncertain"; readonly reason: string };
+
+export type WorkerLaunchResult =
+  | { readonly status: "launched"; readonly handle: WorkerHandle }
+  | {
+      readonly status: "failed";
+      readonly failure: Failure;
+      readonly confirmed: boolean;
+      readonly retryable: boolean;
+    }
+  | { readonly status: "uncertain"; readonly reason: string };
+
+/**
+ * Result of asynchronous adapter preparation (protocol handshake, template catalog, target
+ * check) performed before the serialized authorization/crossing/send section. A ready result
+ * lets `launch` initiate transport synchronously without awaiting anything first.
+ */
+export type WorkerPrepareResult =
+  | { readonly status: "ready" }
+  | {
+      readonly status: "failed";
+      readonly failure: Failure;
+      readonly confirmed: boolean;
+      readonly retryable: boolean;
+    }
+  | { readonly status: "uncertain"; readonly reason: string };
+
+export type WorkerStatusResult =
+  | { readonly status: "running"; readonly detail?: string; readonly protocolState?: string }
+  | {
+      readonly status: "terminal";
+      readonly exitCode: number | null;
+      readonly signal: number | null;
+      readonly reason: string | null;
+      readonly protocolState: string | null;
+      readonly ok: boolean;
+    }
+  | { readonly status: "uncertain"; readonly reason: string };
+
+export type WorkerAttemptOutcome =
+  | { readonly status: "settled"; readonly value: JsonValue }
+  | {
+      readonly status: "failed";
+      readonly failure: Failure;
+      readonly confirmed: boolean;
+      readonly retryable: boolean;
+    };
+
+export type WorkerCleanupResult =
+  | { readonly status: "cleaned"; readonly removed?: string }
+  | { readonly status: "absent" }
+  | { readonly status: "unresolved"; readonly reason: string };
+
+/**
+ * Phase 10 worker adapter capability contract. The daemon freezes the request before calling
+ * `adopt`/`launch`, serializes authorization + send initiation with the cancellation fence, and
+ * performs destructive `cleanup` only after durable settlement.
+ */
+export interface WorkerAttemptAdapter {
+  readonly executor: PolicyExecutorId | string;
+  readonly capabilities: WorkerAdapterCapabilities;
+  /** Optional compatibility check against the frozen artifact versions; false suspends. */
+  isCompatible?(versions: ArtifactVersions): boolean;
+  /**
+   * Optional asynchronous preparation (protocol check, catalog load, target validation) that
+   * must finish before the daemon commits the launch crossing. It must perform no launch I/O.
+   */
+  prepare?(request: WorkerAttemptIdentity): Promise<WorkerPrepareResult>;
+  /** Look up the frozen launch identity by labels; never rely on the bounded name alone. */
+  adopt(request: WorkerAttemptIdentity): Promise<WorkerAdoptionResult>;
+  /**
+   * Issue one launch with the frozen name and labels; a lost reply is `uncertain`. After a
+   * successful `prepare`, the transport call must be initiated synchronously (no awaited work
+   * before `port.runTerminal`/equivalent) inside the daemon's crossing fence.
+   */
+  launch(request: WorkerAttemptIdentity): Promise<WorkerLaunchResult>;
+  /** Poll protocol and terminal state without destructive side effects. */
+  status(request: WorkerAttemptIdentity, handle: WorkerHandle): Promise<WorkerStatusResult>;
+  /** Read exactly one bounded structured result against the frozen schema after a clean exit. */
+  result(request: WorkerAttemptIdentity, handle: WorkerHandle): Promise<WorkerAttemptOutcome>;
+  /** Destructive cleanup called only after durable settlement (kill then remove for hc). */
+  cleanup(request: WorkerAttemptIdentity, handle: WorkerHandle): Promise<WorkerCleanupResult>;
+}
+
+export type WorkerAdapterPort = WorkerPort | WorkerAttemptAdapter;
+export type WorkerPortRegistry = Readonly<Record<string, WorkerAdapterPort>>;
+
+export function isWorkerAttemptAdapter(port: WorkerAdapterPort): port is WorkerAttemptAdapter {
+  const candidate = port as Partial<WorkerAttemptAdapter>;
+  return (
+    typeof candidate.launch === "function" &&
+    typeof candidate.adopt === "function" &&
+    typeof candidate.status === "function" &&
+    typeof candidate.result === "function" &&
+    typeof candidate.cleanup === "function" &&
+    typeof candidate.capabilities === "object" &&
+    candidate.capabilities !== null
+  );
+}
+
+export function isWorkerExecutePort(port: WorkerAdapterPort): port is WorkerPort {
+  return typeof (port as Partial<WorkerPort>).execute === "function";
+}

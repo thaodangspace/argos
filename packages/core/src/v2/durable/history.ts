@@ -33,7 +33,12 @@ import type {
   V2HistoryDocumentValue,
   V2HistoryEntryValue,
   V2ReservationCounts,
+  V2UnresolvedWorker,
+  V2WorkerAttemptState,
+  V2WorkerAttemptPhase,
+  V2WorkerCleanupState,
 } from "./documents.js";
+import type { WorkerHandle } from "../adapters/port.js";
 
 const BRANCH_PATH_PATTERN = /^(?:\d+\.\d+)(?:\/\d+\.\d+)*$/u;
 const IDENTIFIER_PATTERN = /^[^\0]{1,128}$/u;
@@ -264,6 +269,163 @@ export function validateHistoryEntry(
   };
 }
 
+
+const WORKER_PHASES: readonly V2WorkerAttemptPhase[] = [
+  "intended",
+  "issued",
+  "adopted",
+  "settled",
+  "failed",
+  "suspended",
+  "abandoned",
+];
+const WORKER_CLEANUP_STATES: readonly V2WorkerCleanupState[] = ["none", "pending", "done", "unresolved"];
+const WORKER_LABEL_KEY = /^[a-z0-9][a-z0-9._/-]{0,63}$/u;
+const WORKER_LABEL_VALUE = /^[^\0]{1,128}$/u;
+const WORKER_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+const WORKER_TARGET = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/u;
+
+function validateWorkerHandle(value: unknown, label: string): WorkerHandle | null {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value)) invalid(`${label} must be an object or null`);
+  const address = requireString(value["address"], `${label}.address`, 128);
+  const nameRaw = value["name"] ?? null;
+  const targetRaw = value["target"] ?? null;
+  const projectRaw = value["projectRoot"] ?? null;
+  const name =
+    nameRaw === null
+      ? null
+      : requireString(nameRaw, `${label}.name`, 64);
+  const target =
+    targetRaw === null
+      ? null
+      : requireString(targetRaw, `${label}.target`, 200);
+  const projectRoot =
+    projectRaw === null
+      ? null
+      : requireString(projectRaw, `${label}.projectRoot`, 1_024);
+  if (name !== null && !WORKER_NAME.test(name)) invalid(`${label}.name is invalid`);
+  if (target !== null && !WORKER_TARGET.test(target)) invalid(`${label}.target is invalid`);
+  if (projectRoot !== null && !projectRoot.startsWith("/")) invalid(`${label}.projectRoot is invalid`);
+  return { address, name, target, projectRoot };
+}
+
+function validateWorkerLabelsField(value: unknown, label: string): Record<string, string> {
+  if (!isRecord(value)) invalid(`${label} must be an object`);
+  const keys = Object.keys(value);
+  if (keys.length === 0 || keys.length > 8) invalid(`${label} must be a bounded non-empty object`);
+  const labels: Record<string, string> = {};
+  for (const key of keys.sort()) {
+    if (!WORKER_LABEL_KEY.test(key)) invalid(`${label} key is invalid`);
+    const entry = value[key];
+    if (typeof entry !== "string" || !WORKER_LABEL_VALUE.test(entry)) {
+      invalid(`${label} value is invalid`);
+    }
+    labels[key] = entry;
+  }
+  return labels;
+}
+
+function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemptState {
+  if (!isRecord(raw)) invalid(`workerAttempts[${String(index)}] must be an object`);
+  const label = `workerAttempts[${String(index)}]`;
+  const launchId = requireString(raw["launchId"], `${label}.launchId`, 2_048);
+  const operationKey = requireString(raw["operationKey"], `${label}.operationKey`, OPERATION_KEY_LIMIT);
+  const invocationId = requireString(raw["invocationId"], `${label}.invocationId`, 128);
+  if (!IDENTIFIER_PATTERN.test(invocationId)) invalid(`${label}.invocationId is invalid`);
+  const branchPath = raw["branchPath"];
+  if (
+    typeof branchPath !== "string" ||
+    branchPath.length > BRANCH_PATH_LIMIT ||
+    (branchPath !== "" && !BRANCH_PATH_PATTERN.test(branchPath))
+  ) {
+    invalid(`${label}.branchPath is invalid`);
+  }
+  const ordinal = requireNumber(raw["ordinal"], `${label}.ordinal`, 0);
+  const attempt = requireNumber(raw["attempt"], `${label}.attempt`, 1);
+  const executor = requireString(raw["executor"], `${label}.executor`, 64);
+  const target = requireString(raw["target"], `${label}.target`, 200);
+  if (!WORKER_TARGET.test(target)) invalid(`${label}.target is invalid`);
+  const role = requireString(raw["role"], `${label}.role`, 64);
+  if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(role)) invalid(`${label}.role is invalid`);
+  const projectRoot = requireString(raw["projectRoot"], `${label}.projectRoot`, 1_024);
+  if (!projectRoot.startsWith("/")) invalid(`${label}.projectRoot is invalid`);
+  const projectMatchedRoot = requireString(raw["projectMatchedRoot"], `${label}.projectMatchedRoot`, 1_024);
+  if (!projectMatchedRoot.startsWith("/")) invalid(`${label}.projectMatchedRoot is invalid`);
+  const workerWriteMode = raw["workerWriteMode"];
+  if (workerWriteMode !== "read-only" && workerWriteMode !== "isolated-worktree") {
+    invalid(`${label}.workerWriteMode is invalid`);
+  }
+  const name = requireString(raw["name"], `${label}.name`, 32);
+  if (!WORKER_NAME.test(name)) invalid(`${label}.name is invalid`);
+  const labels = validateWorkerLabelsField(raw["labels"], `${label}.labels`);
+  const phase = raw["phase"];
+  if (typeof phase !== "string" || !(WORKER_PHASES as readonly string[]).includes(phase)) {
+    invalid(`${label}.phase is invalid`);
+  }
+  const crossed = raw["crossed"];
+  if (typeof crossed !== "boolean") invalid(`${label}.crossed must be a boolean`);
+  const handle = validateWorkerHandle(raw["handle"] ?? null, `${label}.handle`);
+  const failureRaw = raw["failure"] ?? null;
+  const failure = failureRaw === null ? null : validateFailure(failureRaw, `${label}.failure`);
+  const retryEligible = raw["retryEligible"];
+  if (typeof retryEligible !== "boolean") invalid(`${label}.retryEligible must be a boolean`);
+  const cleanup = raw["cleanup"];
+  if (typeof cleanup !== "string" || !(WORKER_CLEANUP_STATES as readonly string[]).includes(cleanup)) {
+    invalid(`${label}.cleanup is invalid`);
+  }
+  const cleanupReasonRaw = raw["cleanupReason"] ?? null;
+  const cleanupReason =
+    cleanupReasonRaw === null ? null : requireString(cleanupReasonRaw, `${label}.cleanupReason`, 500);
+  const startedAt = requireNumber(raw["startedAt"], `${label}.startedAt`, 0);
+  const updatedAt = requireNumber(raw["updatedAt"], `${label}.updatedAt`, 0);
+  if (updatedAt < startedAt) invalid(`${label}.updatedAt precedes startedAt`);
+  return {
+    launchId,
+    operationKey,
+    invocationId,
+    branchPath,
+    ordinal,
+    attempt,
+    executor,
+    target,
+    role,
+    projectRoot,
+    projectMatchedRoot,
+    workerWriteMode,
+    name,
+    labels,
+    phase: phase as V2WorkerAttemptPhase,
+    crossed,
+    handle,
+    failure,
+    retryEligible,
+    cleanup: cleanup as V2WorkerCleanupState,
+    cleanupReason,
+    startedAt,
+    updatedAt,
+  };
+}
+
+function validateUnresolvedWorker(raw: unknown, index: number): V2UnresolvedWorker {
+  if (!isRecord(raw)) invalid(`unresolvedWorkers[${String(index)}] must be an object`);
+  const label = `unresolvedWorkers[${String(index)}]`;
+  const launchId = requireString(raw["launchId"], `${label}.launchId`, 2_048);
+  const operationKey = requireString(raw["operationKey"], `${label}.operationKey`, OPERATION_KEY_LIMIT);
+  const attempt = requireNumber(raw["attempt"], `${label}.attempt`, 1);
+  const executor = requireString(raw["executor"], `${label}.executor`, 64);
+  const target = requireString(raw["target"], `${label}.target`, 200);
+  if (!WORKER_TARGET.test(target)) invalid(`${label}.target is invalid`);
+  const projectRoot = requireString(raw["projectRoot"], `${label}.projectRoot`, 1_024);
+  if (!projectRoot.startsWith("/")) invalid(`${label}.projectRoot is invalid`);
+  const name = requireString(raw["name"], `${label}.name`, 32);
+  if (!WORKER_NAME.test(name)) invalid(`${label}.name is invalid`);
+  const handle = validateWorkerHandle(raw["handle"] ?? null, `${label}.handle`);
+  const reason = requireString(raw["reason"], `${label}.reason`, 500);
+  const at = requireNumber(raw["at"], `${label}.at`, 0);
+  return { launchId, operationKey, attempt, executor, target, projectRoot, name, handle, reason, at };
+}
+
 export function validateHistoryDocument(
   raw: unknown,
   expectedRunId?: string,
@@ -374,6 +536,25 @@ export function validateHistoryDocument(
   } else if (result !== null || failure !== null || suspension !== null || cancelled) {
     invalid(`${runStatus} run must not carry terminal, suspension or cancellation state`);
   }
+  const workerAttemptsRaw = doc["workerAttempts"] ?? [];
+  if (!Array.isArray(workerAttemptsRaw) || workerAttemptsRaw.length > 512) {
+    invalid("workerAttempts must be a bounded array");
+  }
+  const workerAttempts = workerAttemptsRaw.map((attempt, index) =>
+    validateWorkerAttemptState(attempt, index),
+  );
+  const workerLaunchIds = new Set<string>();
+  for (const attempt of workerAttempts) {
+    if (workerLaunchIds.has(attempt.launchId)) invalid("duplicate worker attempt launch id");
+    workerLaunchIds.add(attempt.launchId);
+  }
+  const unresolvedRaw = doc["unresolvedWorkers"] ?? [];
+  if (!Array.isArray(unresolvedRaw) || unresolvedRaw.length > 512) {
+    invalid("unresolvedWorkers must be a bounded array");
+  }
+  const unresolvedWorkers = unresolvedRaw.map((entry, index) =>
+    validateUnresolvedWorker(entry, index),
+  );
   return {
     version: 1,
     runId,
@@ -391,6 +572,8 @@ export function validateHistoryDocument(
     failure,
     fence: { cancelled, at: fenceAt },
     suspension,
+    workerAttempts,
+    unresolvedWorkers,
   };
 }
 

@@ -76,6 +76,45 @@ export function reserveOperation(
   };
 }
 
+/**
+ * Reserve one additional attempt for an operation that already holds its operation/worker slot.
+ * `attemptsUsedForOperation` is the number of attempts already recorded for that call: a limit of
+ * two permits one new attempt after the first, never two extra retries. `activeWorkers` is
+ * unchanged because the operation is still occupying the same worker slot until settlement.
+ */
+export function reserveRetryAttempt(
+  reservations: Readonly<V2ReservationCounts>,
+  limits: V2PolicyLimits,
+  attemptsUsedForOperation: number,
+): { readonly ok: true; readonly reservations: V2ReservationCounts } | { readonly ok: false; readonly failure: V2BudgetFailure } {
+  const maxAttempts = limitOf(limits, "maxAttemptsPerCall");
+  if (attemptsUsedForOperation + 1 > maxAttempts) {
+    return {
+      ok: false,
+      failure: {
+        code: "attempt_limit",
+        message: `operation attempt limit ${String(maxAttempts)} reached`,
+      },
+    };
+  }
+  if (reservations.attempts + 1 > maxAttempts * Math.max(1, limitOf(limits, "maxOperations"))) {
+    return {
+      ok: false,
+      failure: {
+        code: "attempt_limit",
+        message: "run attempt budget is exhausted",
+      },
+    };
+  }
+  return {
+    ok: true,
+    reservations: {
+      ...reservations,
+      attempts: reservations.attempts + 1,
+    },
+  };
+}
+
 export function releaseActiveWorker(reservations: V2ReservationCounts): V2ReservationCounts {
   return {
     ...reservations,

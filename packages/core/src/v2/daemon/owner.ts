@@ -91,6 +91,8 @@ export interface V2DaemonHostOpenOptions {
   readonly storage?: V2HostOptions["storage"];
   readonly artifactProvider?: V2HostOptions["artifactProvider"];
   readonly authenticate?: V2HostOptions["authenticate"];
+  readonly adapters?: V2HostOptions["adapters"];
+  readonly workerPollMs?: V2HostOptions["workerPollMs"];
 }
 
 export interface V2DaemonOwnerOptions {
@@ -103,6 +105,10 @@ export interface V2DaemonOwnerOptions {
   readonly storage?: V2HostOptions["storage"];
   readonly artifactProvider?: V2HostOptions["artifactProvider"];
   readonly authenticate?: V2HostOptions["authenticate"];
+  /** Executor adapter ports registered into the durable host (Phase 10 hc adapter, tests). */
+  readonly adapters?: V2HostOptions["adapters"];
+  /** Poll interval for Phase 10 worker status checks. */
+  readonly workerPollMs?: V2HostOptions["workerPollMs"];
   /** Injectable host opener (tests may supply a host fixture); defaults to `V2Host.open`. */
   readonly openHost?: (options: V2DaemonHostOpenOptions) => Promise<V2DaemonHost>;
   /** Injectable lock provider; defaults to the packaged native fcntl lock. */
@@ -161,6 +167,8 @@ async function defaultOpenHost(options: V2DaemonHostOpenOptions): Promise<V2Daem
     clock: options.clock,
     ...(options.storage === undefined ? {} : { storage: options.storage }),
     ...(options.artifactProvider === undefined ? {} : { artifactProvider: options.artifactProvider }),
+    ...(options.adapters === undefined ? {} : { adapters: options.adapters }),
+    ...(options.workerPollMs === undefined ? {} : { workerPollMs: options.workerPollMs }),
     authenticate: options.authenticate ?? (() => undefined),
   });
   return host as unknown as V2DaemonHost;
@@ -315,6 +323,8 @@ export async function startDaemonOwner(
         ? {}
         : { artifactProvider: options.artifactProvider }),
       ...(options.authenticate === undefined ? {} : { authenticate: options.authenticate }),
+      ...(options.adapters === undefined ? {} : { adapters: options.adapters }),
+      ...(options.workerPollMs === undefined ? {} : { workerPollMs: options.workerPollMs }),
     });
     const openedHost = host;
     await openedHost.recover?.();
