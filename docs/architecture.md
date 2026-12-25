@@ -25,7 +25,7 @@ argos CLI (RPC/offline client) ── authenticated private Unix socket ──�
 | `argos` CLI | argument parsing, source read/stdin, local input/duration validation, RPC calls, stdout JSON/JSONL, stderr diagnostics, detached daemon spawn in `src/v2/spawn.ts` | open SQLite, import durable/adapter runtime, create sockets itself, run workflow source, store credentials on argv |
 | v2 daemon (`argos daemon __serve`) | the v2 home lock, SQLite, state transitions, authorization, budget reservations, work tasks, gates/timers, bounded event stream, private Unix socket, per-home token | let CLI or helper decide authority/transitions or open its database; start v1 commands or touch v1 state |
 | isolated helper | TypeScript compilation/schema extraction and deterministic `node:vm` evaluation inside an OS confinement profile; private pipes to one invocation | filesystem/network/environment/subprocess/real clock/randomness; hold the RPC token or database; decide run/task IDs |
-| `hc` worker | the operator's trusted work inside one terminal | enforce read-only or worktree isolation; receive credentials through Argos records |
+| `hc` worker | the operator's trusted work inside one terminal | enforce read-only or worktree isolation (`enforcesReadOnly: false`, `enforcesWorktreeIsolation: false`; `read-only`/`shared-checkout` are trusted intent only); receive credentials through Argos records |
 
 The v2 development entry is `packages/cli/dist/index.js` and is the public `argos` bin. `validate`
 is offline and never creates a home or starts a daemon. `daemon status` and `daemon stop` are
@@ -50,6 +50,12 @@ Core publishes only the package identity (`PACKAGE_NAME`) and five explicit v2 s
 `dist` (minus `.tsbuildinfo`) and the pinned assets `assets/v2/{helper.mjs,native.c,argos-sdk.d.ts,
 argos-sdk-runtime.js}`. The TypeScript 7.0.2 compiler and `@thaodangspace/argos-sdk` are exact
 pinned dependencies, with the SDK/core/CLI versions lockstep and CLI -> core, core -> SDK exact pins.
+
+Checkout coordination lives in `src/v2/durable/checkout.ts`, `src/v2/platform/checkout.ts`
+(canonical Git worktree resolver/identity snapshot), `src/v2/durable/parallel.ts` (home-wide queue,
+leases/owners/generation), `src/v2/durable/worker.ts` (launch-crossing recovery) and
+`src/v2/adapters/access.ts` (per-call grant/capability resolution). The CLI's authenticated
+`checkout acknowledge` command lives in `packages/cli/src/v2/checkout.ts`.
 
 Import guards (`packages/core/test/v2/import-graph.test.ts`, `packages/cli/test/import-graph.test.ts`)
 enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/`node:net` or
@@ -136,6 +142,44 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    ambiguous scan rather than blind-relaunching. A confirmed failure may consume the remaining
    attempt budget (two total attempts by default) on the same frozen target; there is no implicit
    handover to another executor.
+7. **Writable checkout coordination:** each agent call normalizes optional `write` intent
+   (omitted/`read-only` = reader; `shared-checkout` or `isolated-worktree` carried explicitly) and
+   resolves it at every dispatch boundary against frozen + current operator grants and adapter
+   capabilities. Shared writers require both grants `shared-checkout`, a verified canonical Git
+   worktree key plus exact `dev:ino` root filesystem identity (aliases/subdirectories collapse;
+   distinct linked worktrees differ; non-Git writers refuse; equal path or equal exact root identity
+   conflicts, so bind-mount aliases and an active worktree renamed while a worker holds cwd cannot
+   start a conflicting reader/writer), and an exclusive admitted owner lease/generation checked
+   again at launch. Readers use the same conflict scope and queue; active-worker accounting is
+   per canonical path key (exclusion still counts every conflicting lease), so simultaneous alias
+   readers increment and release exact per-path counts without phantom entries while a queued
+   writer waits for all of them. Admission persists monotonic tickets before consuming worker slots or
+   attempts; declared-intent reader batches (omitted or explicit `read-only`) may overlap under
+   either ordinary operator grant even when the adapter does not enforce read-only, while an
+   exclusive writer or inspection hold is never overlapped; old persisted exclusive reservations
+   remain conservative; and a queued writer precedes late readers. Ownership is held through verified stop and cleanup
+   (including restart); a possible writer launch stopped without a valid outcome suppresses
+   automatic retry and holds the checkout for inspection until authenticated operator
+   `checkout acknowledge` bound to the exact current owner/generation/checkout ref and verified
+   termination releases only that hold; the opaque ref binds the private canonical key and exact
+   root identity, and acknowledgement re-resolves both so an alias, path or inode change never
+   releases it. On startup leases/queue are rebuilt from authoritative histories before accepting
+   work without inferring legacy identity from the current project path: a live legacy owner
+   without a versioned snapshot keeps its old path key with no inferred root identity, conflicts
+   conservatively with every scope, and raises a home-wide writer barrier until all such owners
+   verifiably drain; multiple legacy owners on distinct old paths may coexist safely under that
+   barrier, while contradictory verified owners fail closed. Lease/attempt route bindings are
+   checked before dispatch:
+   non-null `attempt.routingDigest` and `lease.route` are frozen assertions that must equal each
+   other and the verified current adapter route; `null` is the legitimate pre-binding state (absent
+   assertion) and is bound on the attempt and lease during the launch crossing, while any
+   mismatched non-null route fails `invalid_run_state` before external I/O. Legacy live owners
+   without snapshots bar writer activation until drained; a conservative recovered legacy lease
+   carrying an assigned root id clears only on exact path-key/generation/verified-stop match,
+   preserving unrelated generations and barrier entries and waking queued successors without a
+   restart; rollback revokes shared access first and preserves
+   history/edits; no Git reset/clean/stash/commit occurs. A result frame or cancel reply never alone
+   proves stop.
 
 ## `hc` worker adapter
 
@@ -151,13 +195,18 @@ A step with no outputs settles on exit status. Settlement is persisted before be
 `kill`/`rm` cleanup; cleanup never fails a step. Lost terminals get one identity-verified handover
 relaunch on the same frozen target, then `agent_missing`; unresolved cleanup is reported separately.
 `usage`/cost is absent because `hc` reports no counters, and a required cost cap is refused
-`resource_limit_unavailable`.
+`resource_limit_unavailable`. The candidate capabilities advertise `accessModes:
+["read-only","shared-checkout"]` with both enforcement flags false, still refusing
+`isolated-worktree`; shared writer launches require the exact admitted exclusive checkout
+lease/generation and matching owner before crossing. The existing trusted template, project cwd,
+permissions and protocol are unchanged (no Claude permission switches).
 
 ## Authorization, privacy and limits
 
 Operator policy (`docs/v2-policy.md`) is the only authority: allowed real project roots, hc-only
-roles, trusted/read-only or isolated-worktree workers, voluntary-only approvals, and finite limits
-at/below ceilings. Project files, workflow source, inputs, options and request fields cannot grant
+roles, trusted workers with a home-wide maximum `workers.write` of `read-only`,
+`shared-checkout` (candidate) or `isolated-worktree`, per-call opt-in `write` intent, voluntary-only
+approvals, and finite limits at/below ceilings. Project files, workflow source, inputs, options and request fields cannot grant
 authority. Every admission and dispatch boundary re-reads the current policy; removing a role,
 changing its target or revoking a project root denies new dispatch even for an already-frozen run,
 and a later grant never widens that run. Effective limits are the per-key minimum of frozen and
@@ -174,14 +223,15 @@ failed-attempt details, receipts, gate records) remains in the private SQLite st
 gate ids/choices, counters and stable failure codes. The explicit terminal `run.wait` result is the
 one authorized value response. Sentinels placed in source/input/prompt/result/transport unset do
 not appear in default diagnostics, metadata, token, policy or fake ledgers. `hc` workers have
-operator authority; read-only is trusted-worker intent, not an enforced sandbox. No exactly-once
-remote guarantee is claimed. See `docs/v2-security.md` for retention, explicit offline deletion,
+operator authority; read-only and shared-checkout are trusted-worker intent, not an enforced
+sandbox (`enforcesReadOnly: false`, `enforcesWorktreeIsolation: false`); readers, tests, generators
+and formatters that write are not confined. No exactly-once remote guarantee is claimed. See `docs/v2-security.md` for retention, explicit offline deletion,
 RSS caveats and remaining risks.
 
 ## CLI, observability and distribution
 
 Commands: `validate`, `run`, `ls`, `status`, `cancel`, `resume`, `wait`, `watch`, `gates`,
-`decide`, `daemon start|status|stop` (full table in `docs/v2-cli.md`). JSON goes to stdout,
+`decide`, `checkout acknowledge`, `daemon start|status|stop` (full table in `docs/v2-cli.md`). JSON goes to stdout,
 diagnostics to stderr; `watch --jsonl` emits committed events with monotonic per-run cursors,
 explicit snapshots and reconnect-by-cursor or `cursor_expired`; slow readers are detached. The CLI
 never opens SQLite, and the daemon never bundles v1 UI/YAML/schedule/Paseo/Rex code.

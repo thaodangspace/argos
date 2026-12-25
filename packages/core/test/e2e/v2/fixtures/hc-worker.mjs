@@ -20,7 +20,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { writeSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 
 const OSC_END = "\u001b\\";
 const PASTE_START = Buffer.from("\u001b[200~");
@@ -106,8 +106,28 @@ async function main() {
   }
   osc("working");
   let body = null;
+  const w12Writer = /^W12-WRITER\s+marker=(\S+)\s+ledger=(\S+)$/u.exec(prompt);
+  const w12Reader = /^W12-READER\s+marker=(\S+)$/u.exec(prompt);
   const review = /^Review\s+(.+?)\s+for:\s*(.*)$/isu.exec(prompt);
-  if (/\bcall\s+one\b/iu.test(prompt)) {
+  if (w12Writer) {
+    const markerPath = w12Writer[1];
+    const ledgerPath = w12Writer[2];
+    appendFileSync(ledgerPath, "writer-launch\n", { mode: 0o600 });
+    try {
+      writeFileSync(markerPath, "written-once\n", { flag: "wx", mode: 0o600 });
+      body = JSON.stringify({ written: true });
+    } catch {
+      body = JSON.stringify({ written: false });
+    }
+  } else if (w12Reader) {
+    let marker = "";
+    try {
+      marker = readFileSync(w12Reader[1], "utf8");
+    } catch {
+      marker = "";
+    }
+    body = JSON.stringify({ marker });
+  } else if (/\bcall\s+one\b/iu.test(prompt)) {
     body = JSON.stringify({ step: 1, ok: true });
   } else if (/\bcall\s+two\b/iu.test(prompt)) {
     body = JSON.stringify({ step: 2, ok: true });

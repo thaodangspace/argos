@@ -10,6 +10,7 @@
  */
 
 import {
+  isAgentWriteMode,
   validateSchemaDescriptor,
   type SchemaDescriptor,
 } from "../contracts.js";
@@ -21,9 +22,14 @@ import type {
   V2HistoryDocumentValue,
   V2HistoryEntryValue,
   V2UnresolvedWorker,
+  V2WorkerAttemptOutcomeRecord,
   V2WorkerAttemptState,
   V2WorkerCleanupState,
 } from "./documents.js";
+import {
+  copyCheckoutIdentity,
+  requestCheckoutIdentity,
+} from "./checkout.js";
 
 export function copyWorkerHandle(handle: WorkerHandle): WorkerHandle {
   return {
@@ -32,6 +38,26 @@ export function copyWorkerHandle(handle: WorkerHandle): WorkerHandle {
     target: handle.target,
     projectRoot: handle.projectRoot,
   };
+}
+
+/** Whether a worker may exist/launch for this attempt; confirmed pre-creation refusal is impossible. */
+export function attemptHasPossibleWorker(
+  attempt: Pick<V2WorkerAttemptState, "crossed" | "handle" | "launchProvenImpossible">,
+): boolean {
+  if (attempt.launchProvenImpossible === true) return false;
+  return attempt.crossed || attempt.handle !== null;
+}
+
+/** Whether durable state verifies the matching worker stopped/absent (never from a result frame alone). */
+export function attemptStopVerified(attempt: V2WorkerAttemptState): boolean {
+  if (!attemptHasPossibleWorker(attempt)) return attempt.cleanup !== "unresolved";
+  if (attempt.stopVerified === true) return true;
+  return attempt.stopVerified === undefined && attempt.cleanup === "done";
+}
+
+/** Whether a possible writer launch stopped without a valid outcome and holds its checkout. */
+export function attemptInspectionHeld(attempt: V2WorkerAttemptState | undefined): boolean {
+  return attempt !== undefined && attempt.inspectionHold === true;
 }
 
 export function findWorkerAttempt(
@@ -50,13 +76,52 @@ export function latestAttemptForEntry(
   return findWorkerAttempt(history, launchId);
 }
 
+export interface WorkerAttemptAdmission {
+  readonly generation: number;
+  readonly routingDigest?: string | null;
+  readonly exclusiveCheckout?: boolean;
+  readonly checkoutHeld?: boolean;
+}
+
 export function recordWorkerAttemptIntent(
   history: V2HistoryDocumentValue,
   request: WorkerAttemptIdentity,
   now: number,
+  admission?: WorkerAttemptAdmission,
 ): V2WorkerAttemptState {
+  if (!isAgentWriteMode(request.workerWriteMode)) {
+    throw new ArgosV2Error(
+      "invalid_request",
+      "worker attempt write mode must be a normalized write mode",
+    );
+  }
   const existing = findWorkerAttempt(history, request.launchId);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    if (admission !== undefined) {
+      existing.generation = admission.generation;
+      if (admission.routingDigest !== undefined && admission.routingDigest !== null) {
+        existing.routingDigest = admission.routingDigest;
+      }
+      existing.checkoutHeld = admission.checkoutHeld === true;
+      // Preserve an existing exclusive reservation conservatively; never downgrade it to a
+      // reader on replay/resume.
+      existing.exclusiveCheckout =
+        existing.exclusiveCheckout === true || admission.exclusiveCheckout === true;
+      if (existing.cleanup === "done" && existing.phase === "intended") {
+        existing.cleanup = "none";
+        existing.cleanupReason = null;
+      }
+      existing.updatedAt = now;
+    }
+    return existing;
+  }
+  const checkout = requestCheckoutIdentity(request);
+  if (checkout === undefined) {
+    throw new ArgosV2Error(
+      "invalid_run_state",
+      "worker attempt intent is missing its versioned checkout identity",
+    );
+  }
   const labels: Record<string, string> = {};
   for (const key of Object.keys(request.labels).sort()) {
     const value = request.labels[key];
@@ -74,16 +139,23 @@ export function recordWorkerAttemptIntent(
     role: request.role,
     projectRoot: request.projectRoot,
     projectMatchedRoot: request.projectMatchedRoot,
+    checkout: copyCheckoutIdentity(checkout),
+    ...(admission === undefined ? {} : { generation: admission.generation }),
     workerWriteMode: request.workerWriteMode,
     exclusiveCheckout:
+      admission?.exclusiveCheckout === true ||
       request.exclusiveCheckout === true ||
       (request.exclusiveCheckout === undefined && request.workerWriteMode !== "read-only"),
-    checkoutHeld: false,
+    checkoutHeld: admission?.checkoutHeld === true,
     name: request.name,
     labels,
     phase: "intended",
     crossed: false,
-    routingDigest: null,
+    routingDigest: admission?.routingDigest ?? null,
+    launchProvenImpossible: false,
+    durableOutcome: null,
+    stopVerified: false,
+    inspectionHold: false,
     handle: null,
     failure: null,
     retryEligible: false,
@@ -107,6 +179,7 @@ export function markWorkerAttemptIssued(
   }
   attempt.crossed = true;
   attempt.phase = "issued";
+  attempt.stopVerified = false;
   attempt.updatedAt = now;
   return attempt;
 }
@@ -124,9 +197,11 @@ export function markWorkerAttemptUnissued(
   attempt.crossed = false;
   attempt.phase = "intended";
   attempt.routingDigest = null;
+  attempt.launchProvenImpossible = false;
   attempt.handle = null;
   attempt.cleanup = "none";
   attempt.cleanupReason = null;
+  if (attempt.stopVerified !== true) attempt.stopVerified = false;
   attempt.updatedAt = now;
   return attempt;
 }
@@ -149,6 +224,19 @@ export function markWorkerAttemptAdopted(
   return attempt;
 }
 
+/** Persist a confirmed pre-creation launch refusal; no worker exists and no stop is needed. */
+export function markWorkerAttemptLaunchImpossible(
+  history: V2HistoryDocumentValue,
+  launchId: string,
+  now: number,
+): V2WorkerAttemptState | undefined {
+  const attempt = findWorkerAttempt(history, launchId);
+  if (attempt === undefined) return undefined;
+  attempt.launchProvenImpossible = true;
+  attempt.updatedAt = Math.max(attempt.updatedAt, now);
+  return attempt;
+}
+
 export interface WorkerAttemptOutcomeUpdate {
   readonly phase: "settled" | "failed" | "suspended";
   readonly failure?: V2WorkerAttemptState["failure"];
@@ -156,6 +244,10 @@ export interface WorkerAttemptOutcomeUpdate {
   readonly cleanup?: V2WorkerCleanupState;
   readonly cleanupReason?: string | null;
   readonly handle?: WorkerHandle | null;
+  readonly durableOutcome?: V2WorkerAttemptOutcomeRecord | null;
+  readonly stopVerified?: boolean;
+  readonly inspectionHold?: boolean;
+  readonly launchProvenImpossible?: boolean;
 }
 
 export function markWorkerAttemptOutcome(
@@ -174,7 +266,39 @@ export function markWorkerAttemptOutcome(
   }
   if (update.cleanup !== undefined) attempt.cleanup = update.cleanup;
   if (update.cleanupReason !== undefined) attempt.cleanupReason = update.cleanupReason;
+  if (update.durableOutcome !== undefined) {
+    attempt.durableOutcome =
+      update.durableOutcome === null
+        ? null
+        : JSON.parse(JSON.stringify(update.durableOutcome)) as V2WorkerAttemptOutcomeRecord;
+  }
+  if (update.stopVerified !== undefined) attempt.stopVerified = update.stopVerified;
+  if (update.inspectionHold !== undefined) attempt.inspectionHold = update.inspectionHold;
+  if (update.launchProvenImpossible !== undefined) {
+    attempt.launchProvenImpossible = update.launchProvenImpossible;
+  }
   attempt.updatedAt = now;
+  return attempt;
+}
+
+/** Record one explicit acknowledgement bound to the held owner and clear its inspection hold. */
+export function markCheckoutHoldAcknowledged(
+  history: V2HistoryDocumentValue,
+  launchId: string,
+  generation: number,
+  checkout: string,
+  now: number,
+): V2WorkerAttemptState | undefined {
+  const attempt = findWorkerAttempt(history, launchId);
+  if (attempt === undefined) return undefined;
+  attempt.inspectionHold = false;
+  attempt.checkoutAcknowledgement = {
+    version: 1,
+    acknowledgedAt: now,
+    generation,
+    checkout,
+  };
+  attempt.updatedAt = Math.max(attempt.updatedAt, now);
   return attempt;
 }
 
@@ -265,6 +389,15 @@ export function workerAttemptRequestFromHistory(
     const value = attempt.labels[key];
     if (value !== undefined) labels[key] = value;
   }
+  if (!isAgentWriteMode(attempt.workerWriteMode)) return null;
+  let checkout: ReturnType<typeof copyCheckoutIdentity> | undefined;
+  if (attempt.checkout !== undefined) {
+    try {
+      checkout = copyCheckoutIdentity(attempt.checkout);
+    } catch {
+      return null;
+    }
+  }
   const options =
     typeof run.submittedOptions === "object" && run.submittedOptions !== null && !Array.isArray(run.submittedOptions)
       ? (run.submittedOptions as Record<string, unknown>)
@@ -287,6 +420,7 @@ export function workerAttemptRequestFromHistory(
     schemaDigest: entry.schemaDigest ?? "",
     projectRoot: attempt.projectRoot,
     projectMatchedRoot: attempt.projectMatchedRoot,
+    ...(checkout === undefined ? {} : { checkout }),
     workerWriteMode: attempt.workerWriteMode as WorkerAttemptIdentity["workerWriteMode"],
     exclusiveCheckout:
       attempt.exclusiveCheckout === true ||

@@ -13,6 +13,10 @@ import { join } from "node:path";
 
 import { ArgosV2Error } from "./errors.js";
 import {
+  isAgentWriteMode,
+  type AgentWriteMode,
+} from "./contracts.js";
+import {
   resolveV2HomePath,
   verifyV2Home,
   type V2HomeIdentity,
@@ -45,7 +49,7 @@ export interface PolicyValidationOptions {
   readonly allowedExecutors?: readonly PolicyExecutorId[];
 }
 
-export type WorkerWriteMode = "read-only" | "isolated-worktree";
+export type WorkerWriteMode = AgentWriteMode;
 
 export type RoleGrantValue = {
   readonly executor: PolicyExecutorId;
@@ -262,11 +266,14 @@ export function validateV2Policy(raw: unknown, options: PolicyValidationOptions 
     policyError("policy_invalid", "workers.trust must be trusted");
   }
   const write = rawWorkers["write"];
-  if (write !== "read-only" && write !== "isolated-worktree") {
+  if (!isAgentWriteMode(write)) {
     if (typeof write === "string") {
-      throw new ArgosV2Error("write_mode_unsupported", "the worker write mode must be read-only or isolated-worktree");
+      throw new ArgosV2Error(
+        "write_mode_unsupported",
+        "the worker write mode must be read-only, shared-checkout or isolated-worktree",
+      );
     }
-    policyError("policy_invalid", "workers.write must be read-only or isolated-worktree");
+    policyError("policy_invalid", "workers.write must be read-only, shared-checkout or isolated-worktree");
   }
 
   const rawApprovals = raw["approvals"];
@@ -458,15 +465,105 @@ export function authorizeFrozenProject(
   throw new ArgosV2Error("project_not_allowed", "the frozen project root is not allowed by the current policy");
 }
 
-/** Intersect frozen and current worker write modes; a current policy can only narrow. */
+export type CallWorkerWriteModeResolution =
+  | { readonly ok: true; readonly workerWriteMode: WorkerWriteMode }
+  | {
+      readonly ok: false;
+      readonly code: "policy_denied" | "policy_invalid" | "invalid_command";
+      readonly message: string;
+      readonly deniedBy: "call" | "frozen" | "current";
+    };
+
+function denyCallWriteMode(
+  code: "policy_denied" | "policy_invalid" | "invalid_command",
+  deniedBy: "call" | "frozen" | "current",
+  message: string,
+): CallWorkerWriteModeResolution {
+  return { ok: false, code, deniedBy, message };
+}
+
+/**
+ * Resolve one normalized per-call write intent against the frozen and current operator grants.
+ * A call can only use authority granted by both the frozen run and the current policy. Readers
+ * never upgrade, shared writers require both grants shared, and an isolation requirement is never
+ * converted to ordinary access. Adapter capabilities are checked by the shared access resolver.
+ */
+export function resolveCallWorkerWriteMode(
+  call: unknown,
+  frozenGrant: unknown,
+  currentGrant: unknown,
+): CallWorkerWriteModeResolution {
+  if (!isAgentWriteMode(call)) {
+    return denyCallWriteMode(
+      "invalid_command",
+      "call",
+      "the normalized worker call write intent is invalid",
+    );
+  }
+  if (!isAgentWriteMode(frozenGrant)) {
+    return denyCallWriteMode(
+      "policy_denied",
+      "frozen",
+      "the frozen worker write grant is missing or invalid",
+    );
+  }
+  if (!isAgentWriteMode(currentGrant)) {
+    return denyCallWriteMode(
+      "policy_invalid",
+      "current",
+      "the current worker write grant is invalid",
+    );
+  }
+  if (call === "read-only") {
+    if (frozenGrant === "read-only" || currentGrant === "read-only") {
+      return { ok: true, workerWriteMode: "read-only" };
+    }
+    if (frozenGrant === "isolated-worktree" || currentGrant === "isolated-worktree") {
+      return { ok: true, workerWriteMode: "isolated-worktree" };
+    }
+    return { ok: true, workerWriteMode: "read-only" };
+  }
+  if (call === "shared-checkout") {
+    if (frozenGrant === "shared-checkout" && currentGrant === "shared-checkout") {
+      return { ok: true, workerWriteMode: "shared-checkout" };
+    }
+    if (frozenGrant !== "shared-checkout") {
+      return denyCallWriteMode(
+        "policy_denied",
+        "frozen",
+        "the frozen worker write grant does not permit shared-checkout",
+      );
+    }
+    return denyCallWriteMode(
+      "policy_denied",
+      "current",
+      "the current worker write grant does not permit shared-checkout",
+    );
+  }
+  if (frozenGrant === "isolated-worktree" && currentGrant === "isolated-worktree") {
+    return { ok: true, workerWriteMode: "isolated-worktree" };
+  }
+  if (frozenGrant !== "isolated-worktree") {
+    return denyCallWriteMode(
+      "policy_denied",
+      "frozen",
+      "the frozen worker write grant does not permit isolated-worktree",
+    );
+  }
+  return denyCallWriteMode(
+    "policy_denied",
+    "current",
+    "the current worker write grant does not permit isolated-worktree",
+  );
+}
+
+/** Legacy helper: resolve the default omitted/read-only call against two grants. */
 export function intersectWorkerWriteMode(frozen: unknown, current: unknown): WorkerWriteMode {
-  if (current !== "read-only" && current !== "isolated-worktree") {
-    throw new ArgosV2Error("policy_invalid", "the current worker write mode is invalid");
+  const resolved = resolveCallWorkerWriteMode("read-only", frozen, current);
+  if (!resolved.ok) {
+    throw new ArgosV2Error(resolved.code, resolved.message);
   }
-  if (frozen !== "read-only" && frozen !== "isolated-worktree") {
-    throw new ArgosV2Error("policy_denied", "the frozen worker write mode is invalid");
-  }
-  return frozen === "read-only" || current === "read-only" ? "read-only" : "isolated-worktree";
+  return resolved.workerWriteMode;
 }
 
 function ownRole(policy: V2PolicyValue, role: unknown): RoleGrantValue {
@@ -544,8 +641,20 @@ export function recheckCurrentGrant(
     throw new ArgosV2Error("policy_denied", "the frozen role grant no longer matches the current operator policy");
   }
   validateRoleTarget(frozen.executor as PolicyExecutorId, frozen.target);
-  const workerWriteMode = intersectWorkerWriteMode(frozen.write ?? "read-only", policy.workers.write);
-  return { policy, projectRoot: project.projectRoot, grant, workerWriteMode };
+  const resolved = resolveCallWorkerWriteMode(
+    "read-only",
+    frozen.write ?? "read-only",
+    policy.workers.write,
+  );
+  if (!resolved.ok) {
+    throw new ArgosV2Error(resolved.code, resolved.message);
+  }
+  return {
+    policy,
+    projectRoot: project.projectRoot,
+    grant,
+    workerWriteMode: resolved.workerWriteMode,
+  };
 }
 
 /** Build the detached normalized policy snapshot frozen into an admitted run. */

@@ -28,6 +28,7 @@ export {
 } from "./context.js";
 export type {
   AgentOptions,
+  AgentWriteMode,
   GateOptions,
   JsonPrimitive,
   JsonValue,

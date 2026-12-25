@@ -18,6 +18,8 @@ import {
   BRANCH_PATH_LIMIT,
   FAILURE_MESSAGE_LIMIT,
   V2_LIMITS,
+  isAgentWriteMode,
+  normalizeAgentCommandArgs,
   validateSchemaDescriptor,
   type Failure,
   type OperationKind,
@@ -25,6 +27,12 @@ import {
   type SchemaDescriptor,
 } from "../contracts.js";
 import { ArgosV2Error, isV2ErrorCode } from "../errors.js";
+import {
+  checkoutIdentityError,
+  checkoutMatchesProjectRoot,
+  copyCheckoutIdentity,
+  type CheckoutIdentitySnapshot,
+} from "../platform/checkout.js";
 import {
   canonicalJson,
   canonicalJsonByteLength,
@@ -35,11 +43,13 @@ import {
   type JsonValue,
 } from "../json.js";
 import type { V2PolicyLimits } from "../limits.js";
+import type { WorkerWriteMode } from "../policy.js";
 import type {
   V2HistoryDocumentValue,
   V2HistoryEntryValue,
   V2ReservationCounts,
   V2UnresolvedWorker,
+  V2WorkerAttemptOutcomeRecord,
   V2WorkerAttemptState,
   V2WorkerAttemptPhase,
   V2WorkerCleanupState,
@@ -114,7 +124,10 @@ export function historyEntryDigests(entry: {
   readonly args: JsonValue;
   readonly schema: JsonValue | null;
 }): { readonly argDigest: string; readonly schemaDigest: string | null } {
-  const argDigest = canonicalJsonDigest(entry.args, { maxDepth: JSON_MAX_DEPTH });
+  const normalizedArgs = entry.schema === null
+    ? entry.args
+    : (normalizeAgentCommandArgs(entry.args) as unknown as JsonValue);
+  const argDigest = canonicalJsonDigest(normalizedArgs, { maxDepth: JSON_MAX_DEPTH });
   if (entry.schema === null) return { argDigest, schemaDigest: null };
   const descriptor = validateSchemaDescriptor(entry.schema);
   return {
@@ -170,6 +183,14 @@ export function validateHistoryEntry(
   }
   if (isParallel || isWait) {
     if (schemaRaw !== null) invalid(`entries[${String(index)}] ${kind} entry must not carry a schema`);
+  }
+  if (kind === "agent") {
+    try {
+      args = normalizeAgentCommandArgs(args) as unknown as JsonValue;
+    } catch {
+      invalid(`entries[${String(index)}].args is not an agent argument object`);
+    }
+    if (schemaRaw === null) invalid(`entries[${String(index)}] agent entry needs a schema`);
   }
   if (isGate) {
     if (!isRecord(args)) invalid(`entries[${String(index)}].args is not a gate argument object`);
@@ -253,6 +274,17 @@ export function validateHistoryEntry(
   if (target !== null && (typeof target !== "string" || target.length === 0 || target.length > 200)) {
     invalid(`entries[${String(index)}].target is invalid`);
   }
+  const workerWriteModeRaw = entry["workerWriteMode"];
+  let workerWriteMode: WorkerWriteMode | undefined;
+  if (workerWriteModeRaw !== undefined) {
+    if (!isAgentWriteMode(workerWriteModeRaw)) {
+      invalid(`entries[${String(index)}].workerWriteMode is invalid`);
+    }
+    if (kind !== "agent") {
+      invalid(`entries[${String(index)}] non-agent entry must not carry a workerWriteMode`);
+    }
+    workerWriteMode = workerWriteModeRaw;
+  }
   const exclusiveCheckoutRaw = entry["exclusiveCheckout"] ?? false;
   if (typeof exclusiveCheckoutRaw !== "boolean") {
     invalid(`entries[${String(index)}].exclusiveCheckout must be a boolean`);
@@ -260,6 +292,17 @@ export function validateHistoryEntry(
   const reservationReleasedRaw = entry["reservationReleased"] ?? false;
   if (typeof reservationReleasedRaw !== "boolean") {
     invalid(`entries[${String(index)}].reservationReleased must be a boolean`);
+  }
+  const workerReservedRaw = entry["workerReserved"];
+  let workerReserved: boolean | undefined;
+  if (workerReservedRaw !== undefined) {
+    if (typeof workerReservedRaw !== "boolean") {
+      invalid(`entries[${String(index)}].workerReserved must be a boolean`);
+    }
+    if (kind !== "agent") {
+      invalid(`entries[${String(index)}] non-agent entry must not carry a workerReserved flag`);
+    }
+    workerReserved = workerReservedRaw;
   }
   const branchCountRaw = entry["branchCount"] ?? null;
   const concurrencyRaw = entry["concurrency"] ?? null;
@@ -424,8 +467,10 @@ export function validateHistoryEntry(
     schemaDigest: digests.schemaDigest,
     executor,
     target,
+    ...(workerWriteMode === undefined ? {} : { workerWriteMode }),
     exclusiveCheckout: exclusiveCheckoutRaw,
     reservationReleased: reservationReleasedRaw,
+    ...(workerReserved === undefined ? {} : { workerReserved }),
     branchCount: branchCountRaw as number | null,
     concurrency: concurrencyRaw as number | null,
     gateId,
@@ -498,6 +543,30 @@ function validateWorkerLabelsField(value: unknown, label: string): Record<string
   return labels;
 }
 
+function validateWorkerAttemptOutcome(value: unknown, label: string): V2WorkerAttemptOutcomeRecord {
+  if (!isRecord(value)) invalid(`${label} must be an object`);
+  const status = value["status"];
+  if (status === "settled") {
+    let settledValue: JsonValue;
+    try {
+      settledValue = validateJsonValue(value["value"] ?? null, {
+        maxDepth: JSON_MAX_DEPTH,
+        maxBytes: 65_536,
+      });
+    } catch {
+      invalid(`${label}.value is not finite bounded JSON`);
+    }
+    return { status: "settled", value: settledValue };
+  }
+  if (status === "failed") {
+    const failure = validateFailure(value["failure"], `${label}.failure`);
+    const retryEligible = value["retryEligible"] ?? false;
+    if (typeof retryEligible !== "boolean") invalid(`${label}.retryEligible must be a boolean`);
+    return { status: "failed", failure, retryEligible };
+  }
+  return invalid(`${label}.status is invalid`);
+}
+
 function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemptState {
   if (!isRecord(raw)) invalid(`workerAttempts[${String(index)}] must be an object`);
   const label = `workerAttempts[${String(index)}]`;
@@ -524,8 +593,24 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
   if (!projectRoot.startsWith("/")) invalid(`${label}.projectRoot is invalid`);
   const projectMatchedRoot = requireString(raw["projectMatchedRoot"], `${label}.projectMatchedRoot`, 1_024);
   if (!projectMatchedRoot.startsWith("/")) invalid(`${label}.projectMatchedRoot is invalid`);
+  const checkoutRaw = raw["checkout"];
+  let checkout: CheckoutIdentitySnapshot | undefined;
+  if (checkoutRaw !== undefined) {
+    const issue = checkoutIdentityError(checkoutRaw, `${label}.checkout`);
+    if (issue !== null) invalid(issue);
+    const identity = copyCheckoutIdentity(checkoutRaw as CheckoutIdentitySnapshot);
+    if (!checkoutMatchesProjectRoot(identity, projectRoot)) {
+      invalid(`${label}.checkout does not match its project root`);
+    }
+    checkout = identity;
+  }
+  const generationRaw = raw["generation"];
+  let generation: number | undefined;
+  if (generationRaw !== undefined) {
+    generation = requireNumber(generationRaw, `${label}.generation`, 1);
+  }
   const workerWriteMode = raw["workerWriteMode"];
-  if (workerWriteMode !== "read-only" && workerWriteMode !== "isolated-worktree") {
+  if (!isAgentWriteMode(workerWriteMode)) {
     invalid(`${label}.workerWriteMode is invalid`);
   }
   const exclusiveCheckoutRaw = raw["exclusiveCheckout"] ?? false;
@@ -552,6 +637,84 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
       invalid(`${label}.routingDigest is invalid`);
     }
     routingDigest = routingDigestRaw;
+  }
+  const launchProvenImpossibleRaw = raw["launchProvenImpossible"];
+  let launchProvenImpossible: boolean | undefined;
+  if (launchProvenImpossibleRaw !== undefined) {
+    if (typeof launchProvenImpossibleRaw !== "boolean") {
+      invalid(`${label}.launchProvenImpossible must be a boolean`);
+    }
+    launchProvenImpossible = launchProvenImpossibleRaw;
+  }
+  let durableOutcome: V2WorkerAttemptOutcomeRecord | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(raw, "durableOutcome")) {
+    const outcomeRaw = raw["durableOutcome"];
+    durableOutcome =
+      outcomeRaw === null || outcomeRaw === undefined
+        ? null
+        : validateWorkerAttemptOutcome(outcomeRaw, `${label}.durableOutcome`);
+  }
+  const stopVerifiedRaw = raw["stopVerified"];
+  let stopVerified: boolean | undefined;
+  if (stopVerifiedRaw !== undefined) {
+    if (typeof stopVerifiedRaw !== "boolean") invalid(`${label}.stopVerified must be a boolean`);
+    stopVerified = stopVerifiedRaw;
+  }
+  const inspectionHoldRaw = raw["inspectionHold"];
+  let inspectionHold: boolean | undefined;
+  if (inspectionHoldRaw !== undefined) {
+    if (typeof inspectionHoldRaw !== "boolean") invalid(`${label}.inspectionHold must be a boolean`);
+    inspectionHold = inspectionHoldRaw;
+  }
+  const acknowledgementRaw = raw["checkoutAcknowledgement"];
+  let checkoutAcknowledgement:
+    | {
+        readonly version: 1;
+        readonly acknowledgedAt: number;
+        readonly generation: number;
+        readonly checkout: string;
+      }
+    | undefined;
+  if (acknowledgementRaw !== undefined) {
+    if (!isRecord(acknowledgementRaw)) invalid(`${label}.checkoutAcknowledgement must be an object`);
+    const ackKeys = Object.keys(acknowledgementRaw).sort();
+    const expectedAckKeys = ["acknowledgedAt", "checkout", "generation", "version"];
+    if (ackKeys.length !== expectedAckKeys.length || ackKeys.some((key, i) => key !== expectedAckKeys[i])) {
+      invalid(`${label}.checkoutAcknowledgement has unexpected fields`);
+    }
+    if (acknowledgementRaw["version"] !== 1) {
+      invalid(`${label}.checkoutAcknowledgement.version must be 1`);
+    }
+    const acknowledgedAt = requireNumber(
+      acknowledgementRaw["acknowledgedAt"],
+      `${label}.checkoutAcknowledgement.acknowledgedAt`,
+      0,
+    );
+    const acknowledgementGeneration = requireNumber(
+      acknowledgementRaw["generation"],
+      `${label}.checkoutAcknowledgement.generation`,
+      1,
+    );
+    const acknowledgementCheckout = requireString(
+      acknowledgementRaw["checkout"],
+      `${label}.checkoutAcknowledgement.checkout`,
+      64,
+    );
+    if (!/^[0-9a-f]{64}$/u.test(acknowledgementCheckout)) {
+      invalid(`${label}.checkoutAcknowledgement.checkout is invalid`);
+    }
+    if (
+      inspectionHoldRaw === true ||
+      (generation !== undefined && acknowledgementGeneration !== generation)
+    ) {
+      invalid(`${label}.checkoutAcknowledgement is inconsistent with its hold/generation`);
+    }
+    checkoutAcknowledgement = {
+      version: 1,
+      acknowledgedAt,
+      generation: acknowledgementGeneration,
+      checkout: acknowledgementCheckout,
+    };
   }
   const handle = validateWorkerHandle(raw["handle"] ?? null, `${label}.handle`);
   const failureRaw = raw["failure"] ?? null;
@@ -580,6 +743,8 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     role,
     projectRoot,
     projectMatchedRoot,
+    ...(checkout === undefined ? {} : { checkout }),
+    ...(generation === undefined ? {} : { generation }),
     workerWriteMode,
     exclusiveCheckout: exclusiveCheckoutRaw,
     checkoutHeld: checkoutHeldRaw,
@@ -588,6 +753,11 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     phase: phase as V2WorkerAttemptPhase,
     crossed,
     routingDigest,
+    ...(launchProvenImpossible === undefined ? {} : { launchProvenImpossible }),
+    ...(durableOutcome === undefined ? {} : { durableOutcome }),
+    ...(stopVerified === undefined ? {} : { stopVerified }),
+    ...(inspectionHold === undefined ? {} : { inspectionHold }),
+    ...(checkoutAcknowledgement === undefined ? {} : { checkoutAcknowledgement }),
     handle,
     failure,
     retryEligible,
@@ -833,7 +1003,10 @@ export interface EvaluatorHistoryEntry {
 
 export function evaluatorHistory(entries: readonly V2HistoryEntryValue[]): EvaluatorHistoryEntry[] {
   return entries.map((entry) => {
-    const argCanonical = canonicalJson(entry.args, { maxDepth: JSON_MAX_DEPTH });
+    const normalizedArgs = entry.kind === "agent"
+      ? (normalizeAgentCommandArgs(entry.args) as unknown as JsonValue)
+      : entry.args;
+    const argCanonical = canonicalJson(normalizedArgs, { maxDepth: JSON_MAX_DEPTH });
     const descriptor = storedSchemaDescriptor(entry.schema);
     const schemaCanonical =
       descriptor === null ? null : canonicalJson(descriptor, { maxDepth: JSON_MAX_DEPTH });

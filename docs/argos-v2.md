@@ -9,6 +9,15 @@ accepts only `hc` roles with canonical `hc/<template>` targets, and runtime targ
 refuses any other executor; the generic adapter registry remains an internal test seam for
 deterministic doubles only.
 
+**Writable workers (candidate, Phase 7).** The operator may grant `shared-checkout` in a dedicated
+narrow home; workflows opt in per call with optional SDK `write`, while omitted/read-only calls
+stay readers. The candidate `hc` adapter advertises `read-only` and `shared-checkout` with both
+enforcement flags false; it still refuses `isolated-worktree`. One canonical Git worktree key
+coordinates cooperative workers through a durable ticket queue and exact exclusive owner lease/
+generation; failed writers with possible changes hold for inspection and explicit operator
+acknowledgement. Readers are trusted, not confined, and tests/generators/formatters that write
+count as writers. No release, `/impl` rollout or publication is authorized by this document.
+
 **Retention and deletion (Phase 17).** Complete private run data (source, compiled artifact,
 inputs, prompts, results, history, receipts, gate documents and events) is retained for the run
 lifetime with no TTL, automatic purge or public deletion API. Only transient helper directories and
@@ -29,7 +38,7 @@ An agent writes a TypeScript program, submits it with one CLI call and can then 
 
 ## 2. First user journey
 
-An agent writes `review.ts` in a trusted project. This example is read-only by intent; actual worker access depends on the operator's executor isolation (§6).
+An agent writes `review.ts` in a trusted project. This example is read-only by intent; actual worker access depends on the operator's executor isolation (§6). A writer opts in explicitly with `write: 'shared-checkout'` (see `docs/v2-policy.md`); the role name or prompt cannot grant write access.
 
 ```ts
 import { workflow, z } from '@thaodangspace/argos-sdk';
@@ -107,7 +116,8 @@ Use pi-durable for task ownership, atomic commits, child waits, checkpoints and 
 2. A matching completed operation returns its stored result; a failed operation raises the same typed failure. A pending operation rejoins its existing task. A changed kind, digest, missing historical branch or early return with unconsumed history fails `nondeterministic_workflow` before dispatching divergent work.
 3. For a new operation commit intent, child task and projection together before external I/O. On a durable wait discard the evaluator; wake on committed results. Persist settlement before making its value visible to replay. A crash before commit cannot expose a provisional result.
 4. Give each remote attempt a stable launch ID derived from operation identity and attempt number. Reconcile by executor identity/labels after a lost reply. If uniqueness cannot be established, suspend with `launch_uncertain`; never blindly relaunch. A deliberate retry after a confirmed failure gets a fresh attempt ID and consumes budget. No implicit retry of uncertain side effects.
-5. `parallel` freezes its input order and assigns each index a separate branch path. Branches share no mutable state: reject unsupported captures or evaluate with isolated immutable captures. Admit in index order under runtime limits; persist scheduling decisions that affect replay. Return results in input order regardless of completion order. Settle all branches before raising an aggregate error ordered by index. Empty input returns `[]`. No direct writes from parallel workers to the same checkout; require isolated worktrees or an enforced read-only environment, otherwise serialize or refuse.
+5. `parallel` freezes its input order and assigns each index a separate branch path. Branches share no mutable state: reject unsupported captures or evaluate with isolated immutable captures. Admit in index order under runtime limits; persist scheduling decisions that affect replay. Return results in input order regardless of completion order. Settle all branches before raising an aggregate error ordered by index. Empty input returns `[]`. Writable branches on one checkout coordinate through the durable checkout queue: a queued writer waits for active readers and late readers wait behind an earlier writer; `isolated-worktree` remains refused until a verified per-branch checkout exists. Declared-intent readers (omitted or explicit `read-only`) may overlap under either ordinary operator grant even though `hc` does not enforce read-only; readers never overlap an active exclusive writer or inspection hold.
+6. Checkout ownership is keyed by the canonical Git worktree (aliases/subdirectories collapse; distinct linked worktrees differ; non-Git writers are refused). A home-wide queue admits the leading reader batch or oldest writer only when it is allocated a slot/attempt and exact lease/generation; waiting consumes neither. Ownership lasts through verified stop/cleanup and restart, and every release/acknowledgement is fenced by checkout, run, operation, attempt and generation. A possible writer launch that stopped without a valid outcome holds for inspection and suppresses automatic retry; only an authenticated operator acknowledgement of the current checkout releases it, leaving failure intact. No automatic Git reset/clean/stash/commit is performed.
 6. `sleep` records an absolute wake instant once; overdue waits settle on recovery. Gates persist ID, question, choices and decision. First authorized decision wins atomically; an identical request replay is idempotent. A second conflicting decision returns `gate_already_decided`. Never re-open a decided gate on replay.
 
 ### Lifecycle
@@ -120,7 +130,7 @@ The workflow source is untrusted. Evaluate and validate it out of process under 
 
 The operator configures allowed project roots, roles, `hc` executor targets, write access, mandatory approvals, maximum operations, parallel workers, attempts, run deadline and stored bytes. Require finite limits. Count reservations atomically before dispatch across all branches. Program options may narrow limits only. Current operator revocations override frozen grants. Deny missing grants. Dollar caps are not enforceable when adapters do not report usage; reject a required unsupported cap rather than estimate it.
 
-A worker launched through `hc` (the only enabled backend) has the operator's local authority. A git worktree is not a security sandbox. Do not claim that role names or post-run git checks restrict that authority. Only trusted workers may run without separate worker isolation. Do not grant the author or worker an approval capability for a mandatory human gate. A shared local account and token cannot prove human identity: require separately controlled approval credentials or refuse that policy. A voluntary SDK gate is not a security control.
+A worker launched through `hc` (the only enabled backend) has the operator's local authority. A git worktree is not a security sandbox, and readers are trusted cooperating intent rather than confinement. Do not claim that role names, prompts, post-run git checks or the shared-checkout queue restrict that authority. The operator's `workers.write` grant applies to every authorized role/root in the home, so pilots use a dedicated narrow home with trusted templates; tests, generators and formatters that write count as writers. `enforcesReadOnly` and `enforcesWorktreeIsolation` are false and surfaced in diagnostics. Only trusted workers may run without separate worker isolation. Do not grant the author or worker an approval capability for a mandatory human gate. A shared local account and token cannot prove human identity: require separately controlled approval credentials or refuse that policy. A voluntary SDK gate is not a security control.
 
 Prompts, source, inputs and results may contain sensitive data. Keep replay material private; omit it from default logs and events. Never persist executor credentials in workflow records. Bound outputs explicitly; reject oversized replay values rather than silently truncating them. Complete run data and receipts are retained for the run lifetime with no automatic deletion or public deletion API; only transient helper data and an owning process's own temporary files are reclaimed automatically, and stale staging files are preserved. Document retention and the explicit offline deletion procedure before release (`docs/v2-security.md`).
 
@@ -128,7 +138,7 @@ Prompts, source, inputs and results may contain sensitive data. Keep replay mate
 
 All commands support `--json`, except streaming output uses `--jsonl`. Diagnostics go to stderr. Errors carry stable `{code, message, runId?}`. Proposed exits: 0 successful command, 1 runtime/terminal failure, 2 usage or validation, 3 daemon/auth, 4 waited too long. `status` succeeds for a readable failed run. `wait` reports the terminal result and exits 1 for failed/cancelled runs; a client timeout never cancels the run. Suspension returns immediately with a reason instead of hanging.
 
-`ls` lists runs; `status` includes realized operations, parent paths, attempts, targets, timing, pending gates and budget counters. `gates` lists outstanding decisions. `watch --after <cursor>` streams committed events with monotonic per-run cursors; reconnect resumes after the cursor or explicitly requests a fresh snapshot if history expired. `wait --until gate-or-terminal` checks current state and subscribes without losing a concurrent transition. Never invent future nodes for a dynamic workflow.
+`ls` lists runs; `status` includes realized operations, parent paths, attempts, targets, timing, pending gates, budget counters at resolution, plus checkout requests with resolved mode, waiting/held reason, blocking run/attempt when assigned, generation, opaque checkout reference and both enforcement flags. `watch --jsonl` carries bounded `checkout_waiting`, `checkout_held` and `checkout_acknowledged` events without paths, prompts, diffs or results. `argos checkout acknowledge --run <id> --attempt <id> --generation <n> --checkout <opaque-id>` is the authenticated recovery command. `gates` lists outstanding decisions. `watch --after <cursor>` streams committed events with monotonic per-run cursors; reconnect resumes after the cursor or explicitly requests a fresh snapshot if history expired. `wait --until gate-or-terminal` checks current state and subscribes without losing a concurrent transition. Never invent future nodes for a dynamic workflow.
 
 ## 8. Delivery order
 
@@ -149,5 +159,6 @@ All commands support `--json`, except streaming output uses `--jsonl`. Diagnosti
 | Gate race, timer overdue, cancel during fan-out | One winning decision, original wake instant, no dispatch after cancellation fence |
 | Forbidden import, runaway loop, oversized result, forged command | Refusal or bounded termination; daemon and unrelated runs remain healthy |
 | Clean installation beside v1 | No browser dependency or manual server startup; v1 files and schedules unchanged |
+| Writable workers on one checkout (W01–W12) | Legacy replay unchanged; denied writers launch zero times; one active writer/zero overlapping readers through aliases; queued writer precedes late reader; distinct checkouts overlap; crash/cancel/invalid-output holds prevent duplicate edits until verified cleanup and explicit acknowledgement; real `hc` fixture writes once and reader sees marker after cleanup with originals intact |
 
 **Blocking decisions before implementation:** select and test the sandbox/TypeScript toolchain, map replay to the pinned pi-durable APIs, choose portable locking and detached startup mechanisms, specify operator configuration and numerical limits, and establish a credible approval boundary. If transparent async replay cannot be made deterministic, narrow the SDK or use explicit resumable functions; do not silently downgrade recovery guarantees.

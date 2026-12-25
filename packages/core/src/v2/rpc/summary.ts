@@ -11,10 +11,16 @@ import type { RunStateEnvelope, RunStatus } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import { validatePolicyLimits } from "../limits.js";
 import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
+import {
+  checkoutPublicRef,
+  type RunCheckoutRequestDiagnostic,
+  type V2RunCheckoutDiagnostic,
+} from "../durable/checkout.js";
 import type {
   GateSummary,
   RunAttemptSummary,
   RunBudgetSummary,
+  RunCheckoutRequestSummary,
   RunDetail,
   RunSummary,
   RunWaitResult,
@@ -28,6 +34,34 @@ export interface RunSummarySource {
   readonly deadlineAt?: number | null;
   readonly suspensionReason?: string | null;
   readonly policy?: unknown;
+  readonly homeIdentity?: unknown;
+}
+
+const CHECKOUT_REF_PATTERN = /^[0-9a-f]{64}$/u;
+
+function checkoutRequestSummary(
+  request: RunCheckoutRequestDiagnostic,
+): RunCheckoutRequestSummary {
+  return {
+    operationKey: request.operationKey,
+    branchPath: request.branchPath,
+    ordinal: request.ordinal,
+    attempt: request.attempt,
+    mode: request.mode,
+    state: request.state,
+    reason: request.reason,
+    exclusive: request.exclusive,
+    checkout: request.checkout,
+    ...(request.attemptId === undefined ? {} : { attemptId: request.attemptId }),
+    ...(request.generation === undefined ? {} : { generation: request.generation }),
+    ...(request.blockingRunId === undefined ? {} : { blockingRunId: request.blockingRunId }),
+    ...(request.blockingAttemptId === undefined
+      ? {}
+      : { blockingAttemptId: request.blockingAttemptId }),
+    ...(request.blockingGeneration === undefined
+      ? {}
+      : { blockingGeneration: request.blockingGeneration }),
+  };
 }
 
 const RUN_STATUSES: readonly RunStatus[] = [
@@ -135,6 +169,7 @@ export function buildRunDetail(
   state: RunStateEnvelope | undefined,
   history: V2HistoryDocumentValue | undefined,
   gates?: readonly GateDocumentValue[],
+  checkout?: V2RunCheckoutDiagnostic,
 ): RunDetail {
   const summary = buildRunSummary(source, state);
   const detail: RunDetail = {
@@ -151,8 +186,19 @@ export function buildRunDetail(
   const failure = state?.failure ?? (history?.status === "failed" ? history.failure : null);
   if (failure !== null && failure !== undefined) detail.failure = failure;
   if (gates !== undefined) detail.gates = gates.map(gateSummaryFromDocument);
+  if (checkout !== undefined) {
+    detail.checkout = {
+      enforcesReadOnly: false,
+      enforcesWorktreeIsolation: false,
+      requests: checkout.requests.map(checkoutRequestSummary),
+    };
+  }
 
   if (history === undefined) return detail;
+  const homeIdentity =
+    typeof source.homeIdentity === "string" && CHECKOUT_REF_PATTERN.test(source.homeIdentity)
+      ? source.homeIdentity
+      : undefined;
 
   detail.operations = history.entries.map((entry) => ({
     operationKey: entry.key,
@@ -167,6 +213,7 @@ export function buildRunDetail(
     launchIds: entry.launchIds.slice(-16),
     failureCode: entry.failure === null ? null : entry.failure.code,
     timing: operationTiming(history, entry.key),
+    ...(entry.workerWriteMode === undefined ? {} : { workerWriteMode: entry.workerWriteMode }),
     ...(entry.kind === "parallel"
       ? {
           branchCount: entry.branchCount ?? 0,
@@ -191,7 +238,20 @@ export function buildRunDetail(
       cleanupReason: attempt.cleanupReason,
       failureCode: attempt.failure === null ? null : attempt.failure.code,
       timing: { startedAt: attempt.startedAt, updatedAt: attempt.updatedAt },
-      workerWriteMode: attempt.workerWriteMode as "read-only" | "isolated-worktree",
+      workerWriteMode: attempt.workerWriteMode as
+        | "read-only"
+        | "shared-checkout"
+        | "isolated-worktree",
+      ...(attempt.generation === undefined ? {} : { generation: attempt.generation }),
+      checkoutHeld: attempt.checkoutHeld,
+      inspectionHold: attempt.inspectionHold === true,
+      stopVerified: attempt.stopVerified === true,
+      ...(attempt.checkout !== undefined && homeIdentity !== undefined
+        ? { checkout: checkoutPublicRef(homeIdentity, attempt.checkout.key, attempt.checkout.rootId) }
+        : {}),
+      ...(attempt.checkoutAcknowledgement === undefined
+        ? {}
+        : { acknowledgedAt: attempt.checkoutAcknowledgement.acknowledgedAt }),
     }),
   );
 

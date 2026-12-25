@@ -37,6 +37,7 @@ import type {
   WorkerAttemptAdapter,
   WorkerAttemptIdentity,
   WorkerAttemptOutcome,
+  WorkerCleanupContext,
   WorkerCleanupResult,
   WorkerHandle,
   WorkerLaunchResult,
@@ -56,9 +57,10 @@ export const HC_WORKER_READ_LINES = 0;
 
 /**
  * hc runs as the operator's local process and this adapter creates no separate checkout or
- * read-only sandbox. It therefore accepts only the trusted `read-only` write intent (which is not
- * enforced at the worker) and refuses `isolated-worktree` before launch until a verified separate
- * checkout exists.
+ * read-only sandbox. It therefore accepts the trusted `read-only` and `shared-checkout` write
+ * intents (neither is enforced at the worker) while dispatch requires the admitted matching
+ * exclusive checkout owner for `shared-checkout`. `isolated-worktree` is refused before launch
+ * until a verified separate checkout exists; both enforcement flags remain honestly false.
  */
 export const HC_WORKER_CAPABILITIES: WorkerAdapterCapabilities = Object.freeze({
   executor: "hc",
@@ -68,7 +70,7 @@ export const HC_WORKER_CAPABILITIES: WorkerAdapterCapabilities = Object.freeze({
   result: "structured-json",
   cleanup: "kill-then-remove",
   metering: "none",
-  accessModes: Object.freeze(["read-only"] as const),
+  accessModes: Object.freeze(["read-only", "shared-checkout"] as const),
   enforcesReadOnly: false,
   enforcesWorktreeIsolation: false,
 });
@@ -114,7 +116,7 @@ interface HcErrorShape {
 }
 
 function hcKindErrorOf(error: unknown): HcErrorShape | undefined {
-  if (error instanceof HcKindError) return { kind: error.kind, method: error.method };
+  if (error instanceof HcKindError) return { kind: normalizeHcKind(error.kind), method: error.method };
   if (errorName(error) !== "HcKindError") return undefined;
   const record = error as { kind?: unknown; method?: unknown };
   const kind = normalizeHcKind(record.kind);
@@ -573,51 +575,57 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
         }
         const kind = hcKindErrorOf(error);
         if (kind !== undefined) {
-          if (kind.kind === "name_taken") {
-            const adopted = await adapter.adopt(request);
-            if (adopted.status === "found") return { status: "launched", handle: adopted.handle };
-            return {
-              status: "uncertain",
-              reason: "hc terminal name is taken and no unique verified label match exists",
-            };
+          switch (kind.kind) {
+            case "name_taken": {
+              const adopted = await adapter.adopt(request);
+              if (adopted.status === "found") return { status: "launched", handle: adopted.handle };
+              return {
+                status: "uncertain",
+                reason: "hc terminal name is taken and no unique verified label match exists",
+              };
+            }
+            case "hc_missing":
+            case "incompatible":
+            case "unsupported_generation":
+            case "needs_update":
+            case "unavailable":
+              return {
+                status: "failed",
+                failure: {
+                  code: "version_incompatible",
+                  message: "hc core is unavailable or incompatible",
+                },
+                confirmed: true,
+                retryable: false,
+              };
+            case "machine_unknown":
+              return {
+                status: "uncertain",
+                reason: "hc machine is unknown; launch outcome cannot be verified",
+              };
+            case "invalid_params":
+              return {
+                status: "failed",
+                failure: { code: "operation_failed", message: "hc worker launch parameters were refused" },
+                confirmed: true,
+                retryable: true,
+              };
+            case "not_found":
+              return {
+                status: "failed",
+                failure: { code: "operation_failed", message: "hc worker target or terminal was not found" },
+                confirmed: true,
+                retryable: true,
+              };
+            default:
+              // Missing/unfamiliar kinds normalize to `unknown`, and the remaining kinds can be
+              // reported after a terminal exists. Never record such a launch as impossible; the
+              // driver must verify adoption by labels or suspend as `launch_uncertain`.
+              return {
+                status: "uncertain",
+                reason: "hc launch outcome is uncertain after an unrecognized or ambiguous error",
+              };
           }
-          if (
-            kind.kind === "hc_missing" ||
-            kind.kind === "incompatible" ||
-            kind.kind === "unsupported_generation" ||
-            kind.kind === "needs_update" ||
-            kind.kind === "unavailable"
-          ) {
-            return {
-              status: "failed",
-              failure: {
-                code: "version_incompatible",
-                message: "hc core is unavailable or incompatible",
-              },
-              confirmed: true,
-              retryable: false,
-            };
-          }
-          if (kind.kind === "machine_unknown") {
-            return {
-              status: "uncertain",
-              reason: "hc machine is unknown; launch outcome cannot be verified",
-            };
-          }
-          if (kind.kind === "not_found") {
-            return {
-              status: "failed",
-              failure: { code: "operation_failed", message: "hc worker target or terminal was not found" },
-              confirmed: true,
-              retryable: true,
-            };
-          }
-          return {
-            status: "failed",
-            failure: { code: "operation_failed", message: "hc worker launch was refused" },
-            confirmed: true,
-            retryable: true,
-          };
         }
         return { status: "uncertain", reason: "hc launch did not complete safely" };
       }
@@ -720,6 +728,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
     async cleanup(
       request: WorkerAttemptIdentity,
       handle: WorkerHandle,
+      context?: WorkerCleanupContext,
     ): Promise<WorkerCleanupResult> {
       const invalid = validateFrozenLaunch(request, capabilities);
       if (invalid !== null) return { status: "unresolved", reason: invalid };
@@ -727,21 +736,45 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
       if (removed.length === 0) return { status: "unresolved", reason: "hc handle address is missing" };
       const trusted = await trustedCommandFor(request);
       if (!trusted.ok) return { status: "unresolved", reason: trusted.reason };
+
+      const readTerminal = async (): Promise<
+        | { readonly ok: true; readonly terminal: HcTerminal }
+        | { readonly ok: false; readonly kind: "missing" }
+        | { readonly ok: false; readonly kind: "unresolved"; readonly reason: string }
+      > => {
+        try {
+          return { ok: true, terminal: await port.getTerminal(removed) };
+        } catch (error) {
+          if (isTransportFailure(error)) {
+            return { ok: false, kind: "unresolved", reason: "hc cleanup could not inspect the terminal" };
+          }
+          const kind = hcKindErrorOf(error);
+          if (kind !== undefined && kind.kind === "not_found") {
+            return { ok: false, kind: "missing" };
+          }
+          if (kind !== undefined && kind.kind === "machine_unknown") {
+            return {
+              ok: false,
+              kind: "unresolved",
+              reason: "hc machine is unknown; terminal absence is not proved",
+            };
+          }
+          return { ok: false, kind: "unresolved", reason: "hc cleanup inspection was refused" };
+        }
+      };
+
+      const missingResult = (): WorkerCleanupResult =>
+        context?.stopVerified === true
+          ? { status: "cleaned" }
+          : { status: "unresolved", reason: "hc terminal record is missing; absence does not prove the worker stopped" };
+
       let terminal: HcTerminal;
-      try {
-        terminal = await port.getTerminal(removed);
-      } catch (error) {
-        if (isTransportFailure(error)) {
-          return { status: "unresolved", reason: "hc cleanup could not inspect the terminal" };
+      {
+        const inspected = await readTerminal();
+        if (!inspected.ok) {
+          return inspected.kind === "missing" ? missingResult() : { status: "unresolved", reason: inspected.reason };
         }
-        const kind = hcKindErrorOf(error);
-        if (kind !== undefined && kind.kind === "not_found") {
-          return { status: "absent" };
-        }
-        if (kind !== undefined && kind.kind === "machine_unknown") {
-          return { status: "unresolved", reason: "hc machine is unknown; terminal absence is not proved" };
-        }
-        return { status: "unresolved", reason: "hc cleanup inspection was refused" };
+        terminal = inspected.terminal;
       }
       const matched = terminalMatches(request, terminal, trusted.command);
       if (!matched.ok) {
@@ -750,19 +783,55 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
           reason: `hc cleanup refused a terminal whose identity does not match the frozen launch: ${matched.reason}`,
         };
       }
+
       if (terminal.state === "live") {
+        let killRefused: WorkerCleanupResult | undefined;
         try {
           await port.killTerminal(removed);
         } catch (error) {
           if (isTransportFailure(error)) {
-            return { status: "unresolved", reason: "hc live terminal could not be killed" };
+            return { status: "unresolved", reason: "hc live terminal kill reply was lost; exit is not verified" };
           }
           const kind = hcKindErrorOf(error);
-          if (kind === undefined || (kind.kind !== "finished" && kind.kind !== "not_found")) {
-            return { status: "unresolved", reason: "hc live terminal kill was refused" };
+          if (kind !== undefined && kind.kind === "not_found") {
+            killRefused = missingResult();
+          } else if (kind === undefined || kind.kind !== "finished") {
+            killRefused = { status: "unresolved", reason: "hc live terminal kill was refused" };
           }
         }
+        if (killRefused !== undefined) return killRefused;
+        // A kill reply alone never proves exit: re-read the terminal and require finished state.
+        const confirmed = await readTerminal();
+        if (!confirmed.ok) {
+          return confirmed.kind === "missing"
+            ? missingResult()
+            : { status: "unresolved", reason: "hc exit could not be verified after kill" };
+        }
+        const matchedAfter = terminalMatches(request, confirmed.terminal, trusted.command);
+        if (!matchedAfter.ok) {
+          return {
+            status: "unresolved",
+            reason: `hc cleanup refused a terminal whose identity changed after kill: ${matchedAfter.reason}`,
+          };
+        }
+        if (confirmed.terminal.state !== "finished") {
+          return {
+            status: "unresolved",
+            reason: "hc terminal is still live after kill; exit is not verified",
+          };
+        }
       }
+
+      // Positive stop evidence exists for this frozen terminal. Record it durably (when the
+      // caller supplies the durable context) before destructive removal discards the record.
+      if (context !== undefined) {
+        try {
+          await context.recordStopVerified();
+        } catch {
+          return { status: "unresolved", reason: "hc verified stop could not be durably recorded" };
+        }
+      }
+
       try {
         const result = await port.removeTerminal(removed);
         return {
@@ -775,7 +844,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
         }
         const kind = hcKindErrorOf(error);
         if (kind !== undefined && kind.kind === "not_found") {
-          return { status: "absent" };
+          return { status: "cleaned" };
         }
         if (kind !== undefined && kind.kind === "live") {
           return { status: "unresolved", reason: "hc terminal is still live and could not be removed" };

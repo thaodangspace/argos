@@ -11,6 +11,7 @@
 import { z } from "zod";
 
 import {
+  AgentWriteModeSchema,
   BRANCH_PATH_LIMIT,
   ErrorCodeSchema,
   FAILURE_MESSAGE_LIMIT,
@@ -230,6 +231,7 @@ export const V2_WORK_METHODS: ReadonlySet<RpcMethod> = new Set([
   "run.cancel",
   "run.resume",
   "gate.decide",
+  "checkout.acknowledge",
 ]);
 
 export const RunSubmitParamsSchema = z.strictObject({
@@ -324,6 +326,7 @@ export const RunOperationSummarySchema = z.strictObject({
   launchIds: z.array(LaunchIdSummarySchema).max(16),
   failureCode: ErrorCodeSchema.nullable(),
   timing: RunTimingSchema,
+  workerWriteMode: AgentWriteModeSchema.optional(),
   branchCount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   concurrency: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   gateId: z.string().min(1).max(GATE_ID_LIMIT).refine(noNul, { message: "must not contain NUL" }).optional(),
@@ -382,7 +385,13 @@ export const RunAttemptSummarySchema = z.strictObject({
   cleanupReason: z.string().max(FAILURE_MESSAGE_LIMIT).nullable(),
   failureCode: ErrorCodeSchema.nullable(),
   timing: RunTimingSchema,
-  workerWriteMode: z.enum(["read-only", "isolated-worktree"]).optional(),
+  workerWriteMode: AgentWriteModeSchema.optional(),
+  generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  checkoutHeld: z.boolean().optional(),
+  inspectionHold: z.boolean().optional(),
+  stopVerified: z.boolean().optional(),
+  checkout: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
+  acknowledgedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
 });
 export type RunAttemptSummary = z.infer<typeof RunAttemptSummarySchema>;
 
@@ -414,6 +423,40 @@ export const RunBudgetSummarySchema = z.strictObject({
 });
 export type RunBudgetSummary = z.infer<typeof RunBudgetSummarySchema>;
 
+const CheckoutRefSchema = z.string().regex(/^[0-9a-f]{64}$/u);
+const CheckoutAttemptIdSchema = z
+  .string()
+  .min(1)
+  .max(OPERATION_KEY_LIMIT)
+  .refine(noNul, { message: "must not contain NUL" });
+
+/** One waiting or held checkout request with its bounded recovery metadata. */
+export const RunCheckoutRequestSummarySchema = z.strictObject({
+  operationKey: OperationKeySummarySchema,
+  branchPath: z.string().max(BRANCH_PATH_LIMIT).regex(/^(?:[0-9]+\.[0-9]+(?:\/[0-9]+\.[0-9]+)*)?$/u),
+  ordinal: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  attempt: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  mode: AgentWriteModeSchema,
+  state: z.enum(["waiting", "held"]),
+  reason: z.enum(["queue", "capacity", "inspection_hold"]),
+  exclusive: z.boolean(),
+  checkout: CheckoutRefSchema,
+  attemptId: CheckoutAttemptIdSchema.optional(),
+  generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  blockingRunId: RunIdSchema.optional(),
+  blockingAttemptId: CheckoutAttemptIdSchema.optional(),
+  blockingGeneration: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+});
+export type RunCheckoutRequestSummary = z.infer<typeof RunCheckoutRequestSummarySchema>;
+
+/** Public checkout coordination diagnostics; hc enforcement flags are always false. */
+export const RunCheckoutSummarySchema = z.strictObject({
+  enforcesReadOnly: z.literal(false),
+  enforcesWorktreeIsolation: z.literal(false),
+  requests: z.array(RunCheckoutRequestSummarySchema).max(512),
+});
+export type RunCheckoutSummary = z.infer<typeof RunCheckoutSummarySchema>;
+
 /** Bounded public run detail: operations, attempts, timing, targets, budgets, suspension and unresolved. */
 export const RunDetailSchema = z.strictObject({
   ...RunBaseShape,
@@ -426,6 +469,7 @@ export const RunDetailSchema = z.strictObject({
   budgets: RunBudgetSummarySchema.optional(),
   unresolvedWorkers: z.array(RunUnresolvedWorkerSummarySchema).max(1000).optional(),
   gates: z.array(GateSummarySchema).max(1000).optional(),
+  checkout: RunCheckoutSummarySchema.optional(),
 });
 export type RunDetail = z.infer<typeof RunDetailSchema>;
 
@@ -667,6 +711,25 @@ export class WatchStreamValidator {
     return this.#ended;
   }
 }
+
+/** Strict authenticated operator acknowledgement bound to checkout, attempt and generation. */
+export const CheckoutAcknowledgeParamsSchema = z.strictObject({
+  runId: RunIdSchema,
+  attempt: CheckoutAttemptIdSchema,
+  generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  checkout: CheckoutRefSchema,
+});
+export type CheckoutAcknowledgeParams = z.infer<typeof CheckoutAcknowledgeParamsSchema>;
+
+export const CheckoutAcknowledgeResultSchema = z.strictObject({
+  runId: RunIdSchema,
+  attempt: CheckoutAttemptIdSchema,
+  generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  checkout: CheckoutRefSchema,
+  acknowledgedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  mode: AgentWriteModeSchema,
+});
+export type CheckoutAcknowledgeResult = z.infer<typeof CheckoutAcknowledgeResultSchema>;
 
 export const GateListParamsSchema = z.strictObject({ runId: RunIdSchema.optional() });
 export type GateListParams = z.infer<typeof GateListParamsSchema>;

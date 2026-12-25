@@ -1,7 +1,7 @@
 /**
  * Phase 12 process-free parallel execution tests: ordered fan-out, frozen inputs/concurrency,
- * atomic per-run/home reservations, serialized unsafe shared access, enforced read-only
- * concurrency, refused isolation, fan-out refusal and typed ordered aggregate failures.
+ * atomic per-run/home reservations, declared-reader vs exclusive-writer access, enforced
+ * read-only concurrency, refused isolation, fan-out refusal and typed ordered aggregate failures.
  * Every executor is a deterministic in-process fake hc port (no process or socket) writing an
  * independent launch ledger; every home is a temporary private directory.
  */
@@ -20,6 +20,11 @@ import { PINNED_COMPILER_VERSION, PINNED_SDK_VERSION } from "../../src/v2/evalua
 import { createArtifactEnvelope } from "../../src/v2/evaluator/artifact.js";
 import { V2_PROPOSED_LIMITS } from "../../src/v2/limits.js";
 import { V2Host, type V2Clock, type V2HostOptions } from "../../src/v2/durable/host.js";
+import {
+  CHECKOUT_IDENTITY_VERSION,
+  type CheckoutResolution,
+  type CheckoutResolver,
+} from "../../src/v2/platform/checkout.js";
 import type {
   V2EvaluateRequest,
   V2EvaluateResult,
@@ -95,6 +100,21 @@ function writePolicy(
   chmodSync(path, 0o600);
 }
 
+function gitResolver(projectRoot: string): CheckoutResolution {
+  return {
+    ok: true,
+    identity: {
+      version: CHECKOUT_IDENTITY_VERSION,
+      kind: "git-worktree",
+      key: projectRoot,
+      projectId: "1:1",
+      rootId: "1:1",
+      gitDir: `${projectRoot}/.git`,
+      gitDirId: "3:3",
+    },
+  };
+}
+
 function artifactProvider(): ArtifactProvider {
   return async (source: string) =>
     createArtifactEnvelope({
@@ -128,6 +148,7 @@ interface ParallelScenario {
   readonly concurrency: number;
   readonly role?: string;
   readonly roles?: readonly string[];
+  readonly writes?: readonly ("read-only" | "shared-checkout" | "isolated-worktree" | undefined)[];
   readonly schema?: SchemaDescriptor;
   readonly catchAggregate?: boolean;
   readonly omitBranch?: number;
@@ -182,6 +203,7 @@ function parallelEvaluator(scenario: ParallelScenario): V2WorkflowEvaluator {
         args: {
           role: scenario.roles?.[index] ?? scenario.role ?? "worker",
           prompt: `Work ${String(index)}`,
+          ...(scenario.writes?.[index] === undefined ? {} : { write: scenario.writes[index] }),
         } as never,
         schema: schema as never,
       });
@@ -235,7 +257,10 @@ function promptOf(request: { readonly args: unknown }): unknown {
   return (args as Record<string, unknown>)["prompt"];
 }
 
-function singleAgentEvaluator(prompt = "Work"): V2WorkflowEvaluator {
+function singleAgentEvaluator(
+  prompt = "Work",
+  write?: "read-only" | "shared-checkout" | "isolated-worktree",
+): V2WorkflowEvaluator {
   return async (request) => {
     const result = (outcome: ReplayOutcome): V2EvaluateResult => ({
       ok: true,
@@ -257,7 +282,7 @@ function singleAgentEvaluator(prompt = "Work"): V2WorkflowEvaluator {
             kind: "agent",
             branchPath: "",
             ordinal: 0,
-            args: { role: "worker", prompt },
+            args: { role: "worker", prompt, ...(write === undefined ? {} : { write }) },
             schema: BRANCH_SCHEMA as never,
           },
         ],
@@ -334,6 +359,7 @@ async function openHost(
     readonly clock?: V2Clock;
     readonly hooks?: V2HostOptions["workflowHooks"];
     readonly workerPollMs?: number;
+    readonly checkoutResolver?: CheckoutResolver;
   },
 ): Promise<V2Host> {
   const host = await V2Host.open({
@@ -342,6 +368,7 @@ async function openHost(
     authenticate: () => undefined,
     artifactProvider: artifactProvider(),
     ...(options.adapter === undefined ? {} : { adapters: options.adapter }),
+    ...(options.checkoutResolver === undefined ? {} : { checkoutResolver: options.checkoutResolver }),
     internalTestPolicyExecutors: ["hc", "paseo"],
     workflowEvaluator: options.evaluator,
     workerPollMs: options.workerPollMs ?? 1,
@@ -417,7 +444,7 @@ afterEach(async () => {
 });
 
 describe("v2 Phase 12 shared access decisions", () => {
-  it("permits concurrent only with enforced read-only, serializes unsafe shared workers and refuses isolation", () => {
+  it("schedules declared readers concurrently, holds writers exclusive and refuses isolation", () => {
     const enforced = decideSharedWorkerAccess({
       workerWriteMode: "read-only",
       capabilities: {
@@ -447,8 +474,8 @@ describe("v2 Phase 12 shared access decisions", () => {
     });
     expect(unsafe).toEqual({
       ok: true,
-      mode: "serialized-read-only",
-      maxConcurrentWorkers: 1,
+      mode: "declared-read-only",
+      maxConcurrentWorkers: 3,
     });
     const legacy = decideSharedWorkerAccess({
       workerWriteMode: "read-only",
@@ -458,8 +485,8 @@ describe("v2 Phase 12 shared access decisions", () => {
     });
     expect(legacy).toEqual({
       ok: true,
-      mode: "serialized-read-only",
-      maxConcurrentWorkers: 1,
+      mode: "declared-read-only",
+      maxConcurrentWorkers: 3,
     });
     const isolatedShared = decideSharedWorkerAccess({
       workerWriteMode: "isolated-worktree",
@@ -549,37 +576,28 @@ describe("v2 Phase 12 parallel scheduling, budgets and failures", () => {
     await closeHost(host);
   });
 
-  it("serializes unsafe trusted hc read-only branches instead of running concurrent shared workers", async () => {
+  it("overlaps declared trusted hc read-only branches at bounded concurrency without claiming enforcement", async () => {
     const fixture = makeFixture();
     const fake = createFakeHcPort({ outcomes: ["running"] });
     const adapter = adapterFor(fake, { enforceReadOnly: false });
+    expect(adapter.capabilities.enforcesReadOnly).toBe(false);
     const host = await openHost(fixture, {
       adapter: { hc: adapter },
       evaluator: parallelEvaluator({ items: ["a", "b", "c"], concurrency: 3 }),
     });
-    const admitted = await host.admit(request(fixture, "req-serialized"));
-    await flushUntil(() => fake.launches.length === 1, "first serialized launch");
+    const admitted = await host.admit(request(fixture, "req-declared-readers"));
+    await flushUntil(() => fake.launches.length === 3, "three overlapping declared reader launches");
     for (let round = 0; round < 20; round += 1) {
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    expect(fake.launches).toHaveLength(1);
+    expect(fake.launches).toHaveLength(3);
     const history = await historyOf(host, admitted.runId);
-    expect(history.reservations.activeWorkers).toBe(1);
-    fake.releaseTerminal(fake.launches[0]!.address, { text: frame({ tag: "0" }) });
-    await flushUntil(() => fake.launches.length === 2, "second serialized launch");
-    for (let round = 0; round < 20; round += 1) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
-    expect(fake.launches).toHaveLength(2);
-    for (let index = 1; index < 3; index += 1) {
+    expect(history.reservations.activeWorkers).toBe(3);
+    expect(history.workerAttempts.every((attempt) => attempt.exclusiveCheckout === false)).toBe(true);
+    for (let index = 0; index < 3; index += 1) {
       const terminal = fake.launches[index];
-      if (terminal !== undefined) {
-        fake.releaseTerminal(terminal.address, { text: frame({ tag: String(index) }) });
-      }
-      await flushUntil(
-        () => fake.launches.length >= index + 2 || (index === 2 && fake.launches.length === 3),
-        `launch ${String(index + 1)}`,
-      );
+      expect(terminal).toBeDefined();
+      fake.releaseTerminal(terminal!.address, { text: frame({ tag: String(index) }) });
     }
     const state = await waitForTerminal(host, admitted.runId);
     expect(state.status).toBe("completed");
@@ -813,22 +831,29 @@ describe("v2 Phase 12 parallel scheduling, budgets and failures", () => {
 });
 
 describe("v2 Phase 12 fix-round regressions", () => {
-  it("serializes unsafe shared-checkout workers across simultaneous runs until the first is confirmed stopped", async () => {
+  it("allows declared trusted hc readers across simultaneous runs without claiming enforcement", async () => {
     const fixture = makeFixture();
     const fake = createFakeHcPort({ outcomes: ["running"] });
+    const adapter = adapterFor(fake, { enforceReadOnly: false });
+    expect(adapter.capabilities.enforcesReadOnly).toBe(false);
     const host = await openHost(fixture, {
-      adapter: { hc: adapterFor(fake, { enforceReadOnly: false }) },
+      adapter: { hc: adapter },
       evaluator: singleAgentEvaluator(),
     });
-    const first = await host.admit(request(fixture, "unsafe-a"));
-    const second = await host.admit(request(fixture, "unsafe-b"));
-    await flushUntil(() => fake.launches.length === 1, "one exclusive launch");
+    const first = await host.admit(request(fixture, "declared-reader-a"));
+    const second = await host.admit(request(fixture, "declared-reader-b"));
+    await flushUntil(() => fake.launches.length === 2, "two overlapping declared reader launches");
     for (let round = 0; round < 20; round += 1) {
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    expect(fake.launches).toHaveLength(1);
+    expect(fake.launches).toHaveLength(2);
+    expect(
+      (await historyOf(host, first.runId)).workerAttempts[0]?.exclusiveCheckout,
+    ).toBe(false);
+    expect(
+      (await historyOf(host, second.runId)).workerAttempts[0]?.exclusiveCheckout,
+    ).toBe(false);
     fake.releaseTerminal(fake.launches[0]!.address, { text: frame({ tag: "first" }) });
-    await flushUntil(() => fake.launches.length === 2, "second run launches after exclusive release");
     fake.releaseTerminal(fake.launches[1]!.address, { text: frame({ tag: "second" }) });
     const firstState = await waitForTerminal(host, first.runId);
     const secondState = await waitForTerminal(host, second.runId);
@@ -892,7 +917,7 @@ describe("v2 Phase 12 fix-round regressions", () => {
     await closeHost(host2);
   });
 
-  it("keeps mixed reader/unsafe siblings exclusive in both orders and never overtakes a blocked index", async () => {
+  it("orders mixed declared-reader/declared-writer siblings in both orders and never overtakes a blocked index", async () => {
     const runOrder = async (roles: readonly string[]): Promise<void> => {
       const fixture = makeFixture();
       writePolicy(fixture, {
@@ -900,6 +925,7 @@ describe("v2 Phase 12 fix-round regressions", () => {
           reader: { executor: "hc", target: "hc/claude" },
           unsafe: { executor: "paseo", target: "paseo/worker" },
         },
+        workers: { trust: "trusted", write: "shared-checkout" },
       });
       const readerFake = createFakeHcPort({ outcomes: ["running"] });
       const unsafeFake = createFakeHcPort({ outcomes: ["running"] });
@@ -911,8 +937,10 @@ describe("v2 Phase 12 fix-round regressions", () => {
         evaluator: parallelEvaluator({
           items: roles.map((_, index) => `i${String(index)}`),
           roles,
+          writes: roles.map((role) => (role === "unsafe" ? "shared-checkout" : "read-only")),
           concurrency: roles.length,
         }),
+        checkoutResolver: gitResolver,
       });
       const admitted = await host.admit(request(fixture, `mixed-${roles.join("-")}`));
       const total = (): number => readerFake.launches.length + unsafeFake.launches.length;
@@ -1085,24 +1113,27 @@ describe("v2 Phase 12 fix-round regressions", () => {
     expect(() => validateReplayOutcome(outcome(independent))).not.toThrow();
   });
 
-  it("retains unsafe checkout protection across restart until the original worker is released", async () => {
+  it("retains exclusive writer checkout protection across restart until the original worker is released", async () => {
     const fixture = makeFixture();
+    writePolicy(fixture, { workers: { trust: "trusted", write: "shared-checkout" } });
     const stateDir = join(fixture.base, "fake-lock-state");
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const fake1 = createFakeHcPort({ statePath: stateDir, outcomes: ["running"] });
     const host1 = await openHost(fixture, {
       adapter: { hc: adapterFor(fake1, { enforceReadOnly: false }) },
-      evaluator: singleAgentEvaluator(),
+      evaluator: singleAgentEvaluator("Work", "shared-checkout"),
+      checkoutResolver: gitResolver,
     });
     const first = await host1.admit(request(fixture, "lock-restart-1"));
-    await flushUntil(() => fake1.launches.length === 1, "initial unsafe launch");
+    await flushUntil(() => fake1.launches.length === 1, "initial exclusive writer launch");
     const address = fake1.launches[0]!.address;
     await closeHost(host1);
 
     const fake2 = createFakeHcPort({ statePath: stateDir, outcomes: ["running"] });
     const host2 = await openHost(fixture, {
       adapter: { hc: adapterFor(fake2, { enforceReadOnly: false }) },
-      evaluator: singleAgentEvaluator(),
+      evaluator: singleAgentEvaluator("Work", "shared-checkout"),
+      checkoutResolver: gitResolver,
     });
     fake2.terminals();
     const before = fake2.launches.length;

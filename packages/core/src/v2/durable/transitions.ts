@@ -10,6 +10,7 @@
 import {
   V2_CONTRACT_VERSION,
   V2_PROTOCOL_MAJOR,
+  isAgentWriteMode,
   validateEventEnvelope,
   type EventEnvelope,
   type EventPayload,
@@ -19,6 +20,7 @@ import { ArgosV2Error } from "../errors.js";
 import type { JsonValue } from "../json.js";
 import type { V2PolicyLimits } from "../limits.js";
 import { retainEvent } from "./events.js";
+import { attemptHasPossibleWorker } from "./attempts.js";
 import type {
   EventsDocumentValue,
   RunDocumentValue,
@@ -103,6 +105,41 @@ function assertNotTerminal(history: V2HistoryDocumentValue): void {
   }
 }
 
+/**
+ * Persist a cleanup obligation on terminal runs for every attempt that may still own a worker.
+ * A failed/cancelled writer that may have launched without a durable valid outcome keeps its
+ * checkout under an inspection hold for Phase 6 acknowledgement instead of releasing it.
+ */
+function markPendingCleanupObligations(
+  history: V2HistoryDocumentValue,
+  at: number,
+  options: { readonly writerHold?: boolean } = {},
+): import("./documents.js").V2WorkerAttemptState[] {
+  const newlyHeld: import("./documents.js").V2WorkerAttemptState[] = [];
+  for (const attempt of history.workerAttempts) {
+    if (!attemptHasPossibleWorker(attempt)) continue;
+    if (attempt.cleanup === "none") {
+      attempt.cleanup = "pending";
+      attempt.cleanupReason = null;
+      attempt.updatedAt = Math.max(attempt.updatedAt, at);
+    }
+    if (
+      options.writerHold === true &&
+      attempt.workerWriteMode !== "read-only" &&
+      attempt.checkoutHeld &&
+      attempt.handle !== null &&
+      (attempt.durableOutcome === undefined || attempt.durableOutcome === null) &&
+      attempt.inspectionHold !== true
+    ) {
+      attempt.inspectionHold = true;
+      attempt.retryEligible = false;
+      attempt.updatedAt = Math.max(attempt.updatedAt, at);
+      newlyHeld.push(attempt);
+    }
+  }
+  return newlyHeld;
+}
+
 export function markRunCompleted(
   history: V2HistoryDocumentValue,
   run: RunDocumentValue,
@@ -117,6 +154,7 @@ export function markRunCompleted(
   history.failure = null;
   history.suspension = null;
   history.updatedAt = at;
+  markPendingCleanupObligations(history, at);
   projectHistoryOntoRun(history, run);
   appendRunEvent(history, events, { kind: "run_completed" }, at, limits, { terminalFailure: true });
   run.cursor = history.cursor;
@@ -149,6 +187,9 @@ export function markRunCancelled(
   events: EventsDocumentValue,
   at: number,
   limits: V2PolicyLimits,
+  options: {
+    readonly checkoutRef?: (checkoutKey: string, checkoutRootId?: string) => string;
+  } = {},
 ): void {
   assertNotTerminal(history);
   history.status = "cancelled";
@@ -157,6 +198,28 @@ export function markRunCancelled(
   history.suspension = null;
   history.fence = { cancelled: true, at };
   history.updatedAt = at;
+  const newlyHeld = markPendingCleanupObligations(history, at, { writerHold: true });
+  for (const attempt of newlyHeld) {
+    const key = attempt.checkout?.key;
+    if (key === undefined || attempt.generation === undefined || attempt.generation < 1) continue;
+    if (!isAgentWriteMode(attempt.workerWriteMode)) continue;
+    if (options.checkoutRef === undefined) continue;
+    appendRunEvent(
+      history,
+      events,
+      {
+        kind: "checkout_held",
+        operationKey: attempt.operationKey,
+        attemptId: attempt.launchId,
+        mode: attempt.workerWriteMode,
+        generation: attempt.generation,
+        checkout: options.checkoutRef(key, attempt.checkout?.rootId),
+        reason: "inspection_hold",
+      },
+      at,
+      limits,
+    );
+  }
   projectHistoryOntoRun(history, run);
   appendRunEvent(history, events, { kind: "run_cancelled" }, at, limits, { terminalFailure: true });
   run.cursor = history.cursor;

@@ -14,6 +14,8 @@ import { randomBytes } from "node:crypto";
 import { ArgosV2Error, type V2ErrorCode } from "../errors.js";
 import type { EventEnvelope, RunStateEnvelope } from "../contracts.js";
 import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
+import type { V2RunCheckoutDiagnostic } from "../durable/checkout.js";
+import type { CheckoutAcknowledgementRecord } from "../durable/checkout.js";
 import type { GateDecisionRecord, GateDecisionRequestOptions } from "../durable/gates.js";
 import { createHcClient } from "../../hc/client.js";
 import { normalizeHcRoutingEnv } from "../routing.js";
@@ -97,7 +99,14 @@ export interface V2DaemonHost {
     readonly state: RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
     readonly events?: EventEnvelope[];
+    readonly checkout?: V2RunCheckoutDiagnostic;
   }>;
+  acknowledgeCheckout?(
+    runId: string,
+    attempt: string,
+    generation: number,
+    checkout: string,
+  ): Promise<CheckoutAcknowledgementRecord>;
   decideGate?(
     runId: string,
     gateId: string,
@@ -207,9 +216,10 @@ async function discoverDefaultHcAdapter(
   env: NodeJS.ProcessEnv | undefined,
 ): Promise<NonNullable<V2HostOptions["adapters"]>> {
   normalizeHcRoutingEnv(env ?? process.env);
+  // Use the client's default per-call timeout: declared hc readers may launch concurrently, and
+  // hc can serialize terminal creation beyond one second without proving the launch failed.
   const client = createHcClient({
     ...(env === undefined ? {} : { env }),
-    timeoutMs: 1_000,
   });
   try {
     const hello = await client.hello();

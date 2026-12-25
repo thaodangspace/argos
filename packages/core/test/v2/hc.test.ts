@@ -33,6 +33,7 @@ import {
   parseBoundedStructuredResult,
 } from "../../src/v2/adapters/result.js";
 import { WORKER_LABELS } from "../../src/v2/adapters/registry.js";
+import { HcKindError } from "../../src/hc/port.js";
 import { createFakeHcPort } from "./fakes/hc.js";
 
 const PROJECT = "/tmp/argos-v2-phase10-project";
@@ -142,7 +143,7 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
       enforcesReadOnly: false,
       enforcesWorktreeIsolation: false,
     });
-    expect(HC_WORKER_CAPABILITIES.accessModes).toEqual(["read-only"]);
+    expect(HC_WORKER_CAPABILITIES.accessModes).toEqual(["read-only", "shared-checkout"]);
 
     const request = identity();
     const other = identity({ attempt: 2, launchId: "01ARZ3NDEKTSV4RRFFQ69G5FAV::0#2" });
@@ -180,6 +181,17 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
       retryable: false,
     });
     expect(fake.launches).toHaveLength(0);
+    const sharedFake = createFakeHcPort();
+    const sharedAdapter = createHcWorkerAdapter({
+      port: sharedFake,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const shared = frozenIdentity({ workerWriteMode: "shared-checkout", exclusiveCheckout: true });
+    expect(() => assertWorkerAdapterCapabilities(sharedAdapter, shared)).not.toThrow();
+    const sharedLaunched = await prepareAndLaunch(sharedAdapter, shared);
+    expect(sharedLaunched.status).toBe("launched");
+    expect(sharedFake.launches).toHaveLength(1);
+    expect(sharedFake.launches[0]?.labels[WORKER_LABELS.mode]).toBe("shared-checkout");
     expect(HC_WORKER_CAPABILITIES.enforcesReadOnly).toBe(false);
     expect(HC_WORKER_CAPABILITIES.enforcesWorktreeIsolation).toBe(false);
   });
@@ -271,10 +283,73 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
     const adapter4 = createHcWorkerAdapter({ port: fake4, templates: [{ name: "claude", description: "", command: "claude", error: null }] });
     const launched4 = await prepareAndLaunch(adapter4, request);
     if (launched4.status !== "launched") throw new Error("expected launch");
-    // inspect failure is simulated through a removed terminal before cleanup.
+    // A missing terminal record alone never proves the worker stopped.
     fake4.releaseTerminal(launched4.handle.address);
     const missingCleanup = await adapter4.cleanup(request, { ...launched4.handle, address: "t999999" });
-    expect(missingCleanup).toMatchObject({ status: "absent" });
+    expect(missingCleanup).toMatchObject({ status: "unresolved" });
+    expect(String((missingCleanup as { reason?: string }).reason)).toContain("missing");
+
+    // A successful kill reply alone never proves exit: the terminal must be re-verified as
+    // finished before destructive removal.
+    const fake5 = createFakeHcPort({ outcomes: ["running"] });
+    let killedOnce = false;
+    const killReplyOnly = {
+      ...fake5,
+      async killTerminal() {
+        killedOnce = true;
+        return { killed: (launched3.handle as { address: string }).address };
+      },
+    };
+    const adapter5 = createHcWorkerAdapter({
+      port: killReplyOnly,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const launched5 = await prepareAndLaunch(adapter5, request);
+    if (launched5.status !== "launched") throw new Error("expected launch");
+    const unconfirmed = await adapter5.cleanup(request, launched5.handle);
+    expect(unconfirmed).toMatchObject({ status: "unresolved" });
+    expect(String((unconfirmed as { reason?: string }).reason)).toContain("still live");
+    expect(killedOnce).toBe(true);
+    expect(fake5.removes).toHaveLength(0);
+    expect(fake5.terminals()).toHaveLength(1);
+
+    // A durable recorded stop survives a later missing record via the cleanup context.
+    const fake6 = createFakeHcPort({});
+    const adapter6 = createHcWorkerAdapter({
+      port: fake6,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const launched6 = await prepareAndLaunch(adapter6, request);
+    if (launched6.status !== "launched") throw new Error("expected launch");
+    const context6 = {
+      stopVerified: true,
+      recordStopVerified: async () => undefined,
+    };
+    const cleanedPrior = await adapter6.cleanup(
+      request,
+      { ...launched6.handle, address: "t999998" },
+      context6,
+    );
+    expect(cleanedPrior).toMatchObject({ status: "cleaned" });
+
+    // Destructive removal is skipped when durable stop evidence cannot be recorded.
+    const fake7 = createFakeHcPort({});
+    const adapter7 = createHcWorkerAdapter({
+      port: fake7,
+      templates: [{ name: "claude", description: "", command: "claude", error: null }],
+    });
+    const launched7 = await prepareAndLaunch(adapter7, request);
+    if (launched7.status !== "launched") throw new Error("expected launch");
+    const unrecorded = await adapter7.cleanup(request, launched7.handle, {
+      stopVerified: false,
+      recordStopVerified: async () => {
+        throw new Error("durable stop record failed");
+      },
+    });
+    expect(unrecorded).toMatchObject({ status: "unresolved" });
+    expect(String((unrecorded as { reason?: string }).reason)).toContain("recorded");
+    expect(fake7.removes).toHaveLength(0);
+    expect(fake7.terminals()).toHaveLength(1);
   });
 
   it("treats an unknown machine as unresolved for cleanup and launch instead of confirmed absence/failure", async () => {
@@ -323,6 +398,89 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
     const launched = await prepareAndLaunch(launchAdapter, request);
     expect(launched).toMatchObject({ status: "uncertain" });
     expect(base.launches).toHaveLength(0);
+  });
+
+  it("confirms only explicit hc pre-creation launch refusals without creating a terminal", async () => {
+    const request = frozenIdentity();
+    for (const kind of ["invalid_params", "not_found"] as const) {
+      const fake = createFakeHcPort({
+        templates: [{ name: "claude", description: "", command: "claude", error: null }],
+      });
+      const port = {
+        ...fake,
+        async runTerminal() {
+          throw new HcKindError(kind, "terminal.run");
+        },
+      };
+      const adapter = createHcWorkerAdapter({
+        port,
+        templates: [{ name: "claude", description: "", command: "claude", error: null }],
+      });
+      const launched = await prepareAndLaunch(adapter, request);
+      expect(launched, kind).toMatchObject({
+        status: "failed",
+        failure: { code: "operation_failed" },
+        confirmed: true,
+        retryable: true,
+      });
+      expect(fake.launches, kind).toHaveLength(0);
+      expect(fake.terminals(), kind).toHaveLength(0);
+      expect(await adapter.adopt(request), kind).toEqual({ status: "absent" });
+    }
+  });
+
+  it("enters uncertain adoption for unknown, missing or ambiguous hc launch errors after terminal creation", async () => {
+    const request = frozenIdentity();
+    const templates = [{ name: "claude", description: "", command: "claude", error: null }];
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly error: () => Error;
+    }> = [
+      {
+        label: "unfamiliar kind",
+        error: () =>
+          Object.assign(new Error("hc terminal.run failed"), {
+            name: "HcKindError",
+            kind: "brand_new_kind",
+            method: "terminal.run",
+          }),
+      },
+      {
+        label: "missing kind",
+        error: () =>
+          Object.assign(new Error("hc terminal.run failed"), {
+            name: "HcKindError",
+            method: "terminal.run",
+          }),
+      },
+      { label: "normalized unknown", error: () => new HcKindError("unknown", "terminal.run") },
+      ...(["blocked", "status_mismatch", "finished", "live", "spawn_failed", "conflict", "unreachable"] as const).map(
+        (kind) => ({
+          label: `ambiguous ${kind}`,
+          error: () => new HcKindError(kind, "terminal.run"),
+        }),
+      ),
+    ];
+    for (const testCase of cases) {
+      const fake = createFakeHcPort({ templates });
+      const port = {
+        ...fake,
+        async runTerminal(input: Parameters<typeof fake.runTerminal>[0]) {
+          await fake.runTerminal(input);
+          throw testCase.error();
+        },
+      };
+      const adapter = createHcWorkerAdapter({ port, templates });
+      const launched = await prepareAndLaunch(adapter, request);
+      expect(launched, testCase.label).toMatchObject({ status: "uncertain" });
+      expect(fake.launches, testCase.label).toHaveLength(1);
+      expect(fake.terminals(), testCase.label).toHaveLength(1);
+      const found = await adapter.adopt(request);
+      expect(found.status, testCase.label).toBe("found");
+      if (found.status === "found") {
+        expect(found.handle.address, testCase.label).toBe(fake.launches[0]?.address);
+      }
+    }
   });
 });
 

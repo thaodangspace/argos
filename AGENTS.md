@@ -33,8 +33,27 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
   canonical `hc/<template>` targets. Generic adapter interfaces and explicit in-process test seams
   remain for deterministic doubles only; never activate them through `policy.json`, CLI/env or the
   daemon.
-- **Trusted workers; write is intent:** policy accepts `trust: "trusted"` and `write` `"read-only"`
-  or `"isolated-worktree"`; `hc` runs with operator authority and a worktree is not a sandbox.
+- **Trusted workers; write is intent:** policy accepts `trust: "trusted"` and `write`
+  `"read-only"`, `"shared-checkout"` or `"isolated-worktree"`. Calls opt in with optional SDK
+  `write` (omitted/read-only = reader). The candidate `hc` adapter advertises `read-only` and
+  `shared-checkout` with `enforcesReadOnly: false`/`enforcesWorktreeIsolation: false`; isolated
+  worktree remains refused `write_mode_unsupported`, policy denial is `policy_denied` with
+  frozen/current source, and no Claude permission switches or Herdr changes are added. `hc` runs
+  with operator authority; a worktree is not a sandbox and readers are not confined. The grant
+  applies to all authorized roles/roots in the home, so shared-checkout pilots need a dedicated
+  narrow home with trusted templates and no second home on that checkout. Treat tests, generators
+  and formatters that write as writers.
+- **Checkout coordination:** writers require a verified canonical Git worktree key and an exact
+  admitted exclusive lease/generation/owner match before launch; readers alias to the same key.
+  Durable monotonic-ticket queues admit reader batches before the oldest queued writer, consume no
+  slot/attempt while waiting, and keep ownership through verified stop/cleanup and restart. A
+  possible writer launch stopped without a valid outcome holds the checkout for inspection with no
+  automatic retry; only authenticated `argos checkout acknowledge` bound to the current owner,
+  generation, opaque checkout ref and verified termination releases that hold (leaving failure
+  intact, never retrying/reset/clean/stash/commit). Legacy unmappable live owners bar writer
+  activation until drained/reconciled; rollback revokes shared access first then drains/acks before
+  any downgrade and preserves history/edits. Ownership spans one attempt including cleanup, not a
+  phase lease; other homes/external terminals/shared refs/detached children are outside it.
 - **Voluntary gates only:** mandatory human approval is refused (shared local account/token cannot
   prove human identity). A voluntary SDK gate is not a security control.
 - **Frozen run:** admission freezes source/artifact/versions/input/project/policy snapshot/limits.
@@ -64,15 +83,20 @@ compiler/headers/isolation primitives fail closed.
 
 Key core modules:
 - `src/v2/{home,policy,limits,contracts,json,errors}.ts`: private home/identity, strict six-key
-  policy, finite limits/ceilings, wire contracts/errors.
+  policy, finite limits/ceilings, write-intent normalization, per-call grant/capability resolution,
+  wire contracts/errors.
 - `src/v2/evaluator/{supervisor,compiler,bridge,artifact,captures}.ts`,
   `src/v2/platform/{isolation,helper,lock,socket}.ts`, `assets/v2/helper.mjs` + runtime assets:
   OS-confined compile/schema extraction and deterministic replay; no user code in CLI/daemon.
 - `src/v2/durable/{host,documents,admission,artifacts,receipts,root,history,transitions,budgets,
-  events,worker,attempts,cancel,parallel,gates,sleep}.ts`: one pi-durable store/history, admission,
-  fenced attempts, parallel branches, gates/timers, bounded events.
-- `src/v2/adapters/{port,registry,hc,result,access}.ts`: v2 worker contract and the only shipped hc
-  adapter; shared transport/catalog is `src/hc/{port,client,catalog}.ts` (never v1 adapter reuse).
+  events,worker,attempts,cancel,parallel,checkout,gates,sleep}.ts`: one pi-durable store/history,
+  admission, fenced attempts, parallel branches, durable checkout keys/queue/leases/ownership,
+  recovery/inspection holds, gates/timers, bounded events. `src/v2/platform/checkout.ts` is the
+  bounded Git worktree resolver and private identity snapshot.
+- `src/v2/adapters/{port,registry,hc,result,access}.ts`: v2 worker contract, per-call shared/
+  exclusive access decisions, and the only shipped hc adapter (`read-only` + candidate
+  `shared-checkout`, both enforcement flags false); shared transport/catalog is
+  `src/hc/{port,client,catalog}.ts` (never v1 adapter reuse).
 - `src/v2/rpc/{protocol,client,summary,stream,wait,runs,decisions}.ts`,
   `src/v2/daemon/{owner,server,auth,lifecycle}.ts`: private Unix RPC, authentication, owner
   lifecycle, summaries/streaming.
@@ -97,7 +121,7 @@ npm audit --audit-level=high
 npm run test:e2e       # built CLI/helper/socket/kill/restart E2E; excludes release suite
 npm run test:package   # packs/installs all local tarballs, exact allowlists/assets/SDK typecheck/installed CLI
 npm run test:v2:release # installed-tarball release suite (see below)
-HC_BIN=/abs/path/hc npm run test:v2:hc  # opt-in real hc 0.1.23 smoke (requires explicit provisioning)
+HC_BIN=/abs/path/hc npm run test:v2:hc  # opt-in real hc 0.1.23 smoke + W12 writer/reader (explicit provisioning)
 npm run version:check  # lockstep versions/pins/Node floor; add tag for tag check
 npm run version:bump -- patch   # maintainers only; writes all manifests + lockfile
 ```
@@ -127,11 +151,13 @@ Test projects:
   `coexistence.test.ts` (fake v1 sentinel home snapshot + default child `v2`, custom home, refused
   aliases, no v1 command/listener, no sentinel changes). Only installed `argos`/SDK are used; no
   real hc/v1/user home.
-- **`npm run test:v2:hc` (`vitest.v2-real.config.ts`):** opt-in real `hc` 0.1.23 suite. Requires
-  explicit `HC_BIN` or documented host/VM path; missing prerequisite fails (never skips). Creates a
-  fresh private `/tmp/argos-v2-hc-real-*` root, isolated `HOME`/`XDG_*`/`HC_SESSION`/socket, verifies
-  endpoint under temp root and not pre-existing, uses deterministic local fixture template, cleans
-  only owned terminals/core/daemons/root. Never run real hc from `npm test`/`test:e2e`/`release`.
+- **`npm run test:v2:hc` (`vitest.v2-real.config.ts`):** opt-in real `hc` 0.1.23 suite (two tests:
+  sequential/review smoke plus W12 writer/reader on a disposable Git checkout). Requires explicit
+  `HC_BIN` or documented host/VM path; missing prerequisite fails (never skips). Creates fresh
+  private `/tmp/argos-v2-hc-real-*` roots, isolated `HOME`/`XDG_*`/`HC_SESSION`/socket, verifies
+  the endpoint is under the temp root and not pre-existing, uses the deterministic local fixture
+  template (including W12 writer/reader prompts and a separate ledger/marker), cleans only owned
+  terminals/core/daemons/root. Never run real hc from `npm test`/`test:e2e`/`release`.
 
 Automatic tests must never touch a real user home/install, real v1 state/database, real hc core/
 session/socket, or network service. Route hc probing to an explicit absent private socket
@@ -143,7 +169,9 @@ fail if a required prerequisite is missing; no silent skip for required real evi
 
 - `<v2-home>/policy.json`: strict six-key JSON (`version: 1`, `allowedProjectRoots`, `roles`,
   `workers`, `approvals`, `limits`), `0600` regular non-symlink <=64 KiB in a `0700` owned real home.
-  Unknown/missing keys fail `policy_invalid`. All limits required positive finite ints <= ceilings.
+  Unknown/missing keys fail `policy_invalid`. `workers.write` is `read-only`, `shared-checkout` or
+  `isolated-worktree` (a home-wide maximum for all roles/roots; calls opt in separately). All
+  limits required positive finite ints <= ceilings.
   Defaults/ceilings: 100 operations, 12 fan-out, 3 concurrent/run, 6/home, 2 attempts/call, 24 h
   deadline, 30 min/attempt, 2 s eval CPU, 5 s eval wall, 30 s compile, 256 KiB source, 64 KiB JSON/
   result, 1 MiB frame, 16 MiB replay/run, schema 16/256/16 KiB, event 8 KiB/500 (terminal reserve 1),
@@ -159,7 +187,10 @@ fail if a required prerequisite is missing; no silent skip for required real evi
 - `hc` only: `V2_PUBLIC_POLICY_EXECUTORS`/`V2_PUBLIC_WORKER_EXECUTORS` = `["hc"]`; own-key role
   lookup; `validateWorkerTarget`/`freezeWorkerAttemptIdentity`/`assertWorkerAdapterCapabilities`
   repeat target rules before external I/O. Internal deterministic test doubles may pass the explicit
-  in-process `internalTestPolicyExecutors`/`allowedExecutors` seam only in tests.
+  in-process `internalTestPolicyExecutors`/`allowedExecutors` seam only in tests. `hc` access modes
+  are `read-only` and `shared-checkout`; isolated requests are refused and policy denial is never
+  downgraded. Legacy history write intent is read-only; no downgrade/reset/clean/stash/commit in
+  recovery, no publication/rollout/Linux-changing operator `hc` install or real operator session.
 - Sentinels in source/input/prompt/result/transport env must never appear in CLI stdout/stderr
   (except explicit terminal `wait` result), `status`/`ls`/events/errors/metadata/token/policy/
   identity/fake ledgers; compiler diagnostics bounded (`error TS#### at line:col`) with no source/
@@ -202,7 +233,9 @@ fail if a required prerequisite is missing; no silent skip for required real evi
 
 - Keep `docs/argos-v2.md` approved scope (hc only) and `docs/v2-security.md`/`policy.md` in sync with
   behavior. Update README/clean-start/architecture/AGENTS when packaging, commands, tests or
-  invariants change.
+  invariants change. Writable-worker evidence and operator pilot/rollback guidance live in
+  `docs/v2-release-evidence.md`, `docs/v2-hc-smoke.md`, `docs/v2-clean-start.md` and
+  `docs/v2-writable-workers-evidence.md`; root and three package READMEs stay identical copies.
 - Test refused paths and success; wait on named barriers, not sleeps; clean children/temp homes;
   assert durable state after reopen and launched count from independent ledger when relevant.
 - Never use `ARGOS_*` credential values in tests; use synthetic sentinels and private temp roots.

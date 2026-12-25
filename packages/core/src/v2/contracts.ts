@@ -331,9 +331,80 @@ export type Failure = z.infer<typeof FailureSchema>;
 
 // ------------------------------------------------------------------ command envelopes
 
+export type AgentWriteMode = "read-only" | "shared-checkout" | "isolated-worktree";
+/** Non-default call intent carried by an agent command; absent means read-only. */
+export type AgentWriteIntent = Exclude<AgentWriteMode, "read-only">;
+export const AGENT_WRITE_MODES = Object.freeze([
+  "read-only",
+  "shared-checkout",
+  "isolated-worktree",
+] as const);
+export const AgentWriteModeSchema = z.enum(AGENT_WRITE_MODES);
+
+/** Narrowing guard for the closed set of normalized agent write modes. */
+export function isAgentWriteMode(value: unknown): value is AgentWriteMode {
+  return (
+    typeof value === "string" &&
+    (AGENT_WRITE_MODES as readonly string[]).includes(value)
+  );
+}
+
+const AGENT_ROLE_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/u;
+
+function invalidAgentArgs(message: string): never {
+  throw new ArgosV2Error("invalid_command", message);
+}
+
+function ownAgentArgument(record: Record<string, unknown>, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  if (descriptor === undefined || !("value" in descriptor)) {
+    invalidAgentArgs(`agent argument ${key} must be an own data property`);
+  }
+  return descriptor.value;
+}
+
+/**
+ * Validate one agent option object and normalize call intent. Omitted and explicit `read-only`
+ * both yield the historical `{role, prompt}` shape so old canonical bytes and digests are kept;
+ * non-default intent is carried as an optional `write` field.
+ */
+export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
+  if (!isPlainRecord(value)) invalidAgentArgs("agent arguments must be a plain object");
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    invalidAgentArgs("agent arguments must not use symbol keys");
+  }
+  const keys = Object.getOwnPropertyNames(value).sort();
+  const hasWrite = keys.length === 3 && keys[2] === "write";
+  if (
+    !(keys.length === 2 || hasWrite) ||
+    keys[0] !== "prompt" ||
+    keys[1] !== "role"
+  ) {
+    invalidAgentArgs("agent arguments must contain only role, prompt and optional write");
+  }
+  const prompt = ownAgentArgument(value, "prompt");
+  const role = ownAgentArgument(value, "role");
+  if (typeof role !== "string" || !AGENT_ROLE_PATTERN.test(role)) {
+    invalidAgentArgs("agent role must match ^[a-z][a-z0-9_-]{0,63}$");
+  }
+  if (typeof prompt !== "string") invalidAgentArgs("agent prompt must be a string");
+  if (!hasWrite) return { role, prompt };
+  const write = ownAgentArgument(value, "write");
+  if (!isAgentWriteMode(write)) {
+    invalidAgentArgs("agent write mode must be read-only, shared-checkout or isolated-worktree");
+  }
+  return write === "read-only" ? { role, prompt } : { role, prompt, write };
+}
+
+/** Normalized call intent of validated agent arguments; absent defaults to read-only. */
+export function agentWriteModeOfArgs(value: unknown): AgentWriteMode {
+  return normalizeAgentCommandArgs(value).write ?? "read-only";
+}
+
 const AgentArgsSchema = z.strictObject({
-  role: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u),
+  role: z.string().regex(AGENT_ROLE_PATTERN),
   prompt: z.string(),
+  write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
 });
 
 const GateQuestionSchema = z
@@ -428,6 +499,7 @@ export const CommandEnvelopeSchema = z.discriminatedUnion("kind", [
 export interface AgentCommandArgs {
   readonly role: string;
   readonly prompt: string;
+  readonly write?: AgentWriteIntent;
 }
 export interface GateCommandArgs {
   readonly question: string;
@@ -523,13 +595,16 @@ function assertDigest(expected: string, actual: string, label: string): void {
 export function validateCommandEnvelope(value: unknown): CommandEnvelope {
   const parsed = parseStrict(CommandEnvelopeSchema, value, "invalid_command", "command envelope");
   validateJsonValue(parsed.args, { maxBytes: V2_LIMITS.maxJsonValueBytes });
-  const argDigest = canonicalJsonDigest(parsed.args, { maxDepth: JSON_MAX_DEPTH });
-  assertDigest(parsed.argDigest, argDigest, "command argument");
   if (parsed.kind === "agent") {
+    const args = normalizeAgentCommandArgs(parsed.args);
+    const argDigest = canonicalJsonDigest(args, { maxDepth: JSON_MAX_DEPTH });
+    assertDigest(parsed.argDigest, argDigest, "command argument");
     const schema = validateSchemaDescriptor(parsed.schema);
     assertDigest(parsed.schemaDigest, schemaDigest(schema), "command schema");
-    return { ...parsed, schema } as unknown as AgentCommandEnvelope;
+    return { ...parsed, args, schema } as unknown as AgentCommandEnvelope;
   }
+  const argDigest = canonicalJsonDigest(parsed.args, { maxDepth: JSON_MAX_DEPTH });
+  assertDigest(parsed.argDigest, argDigest, "command argument");
   if (parsed.kind === "parallel") {
     if (parsed.args.items.length !== parsed.branchCount) {
       throw new ArgosV2Error("invalid_command", "parallel branchCount must equal the input item count");
@@ -814,6 +889,9 @@ export const EventKindSchema = z.enum([
   "operation_failed",
   "gate_pending",
   "gate_decided",
+  "checkout_waiting",
+  "checkout_held",
+  "checkout_acknowledged",
   "run_suspended",
   "run_resumed",
   "run_completed",
@@ -857,6 +935,47 @@ export const EventPayloadSchema = z.discriminatedUnion("kind", [
     gateId: GateIdSchema,
     operationKey: OperationKeySchema,
     decision: z.string().min(1).max(FAILURE_MESSAGE_LIMIT),
+  }),
+  z.strictObject({
+    kind: z.literal("checkout_waiting"),
+    operationKey: OperationKeySchema,
+    branchPath: BranchPathSchema,
+    mode: AgentWriteModeSchema,
+    reason: z.enum(["queue", "capacity"]),
+    checkout: DigestSchema,
+    blockingRunId: RunIdSchema.optional(),
+    blockingAttemptId: z
+      .string()
+      .min(1)
+      .max(OPERATION_KEY_LIMIT)
+      .refine(noNul, { message: "must not contain NUL" })
+      .optional(),
+    blockingGeneration: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("checkout_held"),
+    operationKey: OperationKeySchema,
+    attemptId: z
+      .string()
+      .min(1)
+      .max(OPERATION_KEY_LIMIT)
+      .refine(noNul, { message: "must not contain NUL" }),
+    mode: AgentWriteModeSchema,
+    generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    checkout: DigestSchema,
+    reason: z.literal("inspection_hold"),
+  }),
+  z.strictObject({
+    kind: z.literal("checkout_acknowledged"),
+    operationKey: OperationKeySchema,
+    attemptId: z
+      .string()
+      .min(1)
+      .max(OPERATION_KEY_LIMIT)
+      .refine(noNul, { message: "must not contain NUL" }),
+    mode: AgentWriteModeSchema,
+    generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    checkout: DigestSchema,
   }),
   z.strictObject({
     kind: z.literal("run_suspended"),
@@ -945,6 +1064,7 @@ export const RpcMethodSchema = z.enum([
   "run.resume",
   "gate.list",
   "gate.decide",
+  "checkout.acknowledge",
   "events.watch",
 ]);
 export type RpcMethod = z.infer<typeof RpcMethodSchema>;

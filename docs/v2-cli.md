@@ -16,6 +16,7 @@ offline command and never opens a home, SQLite or a worker. `argos run` never op
 | `wait <runId> --timeout <dur> [--until terminal\|gate-or-terminal] [--json]` | result envelope; only a completed terminal result carries `result.value`; `gates` lists pending gates for `gate-or-terminal` | 0 completed/gate/suspended, 1 failed/cancelled/**runtime**, 2 usage, 3 daemon/auth, 4 client timeout |
 | `watch <runId> [--after <cursor>] [--snapshot] [--jsonl]` | JSONL frames (`--jsonl`) or concise lines | 0 clean stream end, 1 runtime/stream error, 2 usage, 3 daemon/auth |
 | `gates [--json]` / `decide <runId> <gateId> <decision> [--comment] [--request-id] [--json]` | pending gates / decision receipt | 0, 1 conflict/runtime, 2 usage, 3 daemon/auth |
+| `checkout acknowledge --run <id> --attempt <id> --generation <n> --checkout <opaque-id> [--json]` | authenticated acknowledgement of one matching held writer after verified termination; leaves the attempt failed and releases only that hold | 0, 2 usage/refusal (`request_conflict`), 3 daemon/auth |
 | `daemon start\|status\|stop [--json]` | lifecycle status | 0 ok, 1 runtime, 2 usage, 3 daemon/auth |
 
 JSON and JSONL payloads go to stdout; diagnostics (human text or, for `--jsonl`, one stable
@@ -42,6 +43,41 @@ three areas launch three reviewers with `concurrency: 3`; a reviewer failure is 
 failure and fails the run (`parallel_failed`), never a clean result. A blocker opens one voluntary
 gate; `accept` and `reject` both settle it once, and an identical decision request replay returns
 the same receipt.
+
+## Writable workers, status/acknowledge and rollback
+
+Status JSON/human (`argos status <runId> --json`) includes `run.checkout.enforcesReadOnly: false`,
+`run.checkout.enforcesWorktreeIsolation: false` and `run.checkout.requests[]` with the resolved
+`mode`, `state` (`waiting` or `held`), `reason` (`queue`, `capacity` or `inspection_hold`),
+blocking run/attempt when assigned (a queued blocker has no attempt/generation yet), the assigned
+generation and an opaque 64-hex checkout reference (`checkout`), never an absolute path, prompt,
+diff or result. Attempts list `workerWriteMode`, `generation`, `checkoutHeld`, `inspectionHold`
+and `stopVerified`. `watch --jsonl` includes bounded `checkout_waiting`, `checkout_held` and
+`checkout_acknowledged` events plus the same snapshot projection.
+
+Operator recovery walkthrough for a held writer (\`argos checkout\` supports only \`acknowledge\`):
+
+```sh
+argos status <runId> --json
+# inspect the actual checkout; verify the matching worker terminal terminated/cleaned up
+argos checkout acknowledge --run <runId> --attempt <attemptId> --generation <n> \
+  --checkout <opaque-checkout-ref> --json
+```
+
+The daemon re-resolves canonical checkout identity and transactionally compares the current held
+owner, generation, lease, opaque checkout ref and durable verified termination proof, then records
+the bounded acknowledgement and releases only that hold. It leaves failure intact and is not a
+retry; a stale/mismatched/live/unverified/duplicate acknowledgement is refused without mutation
+with `request_conflict` (validation exit 2) and cannot release a newer owner. Acknowledgement never
+resets, cleans, stashes, commits or discards edits. Retrying requires a new explicit workflow
+decision/run.
+
+Rollback: edit the dedicated home policy to `workers.write: "read-only"` first and confirm queued
+writers do not launch and new writer calls fail `policy_denied`; drain/reconcile existing owners;
+inspect and acknowledge any verified inspection hold; verify no unresolved writer or incompatible
+live records remain before considering a compatible daemon downgrade. Keep private history and
+checkout edits. A downgrade is unsafe while unresolved writer records remain. Legacy histories
+without call intent replay as readers with identical hashes and zero relaunch.
 
 ## `wait --until gate-or-terminal`
 
@@ -124,6 +160,9 @@ npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/journey.t
 HC_BIN=/Users/dt/.local/bin/hc npm run test:v2:hc
 ```
 
+The writable-workers focus tests are
+`npx vitest run --project core packages/core/test/v2/{checkout,checkout-queue,checkout-recovery,checkout-acknowledge,writable-workers,hc,worker}.test.ts`,
+`npx vitest run --project cli packages/cli/test/v2/checkout.test.ts`, and the E2E checkout suites.
 The deterministic E2E journey starts an in-test owner with an injected local hc fake and exercises
 file/stdin, zero/three reviews, reverse completions, no blockers, accept/reject, an injected
 decision between snapshot and subscription, reconnect after a cursor, expired cursor + explicit

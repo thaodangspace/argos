@@ -151,6 +151,32 @@ export async function runStatusCommand(
             `reason=${worker.reason}\n`,
         );
       }
+      if (run.checkout !== undefined) {
+        io.stdout(
+          `  checkout enforcement enforcesReadOnly=${String(run.checkout.enforcesReadOnly)} ` +
+            `enforcesWorktreeIsolation=${String(run.checkout.enforcesWorktreeIsolation)}\n`,
+        );
+        for (const request of run.checkout.requests) {
+          const attempt = request.attemptId === undefined ? "-" : request.attemptId;
+          const generation =
+            request.generation === undefined ? "-" : String(request.generation);
+          const blockers: string[] = [];
+          if (request.blockingRunId !== undefined) {
+            blockers.push(`blockingRun=${request.blockingRunId}`);
+          }
+          if (request.blockingAttemptId !== undefined) {
+            blockers.push(`blockingAttempt=${request.blockingAttemptId}`);
+          }
+          if (request.blockingGeneration !== undefined) {
+            blockers.push(`blockingGeneration=${String(request.blockingGeneration)}`);
+          }
+          const suffix = blockers.length === 0 ? "" : ` ${blockers.join(" ")}`;
+          io.stdout(
+            `  checkout ${request.state} mode=${request.mode} reason=${request.reason} ` +
+              `attempt=${attempt} generation=${generation} checkout=${request.checkout}${suffix}\n`,
+          );
+        }
+      }
     }
     return V2_EXIT_OK;
   } catch (error) {

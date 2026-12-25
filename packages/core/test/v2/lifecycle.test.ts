@@ -27,6 +27,7 @@ import type {
 import type { ReplayConsumedEntry, ReplayOutcome } from "../../src/v2/evaluator/bridge.js";
 import { createArtifactEnvelope } from "../../src/v2/evaluator/artifact.js";
 import { createTestWorkerPort, type TestWorkerPort } from "./fakes/worker.js";
+import type { CheckoutResolution } from "../../src/v2/platform/checkout.js";
 
 const NOW = 1_700_000_000_000;
 const SOURCE = [
@@ -115,6 +116,21 @@ function artifactProvider(calls: string[] = []): ArtifactProvider {
   };
 }
 
+function lifecycleGitCheckoutResolver(projectRoot: string): CheckoutResolution {
+  return {
+    ok: true,
+    identity: {
+      version: 1,
+      kind: "git-worktree",
+      key: projectRoot,
+      projectId: "1:1",
+      rootId: "1:1",
+      gitDir: `${projectRoot}/.git`,
+      gitDirId: "1:1",
+    },
+  };
+}
+
 async function openHost(
   fixture: Fixture,
   options: {
@@ -124,6 +140,7 @@ async function openHost(
     readonly provider?: ArtifactProvider;
     readonly hooks?: V2HostOptions["workflowHooks"];
     readonly engineVersions?: V2HostOptions["engineVersions"];
+    readonly checkoutResolver?: V2HostOptions["checkoutResolver"];
   },
 ): Promise<V2Host> {
   const host = await V2Host.open({
@@ -136,6 +153,9 @@ async function openHost(
     workflowEvaluator: options.evaluator,
     ...(options.hooks === undefined ? {} : { workflowHooks: options.hooks }),
     ...(options.engineVersions === undefined ? {} : { engineVersions: options.engineVersions }),
+    ...(options.checkoutResolver === undefined
+      ? {}
+      : { checkoutResolver: options.checkoutResolver }),
   });
   openHosts.add(host);
   return host;
@@ -1106,6 +1126,7 @@ describe("v2 Phase 9 lifecycle", () => {
     const host = await openHost(fixture, {
       adapters: { hc: planner, paseo: reviewer },
       evaluator: sequentialEvaluator(),
+      checkoutResolver: lifecycleGitCheckoutResolver,
     });
     const admitted = await host.admit(request(fixture, "req-effective-constraints"));
     const state = await waitForState(host, admitted.runId, (value) =>

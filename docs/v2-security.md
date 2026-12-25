@@ -30,11 +30,19 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   in-process test doubles (including mixed-access safety tests); the CLI, daemon and operator
   policy never set it.
 - **Trusted workers only; write mode is intent, not a sandbox.** Only `trust: "trusted"` is
-  accepted; `untrusted`/`isolated` are refused `worker_isolation_unsupported`. `write` is
-  `read-only` (the only mode `hc` accepts today) or `isolated-worktree`; a `shared` writable
-  checkout is refused `write_mode_unsupported`. `hc` runs as the operator on the host, and a Git
-  worktree separates checkouts but does not restrict credentials or system access. Role names and
-  post-run Git comparisons do not enforce read-only access.
+  accepted; `untrusted`/`isolated` are refused `worker_isolation_unsupported`. The candidate policy
+  accepts `write` `read-only`, `shared-checkout` or `isolated-worktree` (any other value is
+  `write_mode_unsupported`); the grant is the home-wide maximum for all authorized roles/roots and
+  each call opts in with optional SDK `write` (omitted/read-only = reader). The candidate `hc`
+  adapter advertises `read-only` and `shared-checkout` with `enforcesReadOnly: false` and
+  `enforcesWorktreeIsolation: false`; it still refuses `isolated-worktree` before launch. Policy
+  denial (`policy_denied`) is distinct from adapter capability refusal (`write_mode_unsupported`).
+  `hc` runs as the operator on the host, and a Git worktree separates checkouts but does not
+  restrict credentials or system access. Role names, prompts, post-run Git comparisons and reader
+  intent do not enforce read-only access; tests, generators and formatters that write count as
+  writers. Pilot shared-checkout only in a dedicated narrowly rooted home with trusted templates
+  and no second home on the same checkout, using normal permissions/timeouts/settings (no injected
+  Claude permission switches, no Herdr Core changes).
 - **Voluntary gates only.** Mandatory human approval is refused
   `mandatory_approval_unsupported`: a shared local account and bearer token cannot prove human
   identity. A voluntary SDK gate is workflow logic, not a security control.
@@ -51,7 +59,7 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
 | Data | Classification | Where it lives | Public/default handling |
 |---|---|---|---|
 | Workflow source, compiled artifact, input schema, parsed input/options, prompts, agent results, failed attempt details, gate decision records | **Private** | `argos.sqlite` (`0600`) inside `0700` home; artifact/run/history documents | Never in `run.status`, `run.list`, watch events, `daemon.json`, policy/identity marker, logs or error text. Only the explicit authorized `run.wait` result returns the terminal value |
-| Complete replay history, budget counters, attempt identities/handles, unresolved workers | **Private** | History document in `argos.sqlite` | Projected to bounded operations/attempts/targets/timing/counters/unresolved list; arguments/schemas/intermediate results omitted |
+| Complete replay history, budget counters, attempt identities/handles, resolution mode, checkout identity/lease/generation/acknowledgement, unresolved workers | **Private** | History and capacity documents in `argos.sqlite` | Projected to bounded operations/attempts/targets/timing/counters/unresolved list plus resolved mode, waiting/held reason, blocking run/attempt when assigned, generation, opaque checkout reference and both enforcement flags; absolute paths, prompts/diffs/results, arguments/schemas omitted |
 | Receipts (request digest, ids), run index, gate documents, bounded event window | Mixed | `argos.sqlite` (`0600`) | Events carry only cursors, operation keys/kinds, attempts, targets, gate ids/choices, timings and terminal status/code. Gate questions/choices are public through `gates`/`status` |
 | Operator policy, home identity marker, token, daemon metadata | Operator/config | `0600` files in `0700` home | Policy/marker contain no workflow data or credentials; metadata has no token; token file is `0600` |
 | Transient helper work/tool directories, native addon build dir, token/metadata staging files | Transient | OS temp dir (`0700`) or private home staging name | Owners remove their own transient files in `finally`/on failure; a failed native-directory removal retains the path for exit retry. Stale/crashed staging files are preserved for explicit offline deletion (section 4) |
@@ -74,6 +82,54 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   missing identity fails closed for unverified legacy live attempts. Confirmed cleanup clears
   only that attempt's current unresolved record atomically while retaining the attempt history.
   Cancellation never claims remote rollback; operator cleanup of the named worker is explicit.
+- **Checkout ownership, holds and recovery (writable workers candidate).** Coordination uses both
+  the canonical Git worktree path key (symlinks/subdirectories collapse; distinct linked worktrees
+  differ; non-Git writers refuse) and the exact root filesystem identity (`dev:ino`, captured as
+  bigint decimal text without Number coercion). Two requests conflict when their path keys are
+  equal or their exact root identities are equal, so bind-mounted aliases of one directory and an
+  active worktree renamed while a worker retains its cwd queue/serialize, while a same-path
+  directory replacement still conflicts by path. One durable home queue and exclusive owner
+  lease/generation per attempt coordinate cooperating workers, checked again at launch; the frozen
+  route binding is part of that identity (non-null attempt and lease route digests must equal each
+  other and the verified current adapter route before dispatch, while a pre-binding `null` asserts
+  nothing and is bound on both records during the crossing; any non-null mismatch fails closed
+  before external I/O). Waiting consumes no slot/attempt; declared-intent readers (omitted or
+  explicit `read-only`) may overlap under either ordinary `workers.write` grant even on an adapter
+  that does not enforce read-only, but never overlap an exclusive writer or inspection hold; old
+  persisted exclusive reader reservations remain exclusive conservatively; queued writers precede
+  late readers across aliases and
+  restart, and active-worker counts are incremented and decremented per canonical path key while
+  exclusion counts every conflicting lease, so alias readers release exact counts without phantom
+  entries. Ownership is held through verified stop/cleanup and restart; a result frame, cancel
+  reply, missing listing or timeout alone never proves stop. A possible writer launch that stopped
+  without a valid outcome holds the checkout for inspection, suppresses automatic retry, and
+  remains discoverable after restart. Only an authenticated
+  `argos checkout acknowledge --run <id> --attempt <id> --generation <n> --checkout <opaque-id>`
+  bound to the exact current held owner, generation, checkout reference and durable verified
+  termination releases that hold; it leaves the attempt failed and is not a retry. Wrong, stale,
+  duplicate, mismatched, live or unverified-stop requests fail `request_conflict` (validation exit
+  2) without mutation; a stale acknowledgement cannot release a newer owner. Acknowledgement
+  re-resolves the current identity and requires exact path key and root identity match, so an
+  alias, path or inode change never releases the hold. The opaque checkout reference is a
+  home-keyed SHA-256 of the private canonical key and exact root identity, never a public absolute
+  path. On startup the home rebuilds leases from authoritative history snapshots and reconstructs
+  old queue records before accepting work without inferring legacy historical identity from the
+  current project path (a renamed or replaced path cannot prove an old owner): every live legacy
+  owner without a versioned snapshot retains its old path key with no inferred root identity,
+  conflicts conservatively with every scope, and raises a home-wide writer barrier until all such
+  owners verifiably drain. Multiple legacy owners on distinct old paths may coexist safely under
+  the barrier, stable path keys remain fenced, and contradictory verified owners fail closed. A
+  conservative recovered legacy lease carrying an assigned root id clears only on exact
+  path-key/generation/verified-stop match, preserving unrelated generations and barrier entries
+  and waking queued successors without a restart. Argos never resets, cleans, stashes, commits or discards checkout edits automatically.
+  Rollback revokes `workers.write` to `read-only` first, confirms queued writers cannot launch,
+  drains/reconciles existing owners, inspects/acknowledges verified holds, and never downgrades a
+  daemon while unresolved live/incompatible writer records remain; private history and checkout
+  edits are preserved. Ownership covers one attempt including cleanup, not a phase lease; other
+  runs may intervene, and external terminals, other homes, shared Git refs and detached child
+  processes are outside this guarantee. Legacy live owners without snapshots raise a home-wide
+  writer activation barrier until drained/reconciled and their identity is never inferred from the
+  current project path.
 
 ## 3. Isolation, defensive validation and bounds
 
@@ -142,15 +198,18 @@ every matching file, metadata and socket untouched.
 
 **Safe explicit offline deletion of a stopped, verified v2 home.**
 
-1. **Reconcile unresolved remote workers first, while an owner can answer.** Read
-   `argos status <runId> --json` for every run and enumerate `unresolvedWorkers`. `status` (like
+1. **Reconcile unresolved remote workers and checkout holds first, while an owner can answer.** Read
+   `argos status <runId> --json` for every run and enumerate `unresolvedWorkers` and held checkout
+   requests (mode/reason/blocking run and attempt/generation/opaque checkout ref). `status` (like
    `run`, `ls`, `wait`, `watch`, `cancel`, `resume`, `gates`, `decide` and `daemon start`) may
    auto-start an owner, so this step must happen **before** the final stop; if the owner is
    already stopped, explicitly start one only for this reconciliation and then include it in the
    final stop below. A crossing/uncertain launch may still have a live `hc` terminal on the host;
    use the operator's `hc` tooling (matching the recorded bounded name and labels `argos/v2/*`) to
-   inspect, answer/kill and remove only owned terminals. Deletion of the v2 home cannot stop or
-   roll back an external worker, and Argos never claims that it did.
+   inspect, answer/kill and remove only owned terminals. For a verified held writer, inspect the
+   actual checkout and use `argos checkout acknowledge` only when termination is verified; never
+   reset/clean/stash/commit or discard edits to shorten the procedure. Deletion of the v2 home
+   cannot stop or roll back an external worker, and Argos never claims that it did.
 2. **Verify the exact v2 home.** Resolve the path (`realpath`) and confirm it is the intended
    private `0700` v2 home matching `ARGOS_V2_HOME`/`~/.argos/v2`, not `$ARGOS_HOME`, not an
    ancestor of v1, and that `argos-v2-identity.json` matches that directory incarnation. Check
@@ -249,9 +308,12 @@ packages/core/test/e2e/v2/recovery.test.ts`; plus existing v2 suites (`policy`, 
   asset and builds it with the host C compiler at runtime (unprivileged temp path, unlinked after
   load); missing assets/primitives/accounting fail closed. A native escape inside the confined
   helper would still face file/network/subprocess denial but not clock/entropy syscall denial.
-- **`hc` workers have operator authority.** `read-only` is trusted-worker intent; `hc` has no
-  enforced read-only sandbox and no worktree isolation. Only run trusted programs/playbooks on
-  hosts where that authority is acceptable.
+- **`hc` workers have operator authority.** `read-only` and candidate `shared-checkout` are
+  trusted-worker intent; `hc` has no enforced read-only sandbox and no worktree isolation
+  (`enforcesReadOnly: false`, `enforcesWorktreeIsolation: false`; `isolated-worktree` refused).
+  Readers, tests, generators and formatters are not confined either. The shared grant applies to
+  all authorized roles/roots in the home; successful edit does not prove any enforcement property.
+  Only run trusted programs/templates on hosts where that authority is acceptable.
 - **No exactly-once remote execution.** Adoption is label-verified unique; ambiguous/unreadable
   scans suspend `launch_uncertain` and record unresolved workers. Cleanup is best effort after
   durable settlement; unresolved remote terminals must be reconciled by the operator.

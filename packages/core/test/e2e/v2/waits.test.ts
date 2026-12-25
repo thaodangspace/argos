@@ -1108,6 +1108,10 @@ describe("v2 Phase 13 E2E waits", () => {
         const gates = await gateList(fixture);
         return gates.length === 1 && gates[0]?.question === "First right";
       }, "left continuation settled while sibling gate remains");
+      await waitUntil(
+        async () => (await statusOf(fixture, admitted.runId)).status === "waiting",
+        "waiting status with sibling gate remaining",
+      );
       expect((await statusOf(fixture, admitted.runId)).status).toBe("waiting");
       await cliJson<Record<string, unknown>>(fixture, [
         "decide",

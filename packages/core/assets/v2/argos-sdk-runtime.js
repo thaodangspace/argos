@@ -569,7 +569,19 @@
       if (typeof role !== "string" || role.length === 0) throw new Error("role must be a non-empty string");
       if (typeof prompt !== "string") throw new Error("prompt must be a string");
       var schema = schemaDescriptorOf(ownData(options, "output"));
-      return { args: { role: role, prompt: prompt }, schema: schema };
+      var args = { role: role, prompt: prompt };
+      if (Object.prototype.hasOwnProperty.call(options, "write")) {
+        var descriptor = Object.getOwnPropertyDescriptor(options, "write");
+        if (descriptor === undefined || !("value" in descriptor)) {
+          throw new Error("write must be an own data property");
+        }
+        var write = descriptor.value;
+        if (write !== "read-only" && write !== "shared-checkout" && write !== "isolated-worktree") {
+          throw new Error("write must be read-only, shared-checkout or isolated-worktree");
+        }
+        if (write !== "read-only") args.write = write;
+      }
+      return { args: args, schema: schema };
     }
 
     function agent(options) {

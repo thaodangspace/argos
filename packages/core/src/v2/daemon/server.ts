@@ -407,7 +407,8 @@ export async function listenDaemonServer(options: DaemonServerOptions): Promise<
             break;
           }
           case "gate.list":
-          case "gate.decide": {
+          case "gate.decide":
+          case "checkout.acknowledge": {
             result = await handleDecisionsRpc(request.method, request.params, host as V2DaemonHost & import("../rpc/decisions.js").V2GateRpcHost);
             break;
           }

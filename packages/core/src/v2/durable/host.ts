@@ -33,6 +33,8 @@ import {
   GATE_CHOICE_LIMIT,
   GATE_ID_LIMIT,
   TERMINAL_FAILURE_RESERVE_BYTES,
+  agentWriteModeOfArgs,
+  isAgentWriteMode,
   operationKey,
   schemaDigest,
   validateEventSequence,
@@ -67,10 +69,10 @@ import {
 import {
   authorizeFrozenProject,
   createPolicySnapshot,
-  intersectWorkerWriteMode,
   loadV2Policy,
   requireFrozenRoleGrant,
   requireRoleGrant,
+  resolveCallWorkerWriteMode,
   type PolicyExecutorId,
   type PolicySnapshotValue,
   type RoleGrantValue,
@@ -83,13 +85,14 @@ import {
   isRecoverableOperationFailure,
   isWorkerAttemptAdapter,
   isWorkerExecutePort,
+  type WorkerAdapterPort,
   type WorkerAttemptAdapter,
   type WorkerAttemptIdentity,
   type WorkerLaunchRequest,
   type WorkerLaunchResult,
   type WorkerPortRegistry,
 } from "../adapters/port.js";
-import { decideSharedWorkerAccess } from "../adapters/access.js";
+import { resolveWorkerAccess } from "../adapters/access.js";
 import {
   assertWorkerAdapterCapabilities,
   deriveWorkerLabels,
@@ -105,12 +108,48 @@ import {
   type WorkerAttemptEnvironment,
   type WorkerLaunchRecheck,
 } from "./worker.js";
-import { workerAttemptRequestFromHistory } from "./attempts.js";
+import {
+  attemptStopVerified,
+  findWorkerAttempt,
+  markCheckoutHoldAcknowledged,
+  recordWorkerAttemptIntent,
+  workerAttemptRequestFromHistory,
+} from "./attempts.js";
 import { reconcileCancelledRun, RunLaunchFence } from "./cancel.js";
 import {
+  admitCheckoutRequest,
+  capacityWriterBarrierActive,
+  checkoutLeaseMatchesAttempt,
+  enqueueCheckoutRequest,
+  reconcileHomeCheckoutQueue,
+  releaseAttemptCheckout,
   releaseTerminalActiveWorkers,
   setHomeCapacityState,
+  updateCheckoutLeaseTerminal,
+  type ReconcileQueueHistory,
 } from "./parallel.js";
+import {
+  checkoutIdentityError,
+  checkoutMatchesProjectRoot,
+  checkoutPublicRef,
+  checkoutScopesConflict,
+  legacyAttemptPossiblyLive,
+  mapLegacyCheckoutOwner,
+  requestCheckoutIdentity,
+  requireCheckoutIdentity,
+  sameCheckoutIdentity,
+  copyCheckoutIdentity,
+  type CheckoutAcknowledgementRecord,
+  type CheckoutIdentitySnapshot,
+  type CheckoutResolver,
+  type RunCheckoutBlockerDiagnostic,
+  type RunCheckoutRequestDiagnostic,
+  type V2RunCheckoutDiagnostic,
+} from "./checkout.js";
+import {
+  resolveCheckoutIdentity,
+  type CheckoutResolution,
+} from "../platform/checkout.js";
 import {
   checkSchemaValue,
   copyHistoryDocument,
@@ -173,6 +212,7 @@ import {
 } from "./artifacts.js";
 import {
   ArtifactDocumentFamily,
+  CapacityDoc,
   EventsDocumentFamily,
   GateDocumentFamily,
   GateReceiptDocumentFamily,
@@ -196,7 +236,10 @@ import {
   type GateReceiptDocumentValue,
   type ReceiptDocumentValue,
   type RunDocumentValue,
+  type CapacityDocumentValue,
+  type V2CheckoutLease,
   type V2HistoryDocumentValue,
+  type V2HistoryEntryValue,
 } from "./documents.js";
 import {
   assertReceiptPayload,
@@ -250,6 +293,11 @@ export interface V2HostOptions {
   readonly onWorkChanged?: () => void;
   /** Poll interval for Phase 10 worker status checks; default `WORKER_POLL_MS_DEFAULT`. */
   readonly workerPollMs?: number;
+  /**
+   * Internal test-only seam for deterministic in-process checkout resolution. The production
+   * daemon never sets this; it uses the trusted platform Git/worktree resolver.
+   */
+  readonly checkoutResolver?: CheckoutResolver;
 }
 
 export interface AdmissionTaskCount {
@@ -399,6 +447,208 @@ function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean
 /** SDK operations supported by the Phase 13 workflow evaluator. */
 const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "parallel", "gate", "sleep"] as const;
 
+function checkoutLeaseScope(lease: Pick<V2CheckoutLease, "checkoutKey" | "checkoutRootId">): {
+  readonly checkoutKey: string;
+  readonly checkoutRootId?: string;
+} {
+  return {
+    checkoutKey: lease.checkoutKey,
+    ...(lease.checkoutRootId === undefined ? {} : { checkoutRootId: lease.checkoutRootId }),
+  };
+}
+
+function checkoutBlockerFromLease(
+  lease: V2CheckoutLease,
+  homeIdentity: string,
+): RunCheckoutBlockerDiagnostic {
+  return {
+    runId: lease.runId,
+    attemptId: lease.launchId,
+    attemptNumber: lease.attempt,
+    generation: lease.generation,
+    checkout: checkoutPublicRef(homeIdentity, lease.checkoutKey, lease.checkoutRootId),
+  };
+}
+
+/**
+ * Build the bounded public checkout diagnostics for one run inside the status snapshot
+ * transaction: waiting queue entries (with an assigned blocker when one exists) and inspection
+ * holds (including durable holds retained across restart). Paths never leave this function.
+ */
+function buildRunCheckoutDiagnostic(
+  homeIdentity: string,
+  runId: string,
+  history: V2HistoryDocumentValue | undefined,
+  capacity: Partial<CapacityDocumentValue> | undefined,
+  runCheckoutKey: string | undefined,
+): V2RunCheckoutDiagnostic {
+  if (history === undefined) {
+    return { enforcesReadOnly: false, enforcesWorktreeIsolation: false, requests: [] };
+  }
+  const queue = Array.isArray(capacity?.queue) ? capacity.queue : [];
+  const leases = capacity?.checkoutLeases ?? {};
+  const exclusive = capacity?.exclusiveCheckouts ?? {};
+  const requests: RunCheckoutRequestDiagnostic[] = [];
+
+  for (const attempt of history.workerAttempts) {
+    if (attempt.inspectionHold !== true) continue;
+    const key = attempt.checkout?.key ?? runCheckoutKey;
+    if (key === undefined) continue;
+    const lease = leases[attempt.launchId];
+    const generation = attempt.generation ?? lease?.generation;
+    const mode = isAgentWriteMode(attempt.workerWriteMode) ? attempt.workerWriteMode : "read-only";
+    requests.push({
+      operationKey: attempt.operationKey,
+      branchPath: attempt.branchPath,
+      ordinal: attempt.ordinal,
+      attempt: attempt.attempt,
+      mode,
+      state: "held",
+      reason: "inspection_hold",
+      exclusive: attempt.exclusiveCheckout,
+      checkout: checkoutPublicRef(homeIdentity, key, attempt.checkout?.rootId),
+      attemptId: attempt.launchId,
+      ...(generation === undefined || generation < 1 ? {} : { generation }),
+      blockingRunId: runId,
+      blockingAttemptId: attempt.launchId,
+      ...(generation === undefined || generation < 1 ? {} : { blockingGeneration: generation }),
+    });
+  }
+
+  for (const entry of history.entries) {
+    if (entry.kind !== "agent" || entry.status !== "pending" || entry.workerReserved !== false) {
+      continue;
+    }
+    const queued = queue.find(
+      (candidate) =>
+        candidate.runId === runId &&
+        candidate.operationKey === entry.key &&
+        candidate.branchPath === entry.branchPath &&
+        candidate.ordinal === entry.ordinal &&
+        candidate.attempt === entry.attempt,
+    );
+    if (queued === undefined) continue;
+    const key = queued.checkoutKey;
+    const scope = {
+      checkoutKey: key,
+      ...(queued.checkoutRootId === undefined ? {} : { checkoutRootId: queued.checkoutRootId }),
+    };
+    const checkout = checkoutPublicRef(homeIdentity, key, queued.checkoutRootId);
+    const queueScope = (candidate: (typeof queue)[number]) => ({
+      checkoutKey: candidate.checkoutKey,
+      ...(candidate.checkoutRootId === undefined
+        ? {}
+        : { checkoutRootId: candidate.checkoutRootId }),
+    });
+    const conflictingLeases = Object.values(leases).filter((lease) =>
+      checkoutScopesConflict(checkoutLeaseScope(lease), scope),
+    );
+    const earlierAny = queue.some(
+      (candidate) =>
+        candidate.ticket < queued.ticket &&
+        checkoutScopesConflict(queueScope(candidate), scope),
+    );
+    const earlierExclusive = queue.some(
+      (candidate) =>
+        candidate.ticket < queued.ticket &&
+        candidate.exclusive &&
+        checkoutScopesConflict(queueScope(candidate), scope),
+    );
+    const holderLease = conflictingLeases.find((lease) => lease.exclusive);
+    let holderLaunch = holderLease?.launchId;
+    if (holderLaunch === undefined) {
+      for (const [exclusiveKey, exclusiveLaunch] of Object.entries(exclusive)) {
+        if (exclusiveLaunch === undefined) continue;
+        const mapped = leases[exclusiveLaunch];
+        if (mapped !== undefined) {
+          if (checkoutScopesConflict(checkoutLeaseScope(mapped), scope)) {
+            holderLaunch = exclusiveLaunch;
+            break;
+          }
+        } else if (exclusiveKey === key) {
+          holderLaunch = exclusiveLaunch;
+          break;
+        }
+      }
+    }
+    const activeReaders = conflictingLeases.length;
+    let reason: "queue" | "capacity";
+    let blocker: RunCheckoutBlockerDiagnostic | undefined;
+    if (queued.exclusive) {
+      if (earlierAny || activeReaders > 0 || holderLaunch !== undefined) {
+        reason = "queue";
+        if (holderLease !== undefined) {
+          blocker = checkoutBlockerFromLease(holderLease, homeIdentity);
+        }
+        if (blocker === undefined && holderLaunch !== undefined) {
+          const mapped = leases[holderLaunch];
+          if (mapped !== undefined) blocker = checkoutBlockerFromLease(mapped, homeIdentity);
+        }
+        if (blocker === undefined && earlierAny) {
+          const earlier = queue
+            .filter(
+              (candidate) =>
+                candidate.ticket < queued.ticket &&
+                checkoutScopesConflict(queueScope(candidate), scope),
+            )
+            .sort((left, right) => left.ticket - right.ticket)[0];
+          if (earlier !== undefined) blocker = { runId: earlier.runId, checkout };
+        }
+        if (blocker === undefined && activeReaders > 0) {
+          const active = conflictingLeases
+            .slice()
+            .sort(
+              (left, right) =>
+                left.generation - right.generation || left.launchId.localeCompare(right.launchId),
+            )[0];
+          if (active !== undefined) blocker = checkoutBlockerFromLease(active, homeIdentity);
+        }
+      } else {
+        reason = "capacity";
+      }
+    } else if (earlierExclusive || holderLaunch !== undefined) {
+      reason = "queue";
+      if (holderLease !== undefined) {
+        blocker = checkoutBlockerFromLease(holderLease, homeIdentity);
+      }
+      if (blocker === undefined && holderLaunch !== undefined) {
+        const mapped = leases[holderLaunch];
+        if (mapped !== undefined) blocker = checkoutBlockerFromLease(mapped, homeIdentity);
+      }
+      if (blocker === undefined && earlierExclusive) {
+        const earlier = queue
+          .filter(
+            (candidate) =>
+              candidate.ticket < queued.ticket &&
+              candidate.exclusive &&
+              checkoutScopesConflict(queueScope(candidate), scope),
+          )
+          .sort((left, right) => left.ticket - right.ticket)[0];
+        if (earlier !== undefined) blocker = { runId: earlier.runId, checkout };
+      }
+    } else {
+      reason = "capacity";
+    }
+    requests.push({
+      operationKey: entry.key,
+      branchPath: entry.branchPath,
+      ordinal: entry.ordinal,
+      attempt: entry.attempt,
+      mode: queued.mode,
+      state: "waiting",
+      reason,
+      exclusive: queued.exclusive,
+      checkout,
+      ...(blocker?.runId === undefined ? {} : { blockingRunId: blocker.runId }),
+      ...(blocker?.attemptId === undefined ? {} : { blockingAttemptId: blocker.attemptId }),
+      ...(blocker?.generation === undefined
+        ? {}
+        : { blockingGeneration: blocker.generation }),
+    });
+  }
+  return { enforcesReadOnly: false, enforcesWorktreeIsolation: false, requests };
+}
+
 // ------------------------------------------------------------------ host
 
 export class V2Host {
@@ -420,6 +670,8 @@ export class V2Host {
   readonly #fence = new RunLaunchFence();
   readonly #inflightLaunches = new Map<string, Map<string, Promise<WorkerLaunchResult>>>();
   readonly #workerPollMs: number;
+  readonly #checkoutResolver: CheckoutResolver;
+  #writerBarrierActive = false;
   #workChangedListener: (() => void) | undefined;
   readonly #workSubscribers = new Set<() => void>();
   #closed = false;
@@ -442,6 +694,7 @@ export class V2Host {
     engineVersions: ArtifactVersions;
     onWorkChanged?: () => void;
     workerPollMs?: number;
+    checkoutResolver: CheckoutResolver;
   }) {
     this.#harness = init.harness;
     this.#context = init.context;
@@ -460,6 +713,7 @@ export class V2Host {
     this.#engineVersions = init.engineVersions;
     this.#workChangedListener = init.onWorkChanged;
     this.#workerPollMs = init.workerPollMs ?? WORKER_POLL_MS_DEFAULT;
+    this.#checkoutResolver = init.checkoutResolver;
   }
 
   static async open(options: V2HostOptions): Promise<V2Host> {
@@ -544,6 +798,8 @@ export class V2Host {
         notifyWorkChanged: () => {
           hostRef?.notifyWorkChanged();
         },
+        checkoutRef: (checkoutKey, checkoutRootId) =>
+          checkoutPublicRef(home.identity, checkoutKey, checkoutRootId),
       };
       const operationTask = createWorkflowOperationTaskDefinition(services);
       workflowRootTask = createWorkflowRootTaskDefinition(services, operationTask);
@@ -605,12 +861,16 @@ export class V2Host {
       engineVersions,
       ...(options.onWorkChanged === undefined ? {} : { onWorkChanged: options.onWorkChanged }),
       ...(options.workerPollMs === undefined ? {} : { workerPollMs: options.workerPollMs }),
+      checkoutResolver:
+        options.checkoutResolver ??
+        ((projectRoot: string) => resolveCheckoutIdentity(projectRoot)),
     });
     hostRef = host;
     if (workflowMode) {
       try {
         await host.#ensureHomeCapacity();
         await host.#reconcileRecoveredAttempts();
+        await host.#refreshWriterBarrier();
       } catch (error) {
         try {
           await host.close();
@@ -638,12 +898,70 @@ export class V2Host {
     }
   }
 
+  #checkoutForProject(
+    projectRoot: string,
+  ): { readonly ok: true; readonly identity: CheckoutIdentitySnapshot } | Extract<CheckoutResolution, { readonly ok: false }> {
+    let resolution: CheckoutResolution;
+    try {
+      resolution = this.#checkoutResolver(projectRoot);
+    } catch {
+      resolution = {
+        ok: false,
+        code: "ambiguous_lookup",
+        message: "the checkout identity could not be determined unambiguously",
+      };
+    }
+    if (!resolution.ok) return resolution;
+    const issue = checkoutIdentityError(resolution.identity, "resolved checkout identity");
+    if (issue !== null) {
+      return {
+        ok: false,
+        code: "ambiguous_lookup",
+        message: "the resolved checkout identity is invalid",
+      };
+    }
+    if (!checkoutMatchesProjectRoot(resolution.identity, projectRoot)) {
+      return {
+        ok: false,
+        code: "ambiguous_lookup",
+        message: "the resolved checkout identity does not match the project",
+      };
+    }
+    return { ok: true, identity: copyCheckoutIdentity(resolution.identity) };
+  }
+
+  #requireAdmissionCheckout(projectRoot: string): CheckoutIdentitySnapshot {
+    const checked = this.#checkoutForProject(projectRoot);
+    if (!checked.ok) {
+      throw new ArgosV2Error(
+        "project_not_allowed",
+        `the project checkout identity could not be verified (${checked.code})`,
+      );
+    }
+    return checked.identity;
+  }
+
+  async #homeWriterBarrier(): Promise<boolean> {
+    const doc = await this.#harness.snapshot(CapacityDoc, this.#context);
+    if (doc === undefined) return false;
+    return capacityWriterBarrierActive(doc);
+  }
+
+  async #refreshWriterBarrier(): Promise<void> {
+    this.#writerBarrierActive = await this.#homeWriterBarrier();
+  }
+
   /**
    * Rebuild the shared home worker/checkout capacity from the authoritative per-run histories in
    * one serialized transaction. Every indexed history must be readable and valid (fail closed,
-   * never silently dropping a live reservation), and the rebuild cannot race a dispatch commit.
+   * never silently dropping a live reservation). Legacy live owners without a versioned checkout
+   * snapshot keep their old path key with no inferred root identity and raise a home-wide writer
+   * barrier until every owning attempt verifiably drains/reconciles; the current project path is
+   * never used to infer historical identity. Contradictory verified owners fail startup closed,
+   * while multiple legacy owners on distinct old paths may coexist under the shared barrier.
    */
   async #ensureHomeCapacity(): Promise<void> {
+    let nextBarrierActive = false;
     try {
       await this.#harness.commit(async (tx: Tx) => {
         const index = (await tx.doc(RunsIndexDoc)) as unknown as { readonly ids: unknown[] };
@@ -651,6 +969,101 @@ export class V2Host {
         let active = 0;
         const checkoutWorkers: Record<string, number> = {};
         const exclusiveCheckouts: Record<string, string> = {};
+        const checkoutOwners: Record<string, string> = {};
+        const checkoutLeases: Record<string, V2CheckoutLease> = {};
+        const queueHistories = new Map<string, ReconcileQueueHistory>();
+        const barrierLaunches = new Set<string>();
+        const ownerScopes = new Map<string, { readonly checkoutKey: string; readonly checkoutRootId?: string; readonly exclusive: boolean; readonly legacyUnmappable: boolean }>();
+        const addOwner = (
+          key: string,
+          rootId: string | undefined,
+          launchId: string,
+          exclusive: boolean,
+          legacyUnmappable = false,
+        ): void => {
+          if (Object.prototype.hasOwnProperty.call(checkoutOwners, launchId)) {
+            throw new ArgosV2Error(
+              "invalid_run_state",
+              "home capacity rebuild found a duplicate checkout owner",
+            );
+          }
+          const scope = {
+            checkoutKey: key,
+            ...(rootId === undefined ? {} : { checkoutRootId: rootId }),
+          };
+          for (const existing of ownerScopes.values()) {
+            if (
+              checkoutScopesConflict(
+                {
+                  checkoutKey: existing.checkoutKey,
+                  ...(existing.checkoutRootId === undefined
+                    ? {}
+                    : { checkoutRootId: existing.checkoutRootId }),
+                },
+                scope,
+              )
+            ) {
+              const bothLegacyDistinct =
+                existing.legacyUnmappable &&
+                legacyUnmappable &&
+                existing.checkoutKey !== key;
+              if ((existing.exclusive || exclusive) && !bothLegacyDistinct) {
+                throw new ArgosV2Error(
+                  "invalid_run_state",
+                  existing.exclusive
+                    ? "home capacity rebuild found conflicting exclusive checkout holders"
+                    : "home capacity rebuild found an exclusive checkout holder with active readers",
+                );
+              }
+            }
+          }
+          if (exclusive && exclusiveCheckouts[key] !== undefined) {
+            throw new ArgosV2Error(
+              "invalid_run_state",
+              "home capacity rebuild found conflicting exclusive checkout holders",
+            );
+          }
+          const workers = checkoutWorkers[key] ?? 0;
+          if (exclusive) exclusiveCheckouts[key] = launchId;
+          checkoutWorkers[key] = workers + 1;
+          checkoutOwners[launchId] = key;
+          ownerScopes.set(launchId, { ...scope, exclusive, legacyUnmappable });
+        };
+        const addLeaseOwner = (
+          key: string,
+          rootId: string | undefined,
+          history: V2HistoryDocumentValue,
+          attempt: import("./documents.js").V2WorkerAttemptState,
+          legacyUnmappable = false,
+        ): void => {
+          addOwner(key, rootId, attempt.launchId, attempt.exclusiveCheckout, legacyUnmappable);
+          const mode = isAgentWriteMode(attempt.workerWriteMode) ? attempt.workerWriteMode : "read-only";
+          checkoutLeases[attempt.launchId] = {
+            checkoutKey: key,
+            ...(rootId === undefined ? {} : { checkoutRootId: rootId }),
+            runId: history.runId,
+            operationKey: attempt.operationKey,
+            branchPath: attempt.branchPath,
+            ordinal: attempt.ordinal,
+            attempt: attempt.attempt,
+            launchId: attempt.launchId,
+            generation: attempt.generation !== undefined && attempt.generation >= 1 ? attempt.generation : 0,
+            mode,
+            exclusive: attempt.exclusiveCheckout,
+            route: attempt.routingDigest,
+            name: attempt.name,
+            labels: { ...attempt.labels },
+            terminal:
+              attempt.handle === null
+                ? null
+                : {
+                    address: attempt.handle.address,
+                    name: attempt.handle.name,
+                    target: attempt.handle.target,
+                    projectRoot: attempt.handle.projectRoot,
+                  },
+          };
+        };
         for (const runId of ids) {
           const raw = await tx.doc(HistoryDocumentFamily, runId, emptyHistoryDocSeed(runId));
           let history;
@@ -663,29 +1076,63 @@ export class V2Host {
               { cause: error },
             );
           }
+          const runRaw = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
+          const runCheckout =
+            runRaw.checkout === undefined
+              ? undefined
+              : requireCheckoutIdentity(runRaw.checkout, "run checkout identity");
+          queueHistories.set(runId, {
+            history,
+            checkoutKey: runCheckout?.key ?? runRaw.projectRoot,
+            ...(runCheckout === undefined ? {} : { checkoutRootId: runCheckout.rootId }),
+          });
           active += history.reservations.activeWorkers;
           for (const attempt of history.workerAttempts) {
-            if (!attempt.checkoutHeld) continue;
-            const root = attempt.projectRoot;
-            checkoutWorkers[root] = (checkoutWorkers[root] ?? 0) + 1;
-            if (attempt.exclusiveCheckout) {
-              const holder = exclusiveCheckouts[root];
-              if (holder !== undefined && holder !== attempt.launchId) {
-                throw new ArgosV2Error(
-                  "invalid_run_state",
-                  "home capacity rebuild found two conflicting exclusive checkout holders",
-                );
-              }
-              exclusiveCheckouts[root] = attempt.launchId;
+            if (
+              attempt.checkoutHeld &&
+              (attempt.cleanup === "done" || attempt.phase === "abandoned") &&
+              attempt.inspectionHold !== true
+            ) {
+              throw new ArgosV2Error(
+                "invalid_run_state",
+                "home capacity rebuild found a stopped attempt still claiming its checkout",
+              );
             }
+            if (attempt.checkout !== undefined) {
+              if (!attempt.checkoutHeld) continue;
+              addLeaseOwner(attempt.checkout.key, attempt.checkout.rootId, history, attempt);
+              continue;
+            }
+            if (!legacyAttemptPossiblyLive(attempt)) continue;
+            if (!attempt.checkoutHeld) {
+              barrierLaunches.add(attempt.launchId);
+              continue;
+            }
+            const mapping = mapLegacyCheckoutOwner(attempt);
+            barrierLaunches.add(attempt.launchId);
+            addLeaseOwner(mapping.fallbackKey, undefined, history, attempt, true);
           }
         }
+        const writerBarrier =
+          barrierLaunches.size === 0
+            ? null
+            : {
+                version: 1 as const,
+                launches: [...barrierLaunches].sort(),
+                reason: "unverified legacy checkout owners remain",
+              };
         await setHomeCapacityState(tx, {
           activeWorkers: active,
           checkoutWorkers,
           exclusiveCheckouts,
+          checkoutOwners,
+          checkoutLeases,
+          writerBarrier,
         });
+        await reconcileHomeCheckoutQueue(tx, queueHistories, this.#clock.now());
+        nextBarrierActive = writerBarrier !== null;
       }, this.#context);
+      this.#writerBarrierActive = nextBarrierActive;
     } catch (error) {
       if (error instanceof ArgosV2Error) throw error;
       throw new ArgosV2Error("invalid_run_state", "home capacity rebuild failed", { cause: error });
@@ -883,6 +1330,7 @@ export class V2Host {
     const homeIdentity = this.#home.identity;
     const initialPolicy: V2PolicyValue = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
     const initialProject = authorizeAdmissionProject(initialPolicy, request.cwd);
+    const initialCheckout = this.#requireAdmissionCheckout(initialProject.projectRoot);
     const prepared = prepareAdmissionRequest({
       request,
       project: initialProject,
@@ -926,6 +1374,13 @@ export class V2Host {
           throw new ArgosV2Error(
             "project_not_allowed",
             "the canonical project identity changed during admission",
+          );
+        }
+        const currentCheckout = this.#requireAdmissionCheckout(currentProject.projectRoot);
+        if (!sameCheckoutIdentity(currentCheckout, initialCheckout)) {
+          throw new ArgosV2Error(
+            "project_not_allowed",
+            "the checkout identity changed during admission",
           );
         }
 
@@ -1017,6 +1472,7 @@ export class V2Host {
         runDoc.homeIdentity = homeIdentity;
         runDoc.projectRoot = currentProject.projectRoot;
         runDoc.projectMatchedRoot = currentProject.matchedRoot;
+        runDoc.checkout = copyCheckoutIdentity(currentCheckout);
         runDoc.input = currentInput as unknown as RunDocumentValue["input"];
         runDoc.submittedOptions = prepared.submittedOptions as unknown as RunDocumentValue["submittedOptions"];
         runDoc.policy = policySnapshot;
@@ -1112,6 +1568,17 @@ export class V2Host {
     const frozenLimits = validatePolicyLimits(snapshot.limits);
     const policy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
     const project = authorizeFrozenProject(policy, run.projectRoot);
+    const storedCheckout = run.checkout === undefined ? undefined : requireCheckoutIdentity(run.checkout, "run checkout identity");
+    const currentCheckout = this.#checkoutForProject(project.projectRoot);
+    if (!currentCheckout.ok) {
+      throw new ArgosV2Error(
+        "project_not_allowed",
+        `the project checkout identity could not be verified (${currentCheckout.code})`,
+      );
+    }
+    if (storedCheckout !== undefined && !sameCheckoutIdentity(storedCheckout, currentCheckout.identity)) {
+      throw new ArgosV2Error("project_not_allowed", "the checkout identity changed");
+    }
     const currentGrant = requireRoleGrant(policy, role, { allowedExecutors: this.#policyExecutors });
     if (currentGrant.executor !== frozenGrant.executor || currentGrant.target !== frozenGrant.target) {
       throw new ArgosV2Error(
@@ -1122,15 +1589,30 @@ export class V2Host {
     if (snapshot.workers?.trust !== "trusted") {
       throw new ArgosV2Error("policy_denied", "the frozen worker trust mode is invalid");
     }
-    const workerWriteMode = intersectWorkerWriteMode(snapshot.workers.write, policy.workers.write);
+    const effectiveLimits = tightenLimits(frozenLimits, policy.limits);
+    const port = resolveWorkerAdapter(this.#adapters, frozenGrant.executor);
+    const access = resolveWorkerAccess({
+      callWriteMode: "read-only",
+      frozenWorkerWriteGrant: snapshot.workers?.write,
+      currentWorkerWriteGrant: policy.workers.write,
+      ...(port !== undefined && isWorkerAttemptAdapter(port)
+        ? { capabilities: port.capabilities }
+        : {}),
+      branchConcurrent: false,
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+    });
+    if (!access.ok) {
+      throw new ArgosV2Error(access.code, access.message);
+    }
     return Object.freeze({
       runId,
       role,
       projectRoot: project.projectRoot,
       matchedRoot: project.matchedRoot,
       grant: frozenGrant,
-      workerWriteMode,
-      limits: tightenLimits(frozenLimits, policy.limits),
+      workerWriteMode: access.workerWriteMode,
+      limits: effectiveLimits,
     });
   }
 
@@ -1172,6 +1654,7 @@ export class V2Host {
     this.#assertOpen();
     await this.#ensureHomeCapacity();
     await this.#reconcileRecoveredAttempts();
+    await this.#refreshWriterBarrier();
     this.#harness.resume();
     this.notifyWorkChanged();
   }
@@ -1206,6 +1689,26 @@ export class V2Host {
           code: "version_incompatible",
         },
       };
+    }
+    let runCheckout: CheckoutIdentitySnapshot | undefined;
+    if (run.checkout !== undefined) {
+      try {
+        runCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
+      } catch {
+        return {
+          ok: false,
+          fatal: { code: "invalid_run_state", message: "the stored run checkout identity is invalid" },
+        };
+      }
+      if (!checkoutMatchesProjectRoot(runCheckout, run.projectRoot)) {
+        return {
+          ok: false,
+          fatal: {
+            code: "invalid_run_state",
+            message: "the stored run checkout identity does not match the project root",
+          },
+        };
+      }
     }
     const snapshot = run.policy as PolicySnapshotValue;
     let frozenLimits: V2PolicyLimits;
@@ -1254,47 +1757,101 @@ export class V2Host {
         suspend: { reason: "policy_invalid: the current operator policy is invalid", code: "policy_invalid" },
       };
     }
-    let workerWriteMode: WorkerWriteMode;
-    try {
-      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
-    } catch {
-      return {
-        ok: false,
-        suspend: { reason: "policy_denied: worker write mode is invalid", code: "policy_denied" },
-      };
-    }
+    const frozenWorkerWriteGrant = snapshot.workers?.write;
+    const currentWorkerWriteGrant = currentPolicy.workers.write;
     const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
-    const accessFor = (
+    const resolveAccessFor = (
+      callWriteMode: unknown,
       executor: string,
       branchConcurrent: boolean,
-    ): ReturnType<typeof decideSharedWorkerAccess> => {
+    ) => {
       const port = resolveWorkerAdapter(this.#adapters, executor);
       const capabilities =
         port !== undefined && isWorkerAttemptAdapter(port) ? port.capabilities : undefined;
-      return decideSharedWorkerAccess({
-        workerWriteMode,
+      return resolveWorkerAccess({
+        callWriteMode,
+        frozenWorkerWriteGrant,
+        currentWorkerWriteGrant,
         ...(capabilities === undefined ? {} : { capabilities }),
         branchConcurrent,
         verifiedCheckout: false,
         maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
       });
     };
-    let sharedCap = effectiveLimits.maxConcurrentWorkersPerRun;
-    let anyExclusive = false;
-    for (const entry of history.entries) {
-      if (entry.status !== "pending" || entry.kind !== "agent" || entry.executor === null) continue;
-      const entryAccess = accessFor(entry.executor, entry.branchPath !== "");
-      if (!entryAccess.ok) {
+    const accessRefusal = (
+      decision: Extract<ReturnType<typeof resolveAccessFor>, { readonly ok: false }>,
+      frozenIsFatal: boolean,
+    ): V2DispatchCheckResult => {
+      const message = decision.message.replaceAll("\0", " ").slice(0, 500) || decision.code;
+      if (
+        decision.code === "invalid_command" ||
+        (decision.code === "policy_denied" &&
+          decision.stage === "policy" &&
+          decision.deniedBy === "frozen" &&
+          frozenIsFatal)
+      ) {
+        return { ok: false, fatal: { code: decision.code, message } };
+      }
+      return {
+        ok: false,
+        suspend: { reason: `${decision.code}: ${message}`, code: decision.code },
+      };
+    };
+    const writerRefusal = (mode: string): V2DispatchCheckResult | null => {
+      if (mode === "read-only") return null;
+      if (runCheckout !== undefined && runCheckout.kind !== "git-worktree") {
         return {
           ok: false,
           suspend: {
-            reason: `${entryAccess.code}: ${entryAccess.message}`,
-            code: entryAccess.code,
+            reason: "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+            code: "write_mode_unsupported",
           },
         };
       }
-      sharedCap = Math.min(sharedCap, entryAccess.maxConcurrentWorkers);
-      if (entryAccess.mode !== "enforced-read-only" || entry.exclusiveCheckout) anyExclusive = true;
+      if (this.#writerBarrierActive) {
+        return {
+          ok: false,
+          suspend: {
+            reason:
+              "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+            code: "write_mode_unsupported",
+          },
+        };
+      }
+      return null;
+    };
+    for (const entry of history.entries) {
+      if (entry.status !== "pending" || entry.kind !== "agent" || entry.executor === null) continue;
+      let entryCallMode: unknown;
+      try {
+        entryCallMode = agentWriteModeOfArgs(entry.args);
+      } catch {
+        return {
+          ok: false,
+          suspend: {
+            reason: "invalid_run_state: pending agent intent is invalid",
+            code: "invalid_run_state",
+          },
+        };
+      }
+      const entryAccess = resolveAccessFor(entryCallMode, entry.executor, entry.branchPath !== "");
+      if (!entryAccess.ok) {
+        return accessRefusal(entryAccess, false);
+      }
+      if (
+        entry.workerWriteMode !== undefined &&
+        entry.workerWriteMode !== entryAccess.workerWriteMode
+      ) {
+        return {
+          ok: false,
+          suspend: {
+            reason: "policy_denied: the frozen operation write mode is no longer authorized",
+            code: "policy_denied",
+          },
+        };
+      }
+      const entryWriterRefusal = writerRefusal(entryAccess.workerWriteMode);
+      if (entryWriterRefusal !== null) return entryWriterRefusal;
     }
     const draftAuthorizations: Array<
       Omit<V2DispatchAuthorizationEntry, "maxConcurrentWorkers"> & {
@@ -1321,7 +1878,27 @@ export class V2Host {
             },
           };
         }
-        if (workerWriteMode === "isolated-worktree" && command.branchCount > 0) {
+        const readerResolution = resolveCallWorkerWriteMode(
+          "read-only",
+          frozenWorkerWriteGrant,
+          currentWorkerWriteGrant,
+        );
+        if (!readerResolution.ok) {
+          if (readerResolution.code === "invalid_command" || readerResolution.deniedBy === "frozen") {
+            return {
+              ok: false,
+              fatal: { code: readerResolution.code, message: readerResolution.message },
+            };
+          }
+          return {
+            ok: false,
+            suspend: {
+              reason: `${readerResolution.code}: ${readerResolution.message}`,
+              code: readerResolution.code,
+            },
+          };
+        }
+        if (readerResolution.workerWriteMode === "isolated-worktree" && command.branchCount > 0) {
           return {
             ok: false,
             suspend: {
@@ -1336,7 +1913,7 @@ export class V2Host {
           executor: "",
           target: "",
           limits: effectiveLimits,
-          workerWriteMode,
+          workerWriteMode: "",
           maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
           exclusiveCheckout: false,
         });
@@ -1348,7 +1925,7 @@ export class V2Host {
           executor: "",
           target: "",
           limits: effectiveLimits,
-          workerWriteMode,
+          workerWriteMode: "",
           maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
           exclusiveCheckout: false,
         });
@@ -1429,6 +2006,23 @@ export class V2Host {
           };
         }
       }
+      let callWriteMode: unknown;
+      try {
+        callWriteMode = agentWriteModeOfArgs(command.args);
+      } catch {
+        return {
+          ok: false,
+          fatal: { code: "invalid_command", message: "agent command write intent is invalid" },
+        };
+      }
+      const branchConcurrent = command.branchPath !== "";
+      const access = resolveAccessFor(callWriteMode, executor, branchConcurrent);
+      if (!access.ok) {
+        return accessRefusal(access, true);
+      }
+      const workerWriteMode = access.workerWriteMode;
+      const commandWriterRefusal = writerRefusal(workerWriteMode);
+      if (commandWriterRefusal !== null) return commandWriterRefusal;
       if (isWorkerAttemptAdapter(port)) {
         const commandKey = operationKey(command);
         const launchId = `${commandKey}#1`;
@@ -1468,20 +2062,12 @@ export class V2Host {
           };
         }
       }
-      const branchConcurrent = command.branchPath !== "";
-      const access = accessFor(executor, branchConcurrent);
-      if (!access.ok) {
-        return {
-          ok: false,
-          suspend: {
-            reason: `${access.code}: ${access.message}`,
-            code: access.code,
-          },
-        };
-      }
-      sharedCap = Math.min(sharedCap, access.maxConcurrentWorkers);
-      const exclusiveCheckout = access.mode !== "enforced-read-only";
-      if (exclusiveCheckout) anyExclusive = true;
+      const attemptCapable = isWorkerAttemptAdapter(port);
+      const routingIdentity = attemptCapable ? port.routingIdentity : undefined;
+      const routingDigest =
+        typeof routingIdentity === "string" && /^[0-9a-f]{64}$/u.test(routingIdentity)
+          ? routingIdentity
+          : null;
       draftAuthorizations.push({
         role,
         executor,
@@ -1489,15 +2075,12 @@ export class V2Host {
         limits: effectiveLimits,
         workerWriteMode,
         maxConcurrentWorkers: access.maxConcurrentWorkers,
-        exclusiveCheckout,
+        exclusiveCheckout: access.exclusiveCheckout,
+        attemptCapable,
+        routingDigest,
       });
     }
-    const finalCap = anyExclusive ? 1 : sharedCap;
-    const authorizations: V2DispatchAuthorizationEntry[] = draftAuthorizations.map((entry) => ({
-      ...entry,
-      maxConcurrentWorkers: entry.executor === "" ? entry.maxConcurrentWorkers : finalCap,
-    }));
-    return { ok: true, authorizations };
+    return { ok: true, authorizations: draftAuthorizations };
   }
 
   /**
@@ -1528,10 +2111,12 @@ export class V2Host {
     const resultFailed = (
       fail: Failure,
       retryEligible?: boolean,
+      outcomeValid?: boolean,
     ): V2OperationExecutionResult => ({
       kind: "result",
       envelope: validateResultEnvelope({ ...base, status: "failed", failure: fail }),
       ...(retryEligible === undefined ? {} : { retryEligible }),
+      ...(outcomeValid === undefined ? {} : { outcomeValid }),
     });
     const suspend = (reason: string, code: V2ErrorCode): V2OperationExecutionResult => ({
       kind: "suspend",
@@ -1590,6 +2175,12 @@ export class V2Host {
     const prompt = argsRecord["prompt"];
     if (typeof role !== "string" || typeof prompt !== "string") {
       return fatal(silentFailure("invalid_run_state", "agent operation arguments are invalid"));
+    }
+    let callWriteMode: unknown;
+    try {
+      callWriteMode = agentWriteModeOfArgs(entry.args);
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "agent operation write intent is invalid"));
     }
     if (
       run.versions.sdk !== this.#engineVersions.sdk ||
@@ -1651,13 +2242,7 @@ export class V2Host {
         "policy_denied",
       );
     }
-    let workerWriteMode: WorkerWriteMode;
-    try {
-      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
-    } catch {
-      return suspend("policy_denied: worker write mode is invalid", "policy_denied");
-    }
-    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    let effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
     const executor = entry.executor as PolicyExecutorId;
     const port = resolveWorkerAdapter(this.#adapters, executor);
     if (port === undefined) {
@@ -1684,7 +2269,79 @@ export class V2Host {
         );
       }
     }
-    const launchRequest: WorkerLaunchRequest = {
+    const access = resolveWorkerAccess({
+      callWriteMode,
+      frozenWorkerWriteGrant: snapshot.workers?.write,
+      currentWorkerWriteGrant: currentPolicy.workers.write,
+      ...(isWorkerAttemptAdapter(port) ? { capabilities: port.capabilities } : {}),
+      branchConcurrent: entry.branchPath !== "",
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+    });
+    if (!access.ok) {
+      if (
+        access.stage === "policy" &&
+        (access.code === "invalid_command" ||
+          (access.code === "policy_denied" && access.deniedBy === "frozen"))
+      ) {
+        return fatal(silentFailure(access.code, access.message));
+      }
+      return suspend(`${access.code}: ${access.message}`, access.code);
+    }
+    const workerWriteMode: WorkerWriteMode = access.workerWriteMode;
+    if (entry.workerWriteMode !== undefined && entry.workerWriteMode !== workerWriteMode) {
+      return suspend(
+        "policy_denied: the frozen operation write mode is no longer authorized",
+        "policy_denied",
+      );
+    }
+    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
+    if (run.checkout !== undefined) {
+      try {
+        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
+      } catch {
+        return fatal(silentFailure("invalid_run_state", "the stored run checkout identity is invalid"));
+      }
+      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
+        return fatal(
+          silentFailure(
+            "invalid_run_state",
+            "the stored run checkout identity does not match the project root",
+          ),
+        );
+      }
+    }
+    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
+    if (!resolvedCheckout.ok) {
+      return suspend(
+        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
+        "project_not_allowed",
+      );
+    }
+    if (
+      frozenRunCheckout !== undefined &&
+      !sameCheckoutIdentity(frozenRunCheckout, resolvedCheckout.identity)
+    ) {
+      return suspend(
+        "project_not_allowed: the checkout identity changed before launch",
+        "project_not_allowed",
+      );
+    }
+    if (workerWriteMode !== "read-only") {
+      if (resolvedCheckout.identity.kind !== "git-worktree") {
+        return suspend(
+          "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+          "write_mode_unsupported",
+        );
+      }
+      if (await this.#homeWriterBarrier()) {
+        return suspend(
+          "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+          "write_mode_unsupported",
+        );
+      }
+    }
+    let launchRequest: WorkerLaunchRequest & { readonly checkout: CheckoutIdentitySnapshot } = {
       runId: history.runId,
       operationKey: entry.key,
       invocationId: entry.invocationId,
@@ -1702,16 +2359,21 @@ export class V2Host {
       schemaDigest: entry.schemaDigest,
       projectRoot: project.projectRoot,
       projectMatchedRoot: project.matchedRoot,
+      checkout: copyCheckoutIdentity(resolvedCheckout.identity),
       workerWriteMode,
-      exclusiveCheckout: entry.exclusiveCheckout,
+      exclusiveCheckout: entry.exclusiveCheckout === true || access.exclusiveCheckout,
       limits: effectiveLimits,
       deadlineAt: history.deadlineAt,
       requireCostCap: requireCostCapOf(run),
     };
     let result: unknown;
     let attemptRetryEligible: boolean | undefined;
+    let driverOutcomeValid: boolean | undefined;
+    if (!isWorkerAttemptAdapter(port) && !isWorkerExecutePort(port)) {
+      return fatal(silentFailure("invalid_run_state", "executor adapter has no usable execution contract"));
+    }
+    let identity: WorkerAttemptIdentity | null = null;
     if (isWorkerAttemptAdapter(port)) {
-      let identity: WorkerAttemptIdentity;
       try {
         identity = freezeWorkerAttemptIdentity(launchRequest, {
           requireCostCap: requireCostCapOf(run),
@@ -1726,6 +2388,31 @@ export class V2Host {
         }
         return fatal(silentFailure("invalid_run_state", "worker attempt identity or capability check failed"));
       }
+    }
+    const queued = await this.#ensureOperationCheckoutAdmitted(
+      params,
+      launchRequest,
+      identity,
+      port,
+      effectiveLimits,
+      frozenRunCheckout,
+    );
+    if (queued.kind === "aborted") return { kind: "aborted" };
+    if (queued.kind === "fatal") return fatal(queued.failure);
+    if (queued.kind === "suspend") {
+      return suspend(queued.suspension.reason, queued.suspension.code as V2ErrorCode);
+    }
+    if (queued.limits !== effectiveLimits) {
+      effectiveLimits = queued.limits;
+      launchRequest = { ...launchRequest, limits: effectiveLimits };
+      if (identity !== null) {
+        identity = freezeWorkerAttemptIdentity(launchRequest, {
+          requireCostCap: requireCostCapOf(run),
+          allowedExecutors: this.#policyExecutors,
+        });
+      }
+    }
+    if (isWorkerAttemptAdapter(port) && identity !== null) {
       const environment: WorkerAttemptEnvironment = {
         harness: this.#harness,
         context: this.#context,
@@ -1756,6 +2443,7 @@ export class V2Host {
         return fatal(driverResult.failure);
       }
       result = driverResult.result;
+      driverOutcomeValid = driverResult.outcomeValid;
       attemptRetryEligible =
         driverResult.result.status === "failed"
           ? driverResult.result.confirmed === true &&
@@ -1772,11 +2460,11 @@ export class V2Host {
               ? error.message
               : "worker operation failed";
           if (isRecoverableOperationFailure(error.code)) {
-            return resultFailed({ code: error.code, message });
+            return resultFailed({ code: error.code, message }, undefined, false);
           }
           return fatal(silentFailure(error.code, "operation failed"));
         }
-        return resultFailed({ code: "operation_failed", message: "worker operation failed" });
+        return resultFailed({ code: "operation_failed", message: "worker operation failed" }, undefined, false);
       }
     } else {
       return fatal(silentFailure("invalid_run_state", "executor adapter has no usable execution contract"));
@@ -1795,7 +2483,11 @@ export class V2Host {
       } catch (error) {
         const code = isArgosV2Error(error) && isV2ErrorCode(error.code) ? error.code : "invalid_output";
         if (isRecoverableOperationFailure(code)) {
-          return resultFailed({ code, message: "worker result exceeded the frozen result bound" }, false);
+          return resultFailed(
+            { code, message: "worker result exceeded the frozen result bound" },
+            false,
+            false,
+          );
         }
         return fatal(silentFailure(code, "worker result violated the frozen output bounds"));
       }
@@ -1806,12 +2498,14 @@ export class V2Host {
             message: "worker result does not match the frozen schema",
           },
           false,
+          false,
         );
       }
       return {
         kind: "result",
         envelope: validateResultEnvelope({ ...base, status: "settled", value }),
         retryEligible: false,
+        outcomeValid: true,
       };
     }
     if (resultRecord["status"] === "failed") {
@@ -1838,7 +2532,11 @@ export class V2Host {
         message,
       };
       if (isRecoverableOperationFailure(fail.code)) {
-        return resultFailed(fail, attemptRetryEligible === true);
+        return resultFailed(
+          fail,
+          attemptRetryEligible === true,
+          driverOutcomeValid ?? true,
+        );
       }
       return fatal(fail);
     }
@@ -1901,6 +2599,447 @@ export class V2Host {
     return "active";
   }
 
+  #adapterRoutingDigest(port: WorkerAdapterPort): string | null {
+    if (!isWorkerAttemptAdapter(port)) return null;
+    const value = port.routingIdentity;
+    return typeof value === "string" && /^[0-9a-f]{64}$/u.test(value) ? value : null;
+  }
+
+  #recheckQueuedAuthorization(
+    entry: V2HistoryEntryValue,
+    run: RunDocumentValue,
+    port: WorkerAdapterPort,
+    expectedMode: WorkerWriteMode,
+  ):
+    | { readonly ok: true; readonly effectiveLimits: V2PolicyLimits }
+    | { readonly ok: false; readonly kind: "fatal"; readonly failure: Failure }
+    | { readonly ok: false; readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } } {
+    const failure = (code: V2ErrorCode, message: string): { readonly ok: false; readonly kind: "fatal"; readonly failure: Failure } => ({
+      ok: false,
+      kind: "fatal",
+      failure: { code, message: message.replaceAll("\0", " ").slice(0, 500) || code },
+    });
+    const suspend = (reason: string, code: string): { readonly ok: false; readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } } => ({
+      ok: false,
+      kind: "suspend",
+      suspension: { reason: reason.replaceAll("\0", " ").slice(0, 500), code },
+    });
+    const args = entry.args;
+    if (typeof args !== "object" || args === null || Array.isArray(args)) {
+      return failure("invalid_run_state", "agent operation arguments are invalid");
+    }
+    const rawRole = (args as Record<string, unknown>)["role"];
+    if (typeof rawRole !== "string" || rawRole.length === 0 || rawRole.length > 64) {
+      return failure("invalid_run_state", "agent operation arguments are invalid");
+    }
+    const role = rawRole;
+    const snapshot = run.policy as PolicySnapshotValue;
+    let frozenLimits: V2PolicyLimits;
+    try {
+      frozenLimits = validatePolicyLimits(snapshot.limits);
+    } catch {
+      return failure("invalid_run_state", "the frozen policy snapshot is invalid");
+    }
+    if (snapshot.workers?.trust !== "trusted") {
+      return suspend("policy_denied: frozen worker trust is not trusted", "policy_denied");
+    }
+    let frozenGrant: RoleGrantValue;
+    try {
+      frozenGrant = requireFrozenRoleGrant(snapshot, role, {
+        allowedExecutors: this.#policyExecutors,
+      });
+    } catch {
+      return failure("policy_denied", "the workflow requested a role that was not frozen at admission");
+    }
+    if (frozenGrant.executor !== entry.executor || frozenGrant.target !== entry.target) {
+      return failure("invalid_run_state", "operation intent does not match the frozen role grant");
+    }
+    let currentPolicy: V2PolicyValue;
+    try {
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+      authorizeFrozenProject(currentPolicy, run.projectRoot);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
+      return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
+    }
+    let currentGrant: RoleGrantValue;
+    try {
+      currentGrant = requireRoleGrant(currentPolicy, role, {
+        allowedExecutors: this.#policyExecutors,
+      });
+    } catch {
+      return suspend(
+        `policy_denied: role ${role} is not granted by the current operator policy`,
+        "policy_denied",
+      );
+    }
+    if (
+      currentGrant.executor !== frozenGrant.executor ||
+      currentGrant.target !== frozenGrant.target ||
+      currentGrant.executor !== entry.executor ||
+      currentGrant.target !== entry.target
+    ) {
+      return suspend(
+        `policy_denied: role ${role} grant no longer matches the frozen grant`,
+        "policy_denied",
+      );
+    }
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    let callWriteMode: unknown;
+    try {
+      callWriteMode = agentWriteModeOfArgs(entry.args);
+    } catch {
+      return failure("invalid_run_state", "agent operation write intent is invalid");
+    }
+    const access = resolveWorkerAccess({
+      callWriteMode,
+      frozenWorkerWriteGrant: snapshot.workers?.write,
+      currentWorkerWriteGrant: currentPolicy.workers.write,
+      ...(isWorkerAttemptAdapter(port) ? { capabilities: port.capabilities } : {}),
+      branchConcurrent: entry.branchPath !== "",
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+    });
+    if (!access.ok) {
+      if (
+        access.stage === "policy" &&
+        (access.code === "invalid_command" ||
+          (access.code === "policy_denied" && access.deniedBy === "frozen"))
+      ) {
+        return failure(access.code, access.message);
+      }
+      return suspend(`${access.code}: ${access.message}`, access.code);
+    }
+    if (access.workerWriteMode !== expectedMode) {
+      return suspend("policy_denied: the frozen operation write mode is no longer authorized", "policy_denied");
+    }
+    return { ok: true, effectiveLimits };
+  }
+
+  async #commitAdmittedOperationCheckout(
+    params: V2OperationTaskParams,
+    launchRequest: WorkerLaunchRequest,
+    identity: WorkerAttemptIdentity | null,
+    port: WorkerAdapterPort,
+    checkoutIdentity: CheckoutIdentitySnapshot,
+    limits: V2PolicyLimits,
+  ): Promise<
+    | { readonly kind: "admitted"; readonly already: boolean }
+    | { readonly kind: "waiting" }
+    | { readonly kind: "aborted" }
+    | { readonly kind: "fatal"; readonly failure: Failure }
+  > {
+    const runId = params.history.runId;
+    let outcome:
+      | { readonly kind: "admitted"; readonly already: boolean }
+      | { readonly kind: "waiting" }
+      | { readonly kind: "aborted" }
+      | { readonly kind: "fatal"; readonly failure: Failure }
+      | undefined;
+    await this.#harness.commit(async (tx: Tx) => {
+      const runDraft = (await tx.doc(
+        RunDocumentFamily,
+        runId,
+        emptyRunDocSeed(),
+      )) as unknown as RunDocumentValue;
+      const historyDraft = (await tx.doc(
+        HistoryDocumentFamily,
+        runId,
+        emptyHistoryDocSeed(runId),
+      )) as unknown as V2HistoryDocumentValue;
+      validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, runId);
+      if (
+        isTerminalStatus(historyDraft.status) ||
+        historyDraft.fence.cancelled ||
+        historyDraft.fence.fatal !== undefined
+      ) {
+        outcome = { kind: "aborted" };
+        return;
+      }
+      const now = this.#clock.now();
+      if (now >= historyDraft.deadlineAt) {
+        outcome = {
+          kind: "fatal",
+          failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+        };
+        return;
+      }
+      const draftEntry = historyDraft.entries.find((candidate) => candidate.key === params.entry.key);
+      if (
+        draftEntry === undefined ||
+        draftEntry.kind !== "agent" ||
+        draftEntry.status !== "pending" ||
+        draftEntry.attempt !== launchRequest.attempt ||
+        draftEntry.launchIds[draftEntry.launchIds.length - 1] !== launchRequest.launchId ||
+        draftEntry.executor !== launchRequest.executor ||
+        draftEntry.target !== launchRequest.target ||
+        (draftEntry.workerWriteMode !== undefined &&
+          draftEntry.workerWriteMode !== launchRequest.workerWriteMode)
+      ) {
+        outcome = {
+          kind: "fatal",
+          failure: {
+            code: "invalid_run_state",
+            message: "checkout admission does not match its pending operation intent",
+          },
+        };
+        return;
+      }
+      const labels =
+        identity !== null
+          ? identity.labels
+          : deriveWorkerLabels({
+              runId,
+              operationKey: draftEntry.key,
+              attempt: draftEntry.attempt,
+              launchId: launchRequest.launchId,
+              executor: launchRequest.executor,
+              target: launchRequest.target,
+              projectRoot: launchRequest.projectRoot,
+              workerWriteMode: launchRequest.workerWriteMode,
+            });
+      const name = identity !== null ? identity.name : deriveWorkerName(launchRequest.launchId);
+      const route = this.#adapterRoutingDigest(port);
+      const result = await admitCheckoutRequest(tx, {
+        runId,
+        operationKey: draftEntry.key,
+        branchPath: draftEntry.branchPath,
+        ordinal: draftEntry.ordinal,
+        attempt: draftEntry.attempt,
+        launchId: launchRequest.launchId,
+        checkoutKey: checkoutIdentity.key,
+        checkoutRootId: checkoutIdentity.rootId,
+        mode: launchRequest.workerWriteMode,
+        exclusive: launchRequest.exclusiveCheckout === true,
+        maxActive: limits.maxConcurrentWorkersPerRun,
+        limits,
+        now,
+        deadlineAt: historyDraft.deadlineAt,
+        name,
+        labels,
+        route,
+        chargeWorker: false,
+        chargeAttempt: false,
+        history: historyDraft,
+        entry: draftEntry,
+        allowEnqueue: true,
+      });
+      if (result.kind === "waiting") {
+        const capacity = (await tx.doc(CapacityDoc)) as unknown as CapacityDocumentValue;
+        const queueEntry = capacity.queue.find(
+          (candidate) =>
+            candidate.runId === runId &&
+            candidate.operationKey === draftEntry.key &&
+            candidate.branchPath === draftEntry.branchPath &&
+            candidate.ordinal === draftEntry.ordinal &&
+            candidate.attempt === draftEntry.attempt,
+        );
+        if (queueEntry !== undefined && queueEntry.waitingNotified !== true) {
+          queueEntry.waitingNotified = true;
+          const eventsDraft = (await tx.doc(
+            EventsDocumentFamily,
+            runId,
+            emptyEventsDocSeed(runId),
+          )) as unknown as EventsDocumentValue;
+          const checkoutRef = checkoutPublicRef(
+            this.#home.identity,
+            queueEntry.checkoutKey,
+            queueEntry.checkoutRootId,
+          );
+          const diagnostic = buildRunCheckoutDiagnostic(
+            this.#home.identity,
+            runId,
+            historyDraft,
+            capacity,
+            runDraft.checkout === undefined ? runDraft.projectRoot : runDraft.checkout.key,
+          );
+          const waiting = diagnostic.requests.find(
+            (request) =>
+              request.state === "waiting" && request.operationKey === draftEntry.key,
+          );
+          appendRunEvent(
+            historyDraft,
+            eventsDraft,
+            {
+              kind: "checkout_waiting",
+              operationKey: draftEntry.key,
+              branchPath: draftEntry.branchPath,
+              mode: launchRequest.workerWriteMode,
+              reason: result.reason,
+              checkout: checkoutRef,
+              ...(waiting?.blockingRunId === undefined
+                ? {}
+                : { blockingRunId: waiting.blockingRunId }),
+              ...(waiting?.blockingAttemptId === undefined
+                ? {}
+                : { blockingAttemptId: waiting.blockingAttemptId }),
+              ...(waiting?.blockingGeneration === undefined
+                ? {}
+                : { blockingGeneration: waiting.blockingGeneration }),
+            },
+            now,
+            limits,
+          );
+          historyDraft.updatedAt = now;
+          projectHistoryOntoRun(historyDraft, runDraft);
+          runDraft.updatedAt = now;
+          runDraft.cursor = historyDraft.cursor;
+        }
+        outcome = { kind: "waiting" };
+        return;
+      }
+      if (result.kind === "fatal") {
+        outcome = { kind: "fatal", failure: result.failure };
+        return;
+      }
+      if (identity !== null) {
+        recordWorkerAttemptIntent(historyDraft, identity, now, {
+          generation: result.generation,
+          routingDigest: route,
+          exclusiveCheckout: launchRequest.exclusiveCheckout === true,
+          checkoutHeld: true,
+        });
+      }
+      historyDraft.updatedAt = now;
+      runDraft.updatedAt = now;
+      runDraft.cursor = historyDraft.cursor;
+      outcome = { kind: "admitted", already: result.already };
+    }, this.#context);
+    return outcome ?? { kind: "aborted" };
+  }
+
+  async #ensureOperationCheckoutAdmitted(
+    params: V2OperationTaskParams,
+    initialLaunchRequest: WorkerLaunchRequest & { readonly checkout: CheckoutIdentitySnapshot },
+    identity: WorkerAttemptIdentity | null,
+    port: WorkerAdapterPort,
+    initialLimits: V2PolicyLimits,
+    frozenRunCheckout: CheckoutIdentitySnapshot | undefined,
+  ): Promise<
+    | { readonly kind: "ok"; readonly limits: V2PolicyLimits }
+    | { readonly kind: "aborted" }
+    | { readonly kind: "fatal"; readonly failure: Failure }
+    | { readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } }
+  > {
+    let launchRequest = initialLaunchRequest;
+    let limits = initialLimits;
+    for (;;) {
+      if (params.signal?.aborted === true) return { kind: "aborted" };
+      const status = await this.#checkRunStatus(params.history.runId);
+      if (status !== "active") return { kind: "aborted" };
+      const now = this.#clock.now();
+      if (now >= params.history.deadlineAt) {
+        return {
+          kind: "fatal",
+          failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+        };
+      }
+      const capacityRaw = (await this.#harness.snapshot(CapacityDoc, this.#context)) as unknown as
+        | Partial<CapacityDocumentValue>
+        | undefined;
+      const existingLease = capacityRaw?.checkoutLeases?.[launchRequest.launchId];
+      let checkoutIdentity: CheckoutIdentitySnapshot = launchRequest.checkout;
+      if (existingLease === undefined) {
+        const auth = this.#recheckQueuedAuthorization(
+          params.entry,
+          params.run,
+          port,
+          launchRequest.workerWriteMode,
+        );
+        if (!auth.ok) {
+          if (auth.kind === "fatal") return { kind: "fatal", failure: auth.failure };
+          return { kind: "suspend", suspension: auth.suspension };
+        }
+        limits = auth.effectiveLimits;
+        const resolved = this.#checkoutForProject(params.run.projectRoot);
+        if (!resolved.ok) {
+          return {
+            kind: "suspend",
+            suspension: {
+              reason: `project_not_allowed: the project checkout identity could not be verified (${resolved.code})`,
+              code: "project_not_allowed",
+            },
+          };
+        }
+        if (frozenRunCheckout !== undefined && !sameCheckoutIdentity(frozenRunCheckout, resolved.identity)) {
+          return {
+            kind: "suspend",
+            suspension: {
+              reason: "project_not_allowed: the checkout identity changed before launch",
+              code: "project_not_allowed",
+            },
+          };
+        }
+        if (!sameCheckoutIdentity(checkoutIdentity, resolved.identity)) {
+          return {
+            kind: "suspend",
+            suspension: {
+              reason: "project_not_allowed: the checkout identity changed before launch",
+              code: "project_not_allowed",
+            },
+          };
+        }
+        if (launchRequest.workerWriteMode !== "read-only") {
+          if (resolved.identity.kind !== "git-worktree") {
+            return {
+              kind: "suspend",
+              suspension: {
+                reason:
+                  "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+                code: "write_mode_unsupported",
+              },
+            };
+          }
+          if (await this.#homeWriterBarrier()) {
+            return {
+              kind: "suspend",
+              suspension: {
+                reason:
+                  "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+                code: "write_mode_unsupported",
+              },
+            };
+          }
+        }
+        checkoutIdentity = resolved.identity;
+        launchRequest = {
+          ...launchRequest,
+          checkout: copyCheckoutIdentity(resolved.identity),
+          limits,
+        };
+      }
+      const admissionIdentity =
+        existingLease === undefined && identity !== null
+          ? freezeWorkerAttemptIdentity(launchRequest, {
+              requireCostCap: requireCostCapOf(params.run),
+              allowedExecutors: this.#policyExecutors,
+            })
+          : null;
+      const outcome = await this.#commitAdmittedOperationCheckout(
+        params,
+        launchRequest,
+        admissionIdentity,
+        port,
+        checkoutIdentity,
+        limits,
+      );
+      if (outcome.kind === "admitted") {
+        return { kind: "ok", limits };
+      }
+      if (outcome.kind === "fatal") return { kind: "fatal", failure: outcome.failure };
+      if (outcome.kind === "aborted") return { kind: "aborted" };
+      const waitMs = Math.max(
+        1,
+        Math.min(this.#workerPollMs, Math.max(1, params.history.deadlineAt - this.#clock.now())),
+      );
+      try {
+        await this.#sleep(waitMs, params.signal);
+      } catch {
+        if (params.signal !== undefined && params.signal.aborted) return { kind: "aborted" };
+      }
+    }
+  }
+
   async #recheckWorkerAttempt(
     identity: WorkerAttemptIdentity,
     adapter: WorkerAttemptAdapter,
@@ -1924,6 +3063,12 @@ export class V2Host {
         "version_incompatible: the frozen artifact versions do not match this runtime",
         "version_incompatible",
       );
+    }
+    let callWriteMode: unknown;
+    try {
+      callWriteMode = agentWriteModeOfArgs(identity.args);
+    } catch {
+      return fatal("invalid_run_state", "worker attempt write intent is invalid");
     }
     const snapshot = run.policy as PolicySnapshotValue;
     let frozenLimits: V2PolicyLimits;
@@ -1953,6 +3098,26 @@ export class V2Host {
       if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
       return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
     }
+    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
+    if (run.checkout !== undefined) {
+      try {
+        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
+      } catch {
+        return fatal("invalid_run_state", "the stored run checkout identity is invalid");
+      }
+      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
+        return fatal(
+          "invalid_run_state",
+          "the stored run checkout identity does not match the project root",
+        );
+      }
+    }
+    let capturedCheckout: CheckoutIdentitySnapshot | undefined;
+    try {
+      capturedCheckout = requestCheckoutIdentity(identity);
+    } catch {
+      return fatal("invalid_run_state", "the worker attempt checkout identity is invalid");
+    }
     let currentGrant: RoleGrantValue;
     try {
       currentGrant = requireRoleGrant(currentPolicy, identity.role, { allowedExecutors: this.#policyExecutors });
@@ -1973,11 +3138,66 @@ export class V2Host {
         "policy_denied",
       );
     }
-    let workerWriteMode: WorkerWriteMode;
-    try {
-      workerWriteMode = intersectWorkerWriteMode(snapshot.workers?.write, currentPolicy.workers.write);
-    } catch {
-      return suspend("policy_denied: worker write mode is invalid", "policy_denied");
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const access = resolveWorkerAccess({
+      callWriteMode,
+      frozenWorkerWriteGrant: snapshot.workers?.write,
+      currentWorkerWriteGrant: currentPolicy.workers.write,
+      capabilities: adapter.capabilities,
+      branchConcurrent: identity.branchPath !== "",
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+    });
+    if (!access.ok) {
+      if (
+        access.stage === "policy" &&
+        (access.code === "invalid_command" ||
+          (access.code === "policy_denied" && access.deniedBy === "frozen"))
+      ) {
+        return fatal(access.code, access.message);
+      }
+      if (access.stage === "policy") {
+        return suspend(`${access.code}: ${access.message}`, access.code);
+      }
+      return fatal(access.code, access.message);
+    }
+    const workerWriteMode: WorkerWriteMode = access.workerWriteMode;
+    if (workerWriteMode !== identity.workerWriteMode) {
+      return suspend(
+        "policy_denied: the frozen operation write mode is no longer authorized",
+        "policy_denied",
+      );
+    }
+    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
+    if (!resolvedCheckout.ok) {
+      return suspend(
+        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
+        "project_not_allowed",
+      );
+    }
+    const expectedCheckout = frozenRunCheckout ?? capturedCheckout;
+    if (
+      expectedCheckout !== undefined &&
+      !sameCheckoutIdentity(expectedCheckout, resolvedCheckout.identity)
+    ) {
+      return suspend(
+        "project_not_allowed: the checkout identity changed before launch",
+        "project_not_allowed",
+      );
+    }
+    if (workerWriteMode !== "read-only") {
+      if (resolvedCheckout.identity.kind !== "git-worktree") {
+        return suspend(
+          "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+          "write_mode_unsupported",
+        );
+      }
+      if (await this.#homeWriterBarrier()) {
+        return suspend(
+          "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+          "write_mode_unsupported",
+        );
+      }
     }
     if (adapter.isCompatible !== undefined) {
       let compatible = false;
@@ -1997,14 +3217,16 @@ export class V2Host {
         );
       }
     }
-    const updated: WorkerAttemptIdentity = {
+    const updated = {
       ...identity,
       projectRoot: project.projectRoot,
       projectMatchedRoot: project.matchedRoot,
+      checkout: copyCheckoutIdentity(resolvedCheckout.identity),
       workerWriteMode,
-      limits: tightenLimits(frozenLimits, currentPolicy.limits),
+      exclusiveCheckout: identity.exclusiveCheckout === true || access.exclusiveCheckout,
+      limits: effectiveLimits,
       requireCostCap: requireCostCapOf(run),
-    };
+    } as WorkerAttemptIdentity;
     try {
       assertWorkerAdapterCapabilities(adapter, updated, {
         allowedExecutors: this.#policyExecutors,
@@ -2058,6 +3280,7 @@ export class V2Host {
       withLaunchFence: (id, fn) => this.#fence.run(id, fn),
       isLaunchInFlight: (launchId) => this.#inflightLaunches.get(runId)?.has(launchId) === true,
     });
+    if (this.#writerBarrierActive) await this.#refreshWriterBarrier();
   }
 
   async #reconcileRecoveredAttempts(): Promise<void> {
@@ -2119,6 +3342,7 @@ export class V2Host {
     readonly state: import("../contracts.js").RunStateEnvelope | undefined;
     readonly gates: GateDocumentValue[];
     readonly events: EventEnvelope[];
+    readonly checkout: V2RunCheckoutDiagnostic;
   }> {
     this.#assertOpen();
     return await this.#harness.commit(async (tx: Tx) => {
@@ -2157,7 +3381,19 @@ export class V2Host {
       const state = run === undefined ? undefined : runStateEnvelopeFor(run, history);
       const gates =
         history === undefined ? [] : await this.#gateDocumentsInTx(tx, runId, true);
-      return { run, history, state, gates, events };
+      const capacity = (await tx.doc(CapacityDoc)) as unknown as CapacityDocumentValue;
+      const runCheckoutKey =
+        run?.checkout === undefined
+          ? run?.projectRoot
+          : requireCheckoutIdentity(run.checkout, "run checkout identity").key;
+      const checkout = buildRunCheckoutDiagnostic(
+        this.#home.identity,
+        runId,
+        history,
+        capacity,
+        runCheckoutKey,
+      );
+      return { run, history, state, gates, events, checkout };
     }, this.#context);
   }
 
@@ -2435,7 +3671,10 @@ export class V2Host {
           throw new ArgosV2Error("run_terminal", "the run is already terminal");
         }
         const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
-        markRunCancelled(historyDraft, runDraft, eventsDraft, now, limits);
+        markRunCancelled(historyDraft, runDraft, eventsDraft, now, limits, {
+          checkoutRef: (checkoutKey, checkoutRootId) =>
+            checkoutPublicRef(this.#home.identity, checkoutKey, checkoutRootId),
+        });
         await releaseTerminalActiveWorkers(tx, historyDraft, now);
         const numeric = Number(runDraft.rootTaskId);
         if (Number.isInteger(numeric)) rootTaskId = numeric;
@@ -2452,6 +3691,7 @@ export class V2Host {
       withLaunchFence: (id, fn) => this.#fence.run(id, fn),
       isLaunchInFlight: (launchId) => this.#inflightLaunches.get(runId)?.has(launchId) === true,
     });
+    if (this.#writerBarrierActive) await this.#refreshWriterBarrier();
     this.notifyWorkChanged();
     return { runId, status: "cancelled" };
   }
@@ -2891,6 +4131,235 @@ export class V2Host {
       throw new ArgosV2Error("internal_error", "the gate decision did not commit");
     }
     return result;
+  }
+
+  /**
+   * Explicit operator acknowledgement of the current held checkout owner after inspecting the
+   * actual checkout. Re-resolves the canonical identity, compares the full held owner and its
+   * verified termination proof inside one commit, refuses any mismatch/stale/live/uncertain state
+   * without mutation, releases only the matching hold and wakes successors. Failure is preserved
+   * and an acknowledgement is never a retry.
+   */
+  async acknowledgeCheckout(
+    runId: string,
+    attemptId: string,
+    generation: number,
+    checkoutRef: string,
+  ): Promise<CheckoutAcknowledgementRecord> {
+    this.#assertOpen();
+    const requireText = (value: unknown, label: string, max: number): string => {
+      if (
+        typeof value !== "string" ||
+        value.length === 0 ||
+        value.length > max ||
+        value.includes("\0")
+      ) {
+        throw new ArgosV2Error(
+          "invalid_request",
+          `${label} must be 1..${String(max)} NUL-free characters`,
+        );
+      }
+      return value;
+    };
+    const checkedRunId = requireText(runId, "runId", 128);
+    const checkedAttemptId = requireText(attemptId, "attempt", 2_048);
+    if (!Number.isSafeInteger(generation) || generation < 1) {
+      throw new ArgosV2Error("invalid_request", "generation must be a positive safe integer");
+    }
+    if (typeof checkoutRef !== "string" || !/^[0-9a-f]{64}$/u.test(checkoutRef)) {
+      throw new ArgosV2Error("invalid_request", "checkout must be a bounded opaque checkout reference");
+    }
+    const authRequest = {
+      requestId: `checkout-acknowledge:${checkedRunId}:${checkedAttemptId}`,
+      source: "",
+      cwd: "",
+      runId: checkedRunId,
+      attempt: checkedAttemptId,
+      generation,
+      checkout: checkoutRef,
+    } as unknown as AdmitWorkflowRequest;
+    try {
+      await this.#authenticate(authRequest);
+    } catch {
+      throw new ArgosV2Error("unauthorized", "the checkout acknowledgement is not authorized", {
+        runId: checkedRunId,
+      });
+    }
+
+    let record: CheckoutAcknowledgementRecord | undefined;
+    await this.#fence.run(checkedRunId, async () => {
+      const runSnapshot = await this.#harness.snapshot(
+        RunDocumentFamily,
+        checkedRunId,
+        this.#context,
+      );
+      if (runSnapshot === undefined || runSnapshot.runId === "") {
+        throw new ArgosV2Error("run_unknown", "no run has that id", { runId: checkedRunId });
+      }
+      const run = runSnapshot as RunDocumentValue;
+      const historySnapshot = await this.#harness.snapshot(
+        HistoryDocumentFamily,
+        checkedRunId,
+        this.#context,
+      );
+      if (historySnapshot === undefined || historySnapshot.runId === "") {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "the run has no workflow history to acknowledge",
+          { runId: checkedRunId },
+        );
+      }
+      const resolved = this.#checkoutForProject(run.projectRoot);
+      await this.#harness.commit(async (tx: Tx) => {
+        const runDraft = (await tx.doc(
+          RunDocumentFamily,
+          checkedRunId,
+          emptyRunDocSeed(),
+        )) as unknown as RunDocumentValue;
+        if (runDraft.runId === "") {
+          throw new ArgosV2Error("run_unknown", "no run has that id", { runId: checkedRunId });
+        }
+        const historyDraft = (await tx.doc(
+          HistoryDocumentFamily,
+          checkedRunId,
+          emptyHistoryDocSeed(checkedRunId),
+        )) as unknown as V2HistoryDocumentValue;
+        validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, checkedRunId);
+        const conflict = (message: string): never => {
+          throw new ArgosV2Error("request_conflict", message, { runId: checkedRunId });
+        };
+        if (!resolved.ok) {
+          conflict("the current checkout identity could not be verified");
+        }
+        const resolvedIdentity = copyCheckoutIdentity(
+          (resolved as { readonly ok: true; readonly identity: CheckoutIdentitySnapshot }).identity,
+        );
+        if (runDraft.checkout === undefined) {
+          conflict("the run has no verified checkout identity to acknowledge");
+        }
+        const runCheckout = requireCheckoutIdentity(runDraft.checkout, "run checkout identity");
+        if (!sameCheckoutIdentity(runCheckout, resolvedIdentity)) {
+          conflict("the current checkout identity no longer matches the run");
+        }
+        const attempt = findWorkerAttempt(historyDraft, checkedAttemptId);
+        if (attempt === undefined) {
+          conflict("no matching held checkout owner exists for that run and attempt");
+        }
+        const heldAttempt = attempt as import("./documents.js").V2WorkerAttemptState;
+        if (heldAttempt.checkout === undefined) {
+          conflict("the held attempt has no verified checkout identity to acknowledge");
+        }
+        const attemptCheckout = requireCheckoutIdentity(
+          heldAttempt.checkout,
+          "worker attempt checkout identity",
+        );
+        const key = resolvedIdentity.key;
+        if (
+          !sameCheckoutIdentity(attemptCheckout, resolvedIdentity) ||
+          attemptCheckout.key !== key ||
+          checkoutPublicRef(this.#home.identity, key, resolvedIdentity.rootId) !== checkoutRef
+        ) {
+          conflict("the supplied checkout reference does not match the current held owner");
+        }
+        const capacity = (await tx.doc(CapacityDoc)) as unknown as CapacityDocumentValue;
+        const lease = capacity.checkoutLeases[checkedAttemptId];
+        if (
+          heldAttempt.inspectionHold !== true ||
+          heldAttempt.checkoutHeld !== true ||
+          heldAttempt.generation !== generation ||
+          lease === undefined ||
+          lease.generation !== generation ||
+          !checkoutLeaseMatchesAttempt(lease, heldAttempt) ||
+          lease.runId !== checkedRunId ||
+          lease.branchPath !== heldAttempt.branchPath ||
+          lease.ordinal !== heldAttempt.ordinal ||
+          lease.checkoutKey !== key ||
+          lease.checkoutRootId !== resolvedIdentity.rootId ||
+          lease.mode !== heldAttempt.workerWriteMode ||
+          lease.exclusive !== heldAttempt.exclusiveCheckout ||
+          capacity.checkoutOwners[checkedAttemptId] !== key ||
+          (heldAttempt.exclusiveCheckout &&
+            capacity.exclusiveCheckouts[key] !== checkedAttemptId)
+        ) {
+          conflict("the checkout owner or generation is stale or no longer held");
+        }
+        if (
+          (heldAttempt.durableOutcome !== undefined && heldAttempt.durableOutcome !== null) ||
+          heldAttempt.cleanup !== "done" ||
+          !attemptStopVerified(heldAttempt) ||
+          historyDraft.unresolvedWorkers.some((entry) => entry.launchId === checkedAttemptId)
+        ) {
+          conflict("worker termination or cleanup is not yet verified for this held checkout");
+        }
+        const now = this.#clock.now();
+        const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
+        const wasTerminal = isTerminalStatus(historyDraft.status);
+        const mode: WorkerWriteMode = isAgentWriteMode(heldAttempt.workerWriteMode)
+          ? heldAttempt.workerWriteMode
+          : "read-only";
+        await releaseAttemptCheckout(tx, heldAttempt, now);
+        const acknowledged = markCheckoutHoldAcknowledged(
+          historyDraft,
+          checkedAttemptId,
+          generation,
+          checkoutRef,
+          now,
+        );
+        if (acknowledged === undefined || acknowledged.checkoutHeld) {
+          throw new ArgosV2Error(
+            "internal_error",
+            "the checkout acknowledgement did not release its matching hold",
+            { runId: checkedRunId },
+          );
+        }
+        if (!wasTerminal) {
+          const eventsDraft = (await tx.doc(
+            EventsDocumentFamily,
+            checkedRunId,
+            emptyEventsDocSeed(checkedRunId),
+          )) as unknown as EventsDocumentValue;
+          appendRunEvent(
+            historyDraft,
+            eventsDraft,
+            {
+              kind: "checkout_acknowledged",
+              operationKey: heldAttempt.operationKey,
+              attemptId: heldAttempt.launchId,
+              mode,
+              generation,
+              checkout: checkoutRef,
+            },
+            now,
+            limits,
+          );
+          projectHistoryOntoRun(historyDraft, runDraft);
+          historyDraft.updatedAt = Math.max(historyDraft.updatedAt, now);
+          runDraft.updatedAt = Math.max(runDraft.updatedAt, now);
+          runDraft.cursor = historyDraft.cursor;
+        } else {
+          historyDraft.updatedAt = Math.max(historyDraft.updatedAt, now);
+          runDraft.updatedAt = Math.max(runDraft.updatedAt, now);
+          runDraft.cursor = historyDraft.cursor;
+        }
+        record = {
+          runId: checkedRunId,
+          attempt: checkedAttemptId,
+          generation,
+          checkout: checkoutRef,
+          acknowledgedAt: now,
+          mode,
+        };
+      }, this.#context);
+    });
+    if (record === undefined) {
+      throw new ArgosV2Error("internal_error", "the checkout acknowledgement did not commit", {
+        runId: checkedRunId,
+      });
+    }
+    if (this.#writerBarrierActive) await this.#refreshWriterBarrier();
+    this.#harness.resume();
+    this.notifyWorkChanged();
+    return record;
   }
 
   async listRunIds(): Promise<string[]> {

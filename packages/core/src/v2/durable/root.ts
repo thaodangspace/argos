@@ -36,6 +36,9 @@ import {
   V2_CONTRACT_VERSION,
   V2_LIMITS,
   V2_PROTOCOL_MAJOR,
+  agentWriteModeOfArgs,
+  isAgentWriteMode,
+  normalizeAgentCommandArgs,
   operationKey,
   schemaDigest,
   validateCommandEnvelope,
@@ -45,6 +48,8 @@ import {
 } from "../contracts.js";
 import { ArgosV2Error, isArgosV2Error, isV2ErrorCode, type V2ErrorCode } from "../errors.js";
 import { isRecoverableOperationFailure } from "../adapters/port.js";
+import type { WorkerAttemptIdentity } from "../adapters/port.js";
+import { deriveWorkerLabels, deriveWorkerName } from "../adapters/registry.js";
 import {
   canonicalJsonByteLength,
   canonicalJsonDigest,
@@ -53,7 +58,7 @@ import {
   validateJsonValue,
 } from "../json.js";
 import { validatePolicyLimits, type V2PolicyLimits } from "../limits.js";
-import type { PolicySnapshotValue } from "../policy.js";
+import type { PolicySnapshotValue, WorkerWriteMode } from "../policy.js";
 import {
   decodeHelperResponseFrame,
   encodeHelperRequestFrame,
@@ -73,23 +78,30 @@ import {
   checkHomeWorkerCapacity,
   checkReplayCapacity,
   releaseActiveWorker,
-  reserveAgentOperation,
   reserveParallelContainer,
   reserveRetryAttempt,
   reserveWaitOperation,
 } from "./budgets.js";
 import {
-  changeHomeCapacity,
+  admitCheckoutRequest,
+  enqueueCheckoutRequest,
   homeCapacityActiveWorkers,
   parallelContainerEntry,
   releaseSettledEntryResources,
   releaseTerminalActiveWorkers,
+  releaseUnissuedEntryResources,
+  removeCheckoutQueueForRun,
+  removeCheckoutQueueRequest,
 } from "./parallel.js";
 import {
+  attemptHasPossibleWorker,
+  attemptStopVerified,
   findWorkerAttempt,
   markWorkerAttemptOutcome,
   recordUnresolvedWorker,
+  recordWorkerAttemptIntent,
 } from "./attempts.js";
+import { requireCheckoutIdentity, copyCheckoutIdentity, type CheckoutIdentitySnapshot } from "./checkout.js";
 import {
   EventsDocumentFamily,
   GateDocumentFamily,
@@ -248,11 +260,16 @@ export interface V2DispatchAuthorizationEntry {
   readonly executor: string;
   readonly target: string;
   readonly limits: V2PolicyLimits;
+  /** Frozen resolved per-call mode for agent commands; empty for non-agent containers. */
   readonly workerWriteMode: string;
   /** Shared-access concurrency allowance for this command's role (defaults to the limit). */
   readonly maxConcurrentWorkers?: number;
   /** True when this worker must hold the canonical checkout exclusively home-wide. */
   readonly exclusiveCheckout?: boolean;
+  /** True when the resolved executor adapter uses the fenced attempt contract. */
+  readonly attemptCapable?: boolean;
+  /** Frozen adapter routing digest when the adapter reports one. */
+  readonly routingDigest?: string | null;
 }
 
 export type V2DispatchCheckResult =
@@ -275,6 +292,8 @@ export type V2OperationExecutionResult =
       readonly envelope: ResultEnvelope;
       /** Explicit phase 10 retry eligibility; absent only for legacy deterministic ports. */
       readonly retryEligible?: boolean;
+      /** Whether a stopped worker produced a durable valid outcome (not invalid output/timeout). */
+      readonly outcomeValid?: boolean;
     }
   | { readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } }
   | { readonly kind: "fatal"; readonly failure: Failure }
@@ -296,6 +315,8 @@ export interface V2RootTaskServices {
   ) => Promise<void> | void;
   readonly hooks?: V2WorkflowHooks;
   readonly notifyWorkChanged?: () => void;
+  /** Internal mapping from a canonical checkout key and root identity to its opaque public reference. */
+  readonly checkoutRef?: (checkoutKey: string, checkoutRootId?: string) => string;
 }
 
 type RootRuntime = TaskRuntime<V2RootTaskInput, V2RootCheckpoint, V2RootTaskResult, object>;
@@ -310,6 +331,37 @@ interface RootDocsSnapshot {
 function failure(code: V2ErrorCode, message: string): Failure {
   const clean = message.replaceAll("\0", " ").slice(0, 500);
   return { code, message: clean.length === 0 ? code : clean };
+}
+
+function maybeAppendCheckoutHeldEvent(
+  historyDraft: V2HistoryDocumentValue,
+  eventsDraft: EventsDocumentValue,
+  attempt: import("./documents.js").V2WorkerAttemptState | undefined,
+  wasHeld: boolean,
+  at: number,
+  limits: V2PolicyLimits,
+  services: V2RootTaskServices,
+): void {
+  if (wasHeld || attempt === undefined || attempt.inspectionHold !== true) return;
+  const key = attempt.checkout?.key;
+  if (key === undefined || attempt.generation === undefined || attempt.generation < 1) return;
+  if (!isAgentWriteMode(attempt.workerWriteMode)) return;
+  if (services.checkoutRef === undefined) return;
+  appendRunEvent(
+    historyDraft,
+    eventsDraft,
+    {
+      kind: "checkout_held",
+      operationKey: attempt.operationKey,
+      attemptId: attempt.launchId,
+      mode: attempt.workerWriteMode,
+      generation: attempt.generation,
+      checkout: services.checkoutRef(key, attempt.checkout?.rootId),
+      reason: "inspection_hold",
+    },
+    at,
+    limits,
+  );
 }
 
 function validatedFailure(value: unknown, fallbackMessage: string): Failure {
@@ -915,7 +967,8 @@ function buildReplayCommandEnvelope(
 ): CommandEnvelope {
   if (draft.kind === "agent") {
     const schema: SchemaDescriptor = validateSchemaDescriptor(draft.schema);
-    const args = validateJsonValue(draft.args, { maxDepth: JSON_MAX_DEPTH });
+    const rawArgs = validateJsonValue(draft.args, { maxDepth: JSON_MAX_DEPTH });
+    const args = normalizeAgentCommandArgs(rawArgs) as unknown as JsonValue;
     const argDigest = canonicalJsonDigest(args, { maxDepth: JSON_MAX_DEPTH });
     const sDigest = schemaDigest(schema);
     return validateCommandEnvelope({
@@ -1047,6 +1100,14 @@ function validateEvaluatorOutcome(
   }
   // blocked
   const pendingEntries = history.entries.filter((entry) => entry.status === "pending");
+  for (const entry of pendingEntries) {
+    if (entry.kind !== "agent") continue;
+    try {
+      agentWriteModeOfArgs(entry.args);
+    } catch {
+      return { ok: false, failure: failure("invalid_run_state", "pending agent intent is invalid") };
+    }
+  }
   const pendingKeys: string[] = [];
   const pendingSeen = new Set<string>();
   for (const key of outcome.pendingKeys) {
@@ -1234,6 +1295,12 @@ function newOperationEntry(
   childTaskId: string,
   authorization: V2DispatchAuthorizationEntry,
 ): V2HistoryEntryValue {
+  if (!isAgentWriteMode(authorization.workerWriteMode)) {
+    throw new ArgosV2Error(
+      "invalid_run_state",
+      "agent dispatch authorization is missing its resolved write mode",
+    );
+  }
   const key = operationKey(command);
   return {
     key,
@@ -1247,8 +1314,10 @@ function newOperationEntry(
     schemaDigest: command.schemaDigest,
     executor: authorization.executor,
     target: authorization.target,
+    workerWriteMode: authorization.workerWriteMode,
     exclusiveCheckout: authorization.exclusiveCheckout === true,
     reservationReleased: false,
+    workerReserved: false,
     branchCount: null,
     concurrency: null,
     gateId: null,
@@ -1843,6 +1912,7 @@ export function createWorkflowRootTaskDefinition(
           interface AdmittedCommand {
             readonly command: CommandEnvelope;
             readonly authorization: V2DispatchAuthorizationEntry;
+            readonly maxActive?: number;
           }
           const admitted: AdmittedCommand[] = [];
           let admittedAgents = 0;
@@ -1868,18 +1938,6 @@ export function createWorkflowRootTaskDefinition(
                   {
                     code: "worker_limit",
                     message: `parallel concurrency ${String(command.concurrency)} exceeds the frozen worker cap`,
-                  },
-                  commandLimits,
-                );
-              }
-              if (
-                authorization.workerWriteMode === "isolated-worktree" &&
-                command.branchCount > 0
-              ) {
-                return await failTerminalDispatch(
-                  {
-                    code: "write_mode_unsupported",
-                    message: "isolated-worktree parallel work requires a verified per-branch checkout",
                   },
                   commandLimits,
                 );
@@ -1920,19 +1978,30 @@ export function createWorkflowRootTaskDefinition(
                 authorization.maxConcurrentWorkers ?? commandLimits.maxConcurrentWorkersPerRun,
               ),
             );
-            const reservation = reserveAgentOperation(reservations, commandLimits, maxActive);
-            if (!reservation.ok) {
-              if (reservation.kind === "capacity") break;
-              return await failTerminalDispatch(reservation.failure, commandLimits);
+            if (reservations.operations + 1 > commandLimits.maxOperations) {
+              return await failTerminalDispatch(
+                {
+                  code: "operation_limit",
+                  message: `run operation limit ${String(commandLimits.maxOperations)} reached`,
+                },
+                commandLimits,
+              );
             }
-            const homeFailure = checkHomeWorkerCapacity(homeActive, commandLimits);
+            const attemptCap = commandLimits.maxAttemptsPerCall * Math.max(1, commandLimits.maxOperations);
+            if (reservations.attempts + admittedAgents + 1 > attemptCap) {
+              return await failTerminalDispatch(
+                { code: "attempt_limit", message: "run attempt budget is exhausted" },
+                commandLimits,
+              );
+            }
+            if (reservations.activeWorkers + admittedAgents + 1 > maxActive) break;
+            const homeFailure = checkHomeWorkerCapacity(homeActive + admittedAgents, commandLimits);
             if (homeFailure !== null) {
               return await failTerminalDispatch(homeFailure, commandLimits);
             }
-            reservations = reservation.reservations;
-            homeActive += 1;
+            reservations = { ...reservations, operations: reservations.operations + 1 };
             admittedAgents += 1;
-            admitted.push({ command, authorization });
+            admitted.push({ command, authorization, maxActive });
           }
           admittedOperationKeys = admitted.map((entry) => operationKey(entry.command));
           if (admitted.length === 0) {
@@ -2136,10 +2205,149 @@ export function createWorkflowRootTaskDefinition(
               );
             }
           }
-          if (admittedAgents > 0) {
-            await changeHomeCapacity(tx, admittedAgents);
-          }
           drafts.history.reservations = reservations;
+          const runCheckout =
+            drafts.run.checkout === undefined
+              ? undefined
+              : requireCheckoutIdentity(drafts.run.checkout, "run checkout identity");
+          const checkoutKey = runCheckout?.key ?? drafts.run.projectRoot;
+          const checkoutRootId = runCheckout?.rootId;
+          const queuedAgents: Array<{
+            readonly command: Extract<CommandEnvelope, { readonly kind: "agent" }>;
+            readonly authorization: V2DispatchAuthorizationEntry;
+            readonly entry: V2HistoryEntryValue;
+            readonly maxActive: number;
+          }> = [];
+          for (const item of admitted) {
+            if (item.command.kind !== "agent") continue;
+            const entry = drafts.history.entries.find(
+              (candidate) => candidate.key === operationKey(item.command),
+            );
+            if (entry === undefined) {
+              return await failTerminalDispatch(
+                { code: "internal_error", message: "agent operation entry was not committed" },
+                effectiveLimits,
+              );
+            }
+            const auth = item.authorization;
+            if (!isAgentWriteMode(auth.workerWriteMode)) {
+              return await failTerminalDispatch(
+                { code: "invalid_run_state", message: "agent dispatch authorization is missing its resolved write mode" },
+                effectiveLimits,
+              );
+            }
+            const launchId = entry.launchIds[entry.launchIds.length - 1] as string;
+            await enqueueCheckoutRequest(tx, {
+              runId,
+              operationKey: entry.key,
+              branchPath: entry.branchPath,
+              ordinal: entry.ordinal,
+              attempt: entry.attempt,
+              checkoutKey,
+              ...(checkoutRootId === undefined ? {} : { checkoutRootId }),
+              mode: auth.workerWriteMode,
+              exclusive: auth.exclusiveCheckout === true,
+              maxActive: Math.max(1, item.maxActive ?? effectiveLimits.maxConcurrentWorkersPerRun),
+              createdAt: commitNow,
+              deadlineAt: drafts.history.deadlineAt,
+            });
+            queuedAgents.push({ command: item.command, authorization: auth, entry, maxActive: Math.max(1, item.maxActive ?? effectiveLimits.maxConcurrentWorkersPerRun) });
+          }
+          const submitted = drafts.run.submittedOptions;
+          const requireCostCap =
+            typeof submitted === "object" &&
+            submitted !== null &&
+            !Array.isArray(submitted) &&
+            (submitted as Record<string, unknown>)["requireCostCap"] === true;
+          for (const item of queuedAgents) {
+            if (item.authorization.attemptCapable === true && runCheckout === undefined) continue;
+            const entry = item.entry;
+            const auth = item.authorization;
+            if (!isAgentWriteMode(auth.workerWriteMode)) continue;
+            const launchId = entry.launchIds[entry.launchIds.length - 1] as string;
+            const labels = deriveWorkerLabels({
+              runId,
+              operationKey: entry.key,
+              attempt: entry.attempt,
+              launchId,
+              executor: auth.executor as WorkerAttemptIdentity["executor"],
+              target: auth.target,
+              projectRoot: drafts.run.projectRoot,
+              workerWriteMode: auth.workerWriteMode,
+            });
+            const name = deriveWorkerName(launchId);
+            let attemptRequest: (WorkerAttemptIdentity & { readonly checkout: CheckoutIdentitySnapshot }) | null = null;
+            if (auth.attemptCapable === true && runCheckout !== undefined) {
+              const schema = storedSchemaDescriptor(entry.schema);
+              if (schema === null) {
+                return await failTerminalDispatch(
+                  { code: "invalid_run_state", message: "agent operation intent has no schema" },
+                  effectiveLimits,
+                );
+              }
+              attemptRequest = {
+                runId,
+                operationKey: entry.key,
+                invocationId: entry.invocationId,
+                branchPath: entry.branchPath,
+                ordinal: entry.ordinal,
+                kind: "agent",
+                attempt: entry.attempt,
+                launchId,
+                executor: auth.executor as WorkerAttemptIdentity["executor"],
+                target: auth.target,
+                role: auth.role,
+                args: entry.args,
+                schema,
+                argDigest: entry.argDigest,
+                schemaDigest: entry.schemaDigest ?? "",
+                projectRoot: drafts.run.projectRoot,
+                projectMatchedRoot: drafts.run.projectMatchedRoot,
+                checkout: copyCheckoutIdentity(runCheckout),
+                workerWriteMode: auth.workerWriteMode,
+                exclusiveCheckout: auth.exclusiveCheckout === true,
+                limits: auth.limits,
+                deadlineAt: drafts.history.deadlineAt,
+                requireCostCap,
+                name,
+                labels,
+              };
+            }
+            const admittedCheckout = await admitCheckoutRequest(tx, {
+              runId,
+              operationKey: entry.key,
+              branchPath: entry.branchPath,
+              ordinal: entry.ordinal,
+              attempt: entry.attempt,
+              launchId,
+              checkoutKey,
+              ...(checkoutRootId === undefined ? {} : { checkoutRootId }),
+              mode: auth.workerWriteMode,
+              exclusive: auth.exclusiveCheckout === true,
+              maxActive: item.maxActive,
+              limits: auth.limits,
+              now: commitNow,
+              deadlineAt: drafts.history.deadlineAt,
+              name,
+              labels,
+              route: auth.routingDigest ?? null,
+              history: drafts.history,
+              entry,
+              allowEnqueue: true,
+            });
+            if (admittedCheckout.kind === "fatal") {
+              return await failTerminalDispatch(admittedCheckout.failure, effectiveLimits);
+            }
+            if (admittedCheckout.kind === "waiting") continue;
+            if (attemptRequest !== null) {
+              recordWorkerAttemptIntent(drafts.history, attemptRequest, commitNow, {
+                generation: admittedCheckout.generation,
+                routingDigest: auth.routingDigest ?? null,
+                exclusiveCheckout: auth.exclusiveCheckout === true,
+                checkoutHeld: true,
+              });
+            }
+          }
           drafts.history.started = true;
           drafts.history.updatedAt = commitNow;
           const pendingAfter = drafts.history.entries
@@ -2391,10 +2599,12 @@ export function createWorkflowRootTaskDefinition(
           }
           if (updates.length === 0) {
             if (drafts.history.status !== "suspended") {
-              drafts.history.status = "running";
+              const nextStatus = deriveActiveRunStatus(drafts.history);
+              drafts.history.status = nextStatus;
               drafts.history.updatedAt = commitNow;
-              drafts.run.status = "running";
+              drafts.run.status = nextStatus;
               drafts.run.updatedAt = commitNow;
+              drafts.run.cursor = drafts.history.cursor;
             }
             return {
               status: "running",
@@ -2448,7 +2658,16 @@ export function createWorkflowRootTaskDefinition(
             };
           }
           const eventsNeeded = processed.length;
-          const processedAgents = processed.filter((update) => update.entry.kind === "agent").length;
+          const releasesReservation = (entry: V2HistoryEntryValue): boolean => {
+            if (entry.kind !== "agent") return true;
+            const launchId = entry.launchIds[entry.launchIds.length - 1];
+            const attempt =
+              launchId === undefined ? undefined : findWorkerAttempt(drafts.history, launchId);
+            return attempt === undefined || attemptStopVerified(attempt);
+          };
+          const processedAgents = processed.filter(
+            (update) => update.entry.kind === "agent" && releasesReservation(update.entry),
+          ).length;
           const tentativeReservations = { ...drafts.history.reservations };
           tentativeReservations.activeWorkers = Math.max(
             0,
@@ -2462,7 +2681,7 @@ export function createWorkflowRootTaskDefinition(
               status: update.status,
               result: update.result,
               failure: update.failure,
-              reservationReleased: true,
+              reservationReleased: releasesReservation(entry) ? true : entry.reservationReleased,
             };
           });
           const tentativeHistory: V2HistoryDocumentValue = {
@@ -2631,16 +2850,10 @@ export function createWorkflowRootTaskDefinition(
             readonly launchId: string;
             readonly oldAttempt: number;
             readonly failureRecord: Failure;
-            readonly reservations?: {
-              readonly operations: number;
-              readonly workers: number;
-              readonly attempts: number;
-              readonly activeWorkers: number;
-            };
             readonly release: boolean;
           }
           const plans: RetryPlan[] = [];
-          let plannedReservations = { ...drafts.history.reservations };
+          let plannedAttempts = drafts.history.reservations.attempts;
           for (const target of targets) {
             const entry = drafts.history.entries.find(
               (candidate) => candidate.key === target.operationKey,
@@ -2682,17 +2895,20 @@ export function createWorkflowRootTaskDefinition(
             const cleanupResolved = attempt.handle === null || attempt.cleanup === "done";
             const retryReservation =
               retryable && cleanupResolved
-                ? reserveRetryAttempt(plannedReservations, limits, entry.attempts)
+                ? reserveRetryAttempt(
+                    { ...drafts.history.reservations, attempts: plannedAttempts },
+                    limits,
+                    entry.attempts,
+                  )
                 : null;
             if (retryReservation !== null && retryReservation.ok) {
-              plannedReservations = retryReservation.reservations;
+              plannedAttempts = retryReservation.reservations.attempts;
               plans.push({
                 kind: "retry",
                 entry,
                 launchId: target.launchId,
                 oldAttempt: entry.attempt,
                 failureRecord,
-                reservations: retryReservation.reservations,
                 release: false,
               });
             } else {
@@ -2726,6 +2942,8 @@ export function createWorkflowRootTaskDefinition(
                     failure: plan.failureRecord,
                   },
                 ],
+                workerReserved: false,
+                reservationReleased: true,
               };
             }
             return {
@@ -2737,9 +2955,15 @@ export function createWorkflowRootTaskDefinition(
             };
           });
           const releasedFails = plans.filter((plan) => plan.kind === "fail" && plan.release).length;
+          const releasedRetries = plans.filter(
+            (plan) => plan.kind === "retry" && plan.entry.reservationReleased !== true,
+          ).length;
           const tentativeReservations = {
-            ...plannedReservations,
-            activeWorkers: Math.max(0, plannedReservations.activeWorkers - releasedFails),
+            ...drafts.history.reservations,
+            activeWorkers: Math.max(
+              0,
+              drafts.history.reservations.activeWorkers - releasedFails - releasedRetries,
+            ),
           };
           const tentativeHistory: V2HistoryDocumentValue = {
             ...(JSON.parse(JSON.stringify(drafts.history)) as V2HistoryDocumentValue),
@@ -2779,6 +3003,27 @@ export function createWorkflowRootTaskDefinition(
             if (plan.kind === "retry") {
               const newAttempt = plan.oldAttempt + 1;
               const newLaunchId = `${entry.key}#${String(newAttempt)}`;
+              const legacyOmittedMode = entry.workerWriteMode === undefined;
+              if (!legacyOmittedMode && !isAgentWriteMode(entry.workerWriteMode)) {
+                markRunFailed(
+                  drafts.history,
+                  drafts.run,
+                  drafts.events,
+                  { code: "invalid_run_state", message: "retry operation write mode is invalid" },
+                  commitNow,
+                  limits,
+                );
+                await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
+                return terminalOutcomeFromHistory(drafts.history);
+              }
+              const retryMode: WorkerWriteMode = legacyOmittedMode
+                ? "read-only"
+                : (entry.workerWriteMode as WorkerWriteMode);
+              const retryExclusive =
+                retryMode !== "read-only" ? true : entry.exclusiveCheckout === true;
+              // Release the prior resolved ownership/slot before queueing the retry. The new
+              // attempt is charged only when the retry ticket is admitted.
+              await releaseSettledEntryResources(tx, drafts.history, entry, commitNow);
               const modifiedEntry: V2HistoryEntryValue = {
                 ...(JSON.parse(JSON.stringify(entry)) as V2HistoryEntryValue),
                 attempt: newAttempt,
@@ -2792,6 +3037,8 @@ export function createWorkflowRootTaskDefinition(
                     failure: plan.failureRecord,
                   },
                 ],
+                workerReserved: false,
+                reservationReleased: true,
               };
               const newChildInput: V2OperationTaskInput = {
                 runId,
@@ -2806,11 +3053,27 @@ export function createWorkflowRootTaskDefinition(
                 ownership: { kind: "task" as const, taskId: task.id },
               });
               modifiedEntry.childTaskId = String(newChildId);
+              const retryCheckout =
+                drafts.run.checkout === undefined
+                  ? undefined
+                  : requireCheckoutIdentity(drafts.run.checkout, "run checkout identity");
+              await enqueueCheckoutRequest(tx, {
+                runId,
+                operationKey: entry.key,
+                branchPath: entry.branchPath,
+                ordinal: entry.ordinal,
+                attempt: newAttempt,
+                checkoutKey: retryCheckout?.key ?? drafts.run.projectRoot,
+                ...(retryCheckout === undefined ? {} : { checkoutRootId: retryCheckout.rootId }),
+                mode: retryMode,
+                exclusive: retryExclusive,
+                maxActive: retryExclusive ? 1 : limits.maxConcurrentWorkersPerRun,
+                chargeWorker: false,
+                chargeAttempt: true,
+                createdAt: commitNow,
+                deadlineAt: drafts.history.deadlineAt,
+              });
               Object.assign(entry, modifiedEntry);
-              drafts.history.reservations = {
-                ...drafts.history.reservations,
-                attempts: plan.reservations?.attempts ?? drafts.history.reservations.attempts,
-              };
               retriedAny = true;
             } else {
               entry.status = "failed";
@@ -2895,13 +3158,18 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
         const docs = await snapshotRootDocs(operationRuntime, input.runId, context);
         const commitAborted = async (): Promise<void> => {
           await operationRuntime.commit(
-            () => ({
-              status: "terminal" as const,
-              outcome: {
-                status: "aborted" as const,
-                result: { cancelled: true } as unknown as JsonValue,
-              },
-            }),
+            async (tx: Tx) => {
+              if (input.kind === "agent") {
+                await removeCheckoutQueueRequest(tx, input.runId, input.operationKey, input.attempt);
+              }
+              return {
+                status: "terminal" as const,
+                outcome: {
+                  status: "aborted" as const,
+                  result: { cancelled: true } as unknown as JsonValue,
+                },
+              };
+            },
             context,
           );
         };
@@ -2957,6 +3225,11 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 input.runId,
                 emptyHistoryDocSeed(input.runId),
               )) as unknown as V2HistoryDocumentValue;
+              const eventsDraft = (await tx.doc(
+                EventsDocumentFamily,
+                input.runId,
+                emptyEventsDocSeed(input.runId),
+              )) as unknown as EventsDocumentValue;
               validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, input.runId);
               if (historyDraft.fence.cancelled || isTerminalStatus(historyDraft.status)) {
                 return {
@@ -2974,6 +3247,12 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   : fail;
               const attempt = findWorkerAttempt(historyDraft, input.launchId);
               if (attempt !== undefined) {
+                const wasHeld = attempt.inspectionHold === true;
+                const possibleLaunch = attemptHasPossibleWorker(attempt);
+                const inspectionHold =
+                  possibleLaunch &&
+                  attempt.handle !== null &&
+                  attempt.workerWriteMode !== "read-only";
                 markWorkerAttemptOutcome(
                   historyDraft,
                   input.launchId,
@@ -2981,11 +3260,26 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                     phase: "failed",
                     failure: effectiveFail,
                     retryEligible: false,
-                    cleanup: attempt.handle === null ? "none" : "pending",
+                    cleanup: possibleLaunch ? "pending" : "none",
+                    ...(inspectionHold ? { inspectionHold: true } : {}),
                   },
                   commitNow,
                 );
+                maybeAppendCheckoutHeldEvent(
+                  historyDraft,
+                  eventsDraft,
+                  attempt,
+                  wasHeld,
+                  commitNow,
+                  limitsForRun(docs.run),
+                  services,
+                );
               }
+              const fatalEntry = historyDraft.entries.find((candidate) => candidate.key === input.operationKey);
+              if (input.kind === "agent" && fatalEntry !== undefined) {
+                await releaseUnissuedEntryResources(tx, historyDraft, fatalEntry, commitNow);
+              }
+              await removeCheckoutQueueForRun(tx, input.runId);
               fenced = await fenceFatalRunFailure(
                 tx,
                 historyDraft,
@@ -3011,6 +3305,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
         const commitEnvelope = async (
           envelope: ResultEnvelope,
           attemptRetryEligible?: boolean,
+          outcomeValidParam?: boolean,
         ): Promise<void> => {
           let fenced = false;
           await operationRuntime.commit(
@@ -3020,6 +3315,11 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 input.runId,
                 emptyHistoryDocSeed(input.runId),
               )) as unknown as V2HistoryDocumentValue;
+              const eventsDraft = (await tx.doc(
+                EventsDocumentFamily,
+                input.runId,
+                emptyEventsDocSeed(input.runId),
+              )) as unknown as EventsDocumentValue;
               validateHistoryDocument(JSON.parse(JSON.stringify(historyDraft)) as unknown, input.runId);
               if (historyDraft.fence.cancelled || isTerminalStatus(historyDraft.status)) {
                 return {
@@ -3037,6 +3337,12 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 const commitNow = services.now();
                 const deadlineAttempt = findWorkerAttempt(historyDraft, input.launchId);
                 if (deadlineAttempt !== undefined) {
+                  const wasHeld = deadlineAttempt.inspectionHold === true;
+                  const possibleLaunch = attemptHasPossibleWorker(deadlineAttempt);
+                  const inspectionHold =
+                    possibleLaunch &&
+                    deadlineAttempt.handle !== null &&
+                    deadlineAttempt.workerWriteMode !== "read-only";
                   markWorkerAttemptOutcome(
                     historyDraft,
                     input.launchId,
@@ -3044,11 +3350,26 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                       phase: "failed",
                       failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
                       retryEligible: false,
-                      cleanup: deadlineAttempt.handle === null ? "none" : "pending",
+                      cleanup: possibleLaunch ? "pending" : "none",
+                      ...(inspectionHold ? { inspectionHold: true } : {}),
                     },
                     commitNow,
                   );
+                  maybeAppendCheckoutHeldEvent(
+                    historyDraft,
+                    eventsDraft,
+                    deadlineAttempt,
+                    wasHeld,
+                    commitNow,
+                    limitsForRun(docs.run),
+                    services,
+                  );
                 }
+                const deadlineEntry = historyDraft.entries.find((candidate) => candidate.key === input.operationKey);
+                if (input.kind === "agent" && deadlineEntry !== undefined) {
+                  await releaseUnissuedEntryResources(tx, historyDraft, deadlineEntry, commitNow);
+                }
+                await removeCheckoutQueueForRun(tx, input.runId);
                 fenced = await fenceFatalRunFailure(
                   tx,
                   historyDraft,
@@ -3070,8 +3391,12 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 };
               }
               const attempt = findWorkerAttempt(historyDraft, input.launchId);
+              if (input.kind === "agent") {
+                await removeCheckoutQueueRequest(tx, input.runId, input.operationKey, input.attempt);
+              }
               if (envelope.status === "settled") {
                 if (attempt !== undefined) {
+                  const possibleLaunch = attemptHasPossibleWorker(attempt);
                   markWorkerAttemptOutcome(
                     historyDraft,
                     input.launchId,
@@ -3079,8 +3404,9 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                       phase: "settled",
                       failure: null,
                       retryEligible: false,
-                      cleanup: attempt.handle === null ? "none" : "pending",
+                      cleanup: possibleLaunch ? "pending" : "none",
                       cleanupReason: null,
+                      durableOutcome: { status: "settled", value: envelope.value },
                     },
                     services.now(),
                   );
@@ -3094,21 +3420,55 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 };
               }
               if (attempt !== undefined) {
+                const wasHeld = attempt.inspectionHold === true;
+                const possibleLaunch = attemptHasPossibleWorker(attempt);
+                const writerPossible = possibleLaunch && attempt.workerWriteMode !== "read-only";
+                // Any failed writer outcome may have edited the checkout: no automatic retry and,
+                // once a worker handle is known, an invalid/timeout outcome keeps an inspection
+                // hold for Phase 6 instead of releasing the checkout.
+                const retryEligible =
+                  writerPossible
+                    ? false
+                    : attemptRetryEligible === true &&
+                      isRecoverableOperationFailure(envelope.failure.code);
+                const inspectionHold =
+                  writerPossible && attempt.handle !== null && outcomeValidParam !== true;
                 markWorkerAttemptOutcome(
                   historyDraft,
                   input.launchId,
                   {
                     phase: "failed",
                     failure: envelope.failure,
-                    retryEligible:
-                      attemptRetryEligible === true &&
-                      isRecoverableOperationFailure(envelope.failure.code),
-                    cleanup: attempt.handle === null ? "none" : "pending",
+                    retryEligible,
+                    cleanup: possibleLaunch ? "pending" : "none",
+                    durableOutcome:
+                      outcomeValidParam === true
+                        ? {
+                            status: "failed",
+                            failure: envelope.failure,
+                            retryEligible,
+                          }
+                        : null,
+                    ...(inspectionHold ? { inspectionHold: true } : {}),
                   },
                   services.now(),
                 );
+                maybeAppendCheckoutHeldEvent(
+                  historyDraft,
+                  eventsDraft,
+                  attempt,
+                  wasHeld,
+                  services.now(),
+                  limitsForRun(docs.run),
+                  services,
+                );
               }
               if (!isRecoverableOperationFailure(envelope.failure.code)) {
+                const fatalEntry = historyDraft.entries.find((candidate) => candidate.key === input.operationKey);
+                if (input.kind === "agent" && fatalEntry !== undefined) {
+                  await releaseUnissuedEntryResources(tx, historyDraft, fatalEntry, services.now());
+                }
+                await removeCheckoutQueueForRun(tx, input.runId);
                 fenced = await fenceFatalRunFailure(
                   tx,
                   historyDraft,
@@ -3162,6 +3522,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               const commitNow = services.now();
               const commitLimits = limitsForRun(drafts.run);
               if (commitNow >= drafts.history.deadlineAt) {
+                await removeCheckoutQueueForRun(tx, input.runId);
                 return {
                   status: "terminal" as const,
                   outcome: {
@@ -3178,6 +3539,9 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
               const publicReason =
                 suspension.reason.replaceAll("\0", " ").slice(0, 500) || suspension.code;
+              if (input.kind === "agent") {
+                await removeCheckoutQueueRequest(tx, input.runId, input.operationKey, input.attempt);
+              }
               const suspendedAttempt = findWorkerAttempt(drafts.history, input.launchId);
               if (suspendedAttempt !== undefined) {
                 const cleanup =
@@ -3199,6 +3563,14 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 );
                 if (cleanup === "unresolved") {
                   recordUnresolvedWorker(drafts.history, suspendedAttempt, publicReason, commitNow);
+                }
+              }
+              if (input.kind === "agent") {
+                const suspendedEntry = drafts.history.entries.find(
+                  (candidate) => candidate.key === input.operationKey,
+                );
+                if (suspendedEntry !== undefined) {
+                  await releaseUnissuedEntryResources(tx, drafts.history, suspendedEntry, commitNow);
                 }
               }
               markRunSuspended(
@@ -3445,6 +3817,14 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           );
           return;
         }
+        if (entry.kind === "agent") {
+          try {
+            agentWriteModeOfArgs(entry.args);
+          } catch {
+            await commitFatal(failure("invalid_run_state", "operation intent arguments are invalid"));
+            return;
+          }
+        }
         const now = services.now();
         if (now >= docs.history.deadlineAt) {
           await commitFatal(failure("run_deadline_exceeded", "the run deadline elapsed"));
@@ -3513,6 +3893,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
             ? {
                 kind: "result",
                 envelope: failedResultEnvelope(docs.history.runId, entry, { code, message }),
+                outcomeValid: false,
               }
             : { kind: "fatal", failure: failure(code, "operation failed") };
         } else {
@@ -3541,7 +3922,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           await commitFatal(failure("invalid_result", "operation result envelope is invalid"));
           return;
         }
-        await commitEnvelope(envelope, execution.retryEligible);
+        await commitEnvelope(envelope, execution.retryEligible, execution.outcomeValid);
       },
     },
     abort: async (_task, runtime, context) => {

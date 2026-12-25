@@ -179,6 +179,16 @@ export type WorkerCleanupResult =
   | { readonly status: "unresolved"; readonly reason: string };
 
 /**
+ * Durable stop-evidence context for destructive cleanup. `stopVerified` preserves any earlier
+ * positive stop proof; `recordStop` durably persists positive stop evidence before the adapter
+ * removes the last external record.
+ */
+export interface WorkerCleanupContext {
+  readonly stopVerified: boolean;
+  readonly recordStopVerified: () => Promise<void>;
+}
+
+/**
  * Phase 10 worker adapter capability contract. The daemon freezes the request before calling
  * `adopt`/`launch`, serializes authorization + send initiation with the cancellation fence, and
  * performs destructive `cleanup` only after durable settlement.
@@ -211,7 +221,11 @@ export interface WorkerAttemptAdapter {
   /** Read exactly one bounded structured result against the frozen schema after a clean exit. */
   result(request: WorkerAttemptIdentity, handle: WorkerHandle): Promise<WorkerAttemptOutcome>;
   /** Destructive cleanup called only after durable settlement (kill then remove for hc). */
-  cleanup(request: WorkerAttemptIdentity, handle: WorkerHandle): Promise<WorkerCleanupResult>;
+  cleanup(
+    request: WorkerAttemptIdentity,
+    handle: WorkerHandle,
+    context?: WorkerCleanupContext,
+  ): Promise<WorkerCleanupResult>;
 }
 
 export type WorkerAdapterPort = WorkerPort | WorkerAttemptAdapter;

@@ -462,32 +462,53 @@ async function runCrashWindow(barrier: "after-intent" | "remote-created" | "afte
   await restarted.waitReady();
   const waited = await runCli(fixture, ["wait", runId, "--timeout", "2m", "--json"]);
   expect(waited.code, waited.stderr).toBe(0);
-  expect(JSON.parse(waited.stdout)).toMatchObject({
-    runId,
-    status: "completed",
-    terminal: true,
-    result: {
-      first: { step: 1, ok: true },
-      second: { step: 2, ok: true },
-      goal: barrier,
-    },
-  });
-  const ledger = ledgerRecords(fixture);
-  expect(ledger).toHaveLength(2);
-  expect(new Set(ledger.map((record) => record.name)).size).toBe(2);
-  expect(new Set(ledger.map((record) => record.labels["argos/v2/operation"]))).toEqual(
-    new Set([operationHash(runId, 0), operationHash(runId, 1)]),
-  );
-  const status = await runCli(fixture, ["status", runId, "--json"]);
-  expect(status.code, status.stderr).toBe(0);
-  const detail = JSON.parse(status.stdout) as {
-    readonly run: { readonly attempts: Array<{ readonly attempt: number; readonly cleanup: string }> };
-  };
-  expect(detail.run.attempts.every((attempt) => attempt.cleanup === "done")).toBe(true);
-  if (barrier === "after-settlement") {
-    // The first settled call was replayed from history without a second launch.
-    const firstAddress = before[0]?.address as string;
-    expect(ledger.filter((record) => record.address === firstAddress)).toHaveLength(1);
+  const waitedJson = JSON.parse(waited.stdout) as Record<string, unknown>;
+  if (barrier === "after-intent") {
+    // A possible launch with a later empty label scan holds the worker unresolved: no relaunch.
+    expect(waitedJson).toMatchObject({ runId, status: "suspended", terminal: false });
+    expect(ledgerRecords(fixture)).toHaveLength(0);
+    const status = await runCli(fixture, ["status", runId, "--json"]);
+    expect(status.code, status.stderr).toBe(0);
+    const detail = JSON.parse(status.stdout) as {
+      readonly run: {
+        readonly attempts: Array<{
+          readonly attempt: number;
+          readonly crossed: boolean;
+          readonly cleanup: string;
+        }>;
+      };
+    };
+    expect(detail.run.attempts).toHaveLength(1);
+    expect(detail.run.attempts[0]).toMatchObject({ crossed: true, cleanup: "unresolved" });
+    expect(ledgerRecords(fixture)).toHaveLength(0);
+  } else {
+    expect(waitedJson).toMatchObject({
+      runId,
+      status: "completed",
+      terminal: true,
+      result: {
+        first: { step: 1, ok: true },
+        second: { step: 2, ok: true },
+        goal: barrier,
+      },
+    });
+    const ledger = ledgerRecords(fixture);
+    expect(ledger).toHaveLength(2);
+    expect(new Set(ledger.map((record) => record.name)).size).toBe(2);
+    expect(new Set(ledger.map((record) => record.labels["argos/v2/operation"]))).toEqual(
+      new Set([operationHash(runId, 0), operationHash(runId, 1)]),
+    );
+    const status = await runCli(fixture, ["status", runId, "--json"]);
+    expect(status.code, status.stderr).toBe(0);
+    const detail = JSON.parse(status.stdout) as {
+      readonly run: { readonly attempts: Array<{ readonly attempt: number; readonly cleanup: string }> };
+    };
+    expect(detail.run.attempts.every((attempt) => attempt.cleanup === "done")).toBe(true);
+    if (barrier === "after-settlement") {
+      // The first settled call was replayed from history without a second launch.
+      const firstAddress = before[0]?.address as string;
+      expect(ledger.filter((record) => record.address === firstAddress)).toHaveLength(1);
+    }
   }
   await restarted.child.send({ kind: "v2.p17-rec.stop" });
   const deadline = Date.now() + 5_000;

@@ -20,6 +20,7 @@ import {
   GATE_CHOICES_LIMIT,
   GATE_QUESTION_LIMIT,
   OPERATION_KEY_LIMIT,
+  normalizeAgentCommandArgs,
   V2_CONTRACT_VERSION,
   V2_LIMITS,
   V2_PROTOCOL_MAJOR,
@@ -150,6 +151,7 @@ const BaseResponseFields = {
 const ReplayAgentArgsSchema = z.strictObject({
   role: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u),
   prompt: z.string(),
+  write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
 });
 const ReplayGateArgsSchema = z.strictObject({
   question: z
@@ -489,6 +491,22 @@ function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
     V2_LIMITS.maxJsonValueBytes,
     "history argument",
   );
+  if (entry.kind === "agent") {
+    let rawArgs: unknown;
+    try {
+      rawArgs = JSON.parse(entry.argCanonical) as unknown;
+      const normalized = normalizeAgentCommandArgs(rawArgs);
+      if (canonicalJson(normalized, { maxDepth: JSON_MAX_DEPTH }) !== entry.argCanonical) {
+        throw new ArgosV2Error(
+          "digest_mismatch",
+          "history argument canonical text does not match normalized agent arguments",
+        );
+      }
+    } catch (error) {
+      if (error instanceof ArgosV2Error && error.code === "digest_mismatch") throw error;
+      throw new ArgosV2Error("invalid_result", "agent replay history arguments are invalid");
+    }
+  }
   if (entry.schemaCanonical === null || entry.schemaDigest === null) {
     if (entry.schemaCanonical !== null || entry.schemaDigest !== null) {
       throw new ArgosV2Error("digest_mismatch", "history schema canonical and digest must agree");
@@ -566,6 +584,7 @@ function validateReplayCanonicalDigest(
 function validateReplayCommandDraft(command: ReplayCommandDraft): void {
   if (command.kind === "agent") {
     validateReplayValue(command.args, V2_LIMITS.maxJsonValueBytes, "command arguments");
+    normalizeAgentCommandArgs(command.args);
     validateSchemaDescriptor(command.schema);
     return;
   }

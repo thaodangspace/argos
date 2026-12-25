@@ -8,14 +8,18 @@
  */
 
 import type { GateDocumentValue } from "../durable/documents.js";
+import type { CheckoutAcknowledgementRecord } from "../durable/checkout.js";
 import type { GateDecisionRecord, GateDecisionRequestOptions } from "../durable/gates.js";
 import { ArgosV2Error } from "../errors.js";
 import {
+  CheckoutAcknowledgeParamsSchema,
+  CheckoutAcknowledgeResultSchema,
   GateDecideParamsSchema,
   GateDecideResultSchema,
   GateListParamsSchema,
   GateListResultSchema,
   parseStrictResult,
+  type CheckoutAcknowledgeResult,
   type GateDecideResult,
   type GateListResult,
 } from "./protocol.js";
@@ -29,12 +33,24 @@ export interface V2GateRpcHost {
     decision: string,
     options?: GateDecisionRequestOptions,
   ): Promise<GateDecisionRecord>;
+  acknowledgeCheckout?(
+    runId: string,
+    attempt: string,
+    generation: number,
+    checkout: string,
+  ): Promise<CheckoutAcknowledgementRecord>;
 }
 
-export type GateRpcMethod = "gate.list" | "gate.decide";
+export type GateRpcMethod = "gate.list" | "gate.decide" | "checkout.acknowledge";
 
 function requireMethod(method: string): GateRpcMethod {
-  if (method === "gate.list" || method === "gate.decide") return method;
+  if (
+    method === "gate.list" ||
+    method === "gate.decide" ||
+    method === "checkout.acknowledge"
+  ) {
+    return method;
+  }
   throw new ArgosV2Error("method_not_allowed", `unsupported daemon method ${method}`);
 }
 
@@ -42,7 +58,7 @@ export async function handleDecisionsRpc(
   method: GateRpcMethod,
   params: unknown,
   host: V2GateRpcHost,
-): Promise<GateListResult | GateDecideResult> {
+): Promise<GateListResult | GateDecideResult | CheckoutAcknowledgeResult> {
   const checked = requireMethod(method);
   switch (checked) {
     case "gate.list": {
@@ -94,6 +110,39 @@ export async function handleDecisionsRpc(
         },
         "internal_error",
         "gate.decide result",
+      );
+    }
+    case "checkout.acknowledge": {
+      const parsed = parseStrictResult(
+        CheckoutAcknowledgeParamsSchema,
+        params,
+        "invalid_params",
+        "checkout.acknowledge params",
+      );
+      if (host.acknowledgeCheckout === undefined) {
+        throw new ArgosV2Error(
+          "method_not_allowed",
+          "this daemon host cannot acknowledge checkout holds",
+        );
+      }
+      const acknowledged = await host.acknowledgeCheckout(
+        parsed.runId,
+        parsed.attempt,
+        parsed.generation,
+        parsed.checkout,
+      );
+      return parseStrictResult(
+        CheckoutAcknowledgeResultSchema,
+        {
+          runId: acknowledged.runId,
+          attempt: acknowledged.attempt,
+          generation: acknowledged.generation,
+          checkout: acknowledged.checkout,
+          acknowledgedAt: acknowledged.acknowledgedAt,
+          mode: acknowledged.mode,
+        },
+        "internal_error",
+        "checkout.acknowledge result",
       );
     }
   }

@@ -1,6 +1,6 @@
 # Argos v2 operator policy contract (`<v2-home>/policy.json`)
 
-2026-12-24 · Phase 4 feasibility contract plus Phase 7 production home/policy/admission and Phase 17 hc-only/retention hardening · **proposed apart from the approved defaults and operator decision B: approved execution uses the sampled 256 MiB workload-tree RSS monitor (not a hard cap; transient overshoot possible, no guaranteed polling latency); explicit hard-only requirements are refused**. **Scope change 2026-12-24:** `hc` is the only v2 backend; public operator policy accepts only `hc` and `hc/<template>` targets, while Paseo/Rex ports are deferred. The generic internal adapter registry and an explicit test-only executor seam remain for deterministic test doubles and mixed-access safety coverage only; they cannot be activated through `policy.json`, the CLI or the daemon.
+2026-12-24 · Phase 4 feasibility contract plus Phase 7 production home/policy/admission and Phase 17 hc-only/retention hardening; 2026-12-25 writable-workers candidate (`shared-checkout`) contract · **proposed apart from the approved defaults and operator decision B: approved execution uses the sampled 256 MiB workload-tree RSS monitor (not a hard cap; transient overshoot possible, no guaranteed polling latency); explicit hard-only requirements are refused**. **Scope change 2026-12-24:** `hc` is the only v2 backend; public operator policy accepts only `hc` and `hc/<template>` targets, while Paseo/Rex ports are deferred. The generic internal adapter registry and an explicit test-only executor seam remain for deterministic test doubles and mixed-access safety coverage only; they cannot be activated through `policy.json`, the CLI or the daemon.
 
 This document specifies the operator-owned configuration that authorizes projects, roles and
 executors for Argos v2. Phase 4 proves the validation and reload/revocation semantics with the
@@ -157,10 +157,82 @@ the compiler/evaluator and every descendant (not a hard cap).
   `worker_isolation_unsupported` because this release has no enforced worker isolation: worker
   processes launched through an executor can hold the operator's local authority, and a Git worktree
   only separates checkouts. Role names and post-run checks do not restrict that authority.
-- `write` is `read-only` or `isolated-worktree`; `shared` (or any other value) is rejected
-  `write_mode_unsupported`. `isolated-worktree` separates checkouts for trusted workers; it is not a
-  security sandbox and never turns an untrusted worker into a safe one. Shared writable checkouts
-  must be serialized or refused by later phases, not authorized by policy alone.
+- `write` is the **maximum** permitted access for every authorized role and root in that home:
+  `read-only`, `shared-checkout` (candidate enabled in Phase 7) or `isolated-worktree`; any other
+  value (for example `shared`) is rejected `write_mode_unsupported` when the policy is loaded (the
+  stable policy code covers an unsupported writable mode; a missing `write` field is
+  `policy_invalid`). `isolated-worktree` separates checkouts for trusted workers; it is not a
+  security sandbox and never turns an untrusted worker into a safe one.
+- **Per-call opt-in:** the optional own data property `write` on `ctx.agent` options selects the
+  call intent; omitted and explicit `read-only` normalize identically to the legacy reader bytes.
+  The role, prompt, model or template name cannot grant write access. A workflow that omits the
+  field gets a reader even when the operator enables writers. Typed examples:
+
+```ts
+const implementation = await ctx.agent({
+  role: 'implementer',
+  write: 'shared-checkout',
+  prompt: 'Implement phase 1 in the current checkout. Leave changes for review.',
+  output: z.object({ files: z.array(z.string()) }),
+});
+const review = await ctx.agent({
+  role: 'reviewer',
+  write: 'read-only', // or omit write
+  prompt: 'Review the current diff. Report issues without modifying files.',
+  output: z.object({ blocked: z.boolean(), summary: z.string() }),
+});
+```
+
+| Operator `workers.write` | Call omitted or `read-only` | Call `shared-checkout` | Call `isolated-worktree` |
+|---|---|---|---|
+| `read-only` | Reader | Deny (`policy_denied`, frozen/current grant) | Deny (`policy_denied`) |
+| `shared-checkout` | Reader | Exclusive writer | Deny (`policy_denied`) |
+| `isolated-worktree` | Preserve existing refusal for unsupported `hc` isolation | Deny (`policy_denied`) | Refuse before launch (`write_mode_unsupported`) |
+
+- **Frozen + current grants:** resolution takes the normalized call intent, the frozen policy grant
+  and the current reloaded grant. Shared requests require **both** grants `shared-checkout`; either
+  `read-only` denies without downgrade. An isolation requirement never turns into ordinary access;
+  an isolation grant does not authorize a shared request, and `hc` capability refusal of isolated
+  mode is `write_mode_unsupported` (distinct from policy denial). Grant expansion (frozen reader,
+  current shared) never elevates a run. Missing required policy fields fail validation; unknown
+  intent fails validation. Legacy histories with absent call intent replay as read-only with
+  unchanged artifact/receipt/history bytes; changing intent on replay diverges before dispatch.
+  Current policy revocations deny new dispatch but do not stop adoption/polling/cleanup of existing
+  workers.
+- **Boundary of the guarantee (candidate):** `hc` advertises access modes `read-only` and
+  `shared-checkout` with `enforcesReadOnly: false` and `enforcesWorktreeIsolation: false` (both
+  surfaced in `status`/`watch`); it refuses `isolated-worktree`. Argos authorizes declared intent and
+  schedules cooperating workers; readers are trusted, not confined, and tests, generators or
+  formatters that write count as writers. The grant covers every role/root in the home, so use a
+  dedicated narrowly rooted v2 home with trusted templates for pilots and never a second home on
+  the same checkout. No Claude permission switches or Herdr Core changes are added; the existing
+  trusted template, project cwd, permissions and protocol are used.
+- **Canonical checkout, queue and ownership:** writers require a verified canonical Git worktree
+  key (aliases/subdirectories collapse; distinct linked worktrees differ; non-Git writers refuse);
+  readers use the same key. Admission persists monotonic tickets before consuming worker slots or
+  attempts; omitted and explicit `read-only` declared-intent readers may overlap under either
+  ordinary `workers.write` grant even when the adapter cannot enforce read-only (both enforcement
+  flags remain false), while never overlapping an active exclusive writer or inspection hold, and a
+  queued writer precedes late readers. Old persisted exclusive reservations are preserved
+  conservatively rather than reinterpreted as readers. A held writer launch requires an exact
+  admitted exclusive owner/lease/generation match and a held reader an exact non-conflicting lease
+  match; stale callbacks have no effect. Ownership lasts through
+  verified stop/cleanup and restart. A possible writer launch that stopped without a valid outcome
+  (timeout, invalid output, cancel or lost reply) holds the checkout for inspection, suppresses
+  automatic retry, and is released only by authenticated `argos checkout acknowledge` bound to the
+  run, attempt, generation, opaque checkout reference and verified termination; acknowledgement
+  leaves failure intact and is not retry. Stale/mismatched/live/unverified acknowledgements fail
+  `request_conflict` (validation exit 2). Never auto-reset, clean, stash, commit or discard edits.
+- **Upgrade drain and rollback:** legacy live owners without versioned checkout identity that cannot
+  be mapped keep their old key and raise a home-wide writer activation barrier until drained or
+  reconciled; fail closed on contradictory owners. Do not enable writers or downgrade a daemon while
+  unresolved live writer records remain. Rollback first revokes shared access (`workers.write:
+  "read-only"`), confirms queued writers cannot launch and new writer calls fail `policy_denied`,
+  drains/reconciles existing owners, inspects/acknowledges holds when termination is verified, and
+  only then considers a compatible downgrade while preserving private history and checkout edits.
+  The reservation covers one attempt including cleanup, not a phase-wide lease; other runs may
+  intervene between calls, external terminals/other homes/shared refs/detached children are outside
+  coordination.
 
 ### `approvals`: voluntary gates only
 
@@ -259,22 +331,36 @@ the compiler/evaluator and every descendant (not a hard cap).
 | `policy_too_large` | policy file exceeds `64 KiB` |
 | `home_invalid` / `home_not_owned` / `home_permissions` | bad v2 home path/owner/mode, canonical resolved v1 exclusion, missing/malformed/mismatched v2 storage identity marker, symlinked or hardlinked storage |
 | `project_not_allowed` | real cwd not equal to/inside any allowed real root |
-| `policy_denied` | missing role grant, or frozen grant no longer matches current policy |
+| `policy_denied` | missing role grant, revoked/changed frozen grant, or call intent not permitted by frozen/current write grant |
 | `mandatory_approval_unsupported` | policy requires mandatory human approval |
 | `worker_isolation_unsupported` | policy requests untrusted/isolated workers without enforced isolation |
-| `write_mode_unsupported` | policy requests a write mode outside read-only / isolated-worktree |
+| `write_mode_unsupported` | policy requests a write mode outside read-only/shared-checkout/isolated-worktree, or an adapter capability refuses the resolved mode (for example `hc` isolation) |
 | `limit_exceeds_ceiling` | policy limit above the approved/proposed ceiling |
 | `limit_broadening` | program options try to exceed the policy limit |
 | `hard_tree_rss_cap_unsupported` | an explicit hard-only requirement (`requireHardTreeRssCap`) cannot be met because no proven unprivileged kernel hard aggregate-RSS mechanism exists; refused before any launch, no sampling substitute |
 | `resource_monitor_unavailable` | workload-tree RSS accounting unavailable before launch (refused with zero launches) or incomplete/missing/zero-process accounting while active (aborts the tree) |
 | `memory_limit_exceeded` | observed aggregate workload-tree RSS exceeded the sampled threshold; kills the entire workload tree |
 | `invalid_request` | relative/non-directory cwd, invalid request id/source text, non-finite input, schema-invalid input or malformed admission options |
-| `request_conflict` | same home-scoped request id already admitted with a different canonical submitted payload (source bytes, real project, input or options) |
+| `request_conflict` | same home-scoped request id already admitted with a different canonical submitted payload (source bytes, real project, input or options), or stale/duplicate/mismatched/live/unverified checkout acknowledgement (validation exit 2) |
 | `resource_limit_unavailable` | a required unsupported cost cap (`options.requireCostCap: true`) cannot be enforced without usage reporting, or (probe) the OS CPU limit could not be installed |
 | `source_too_large` / `json_too_large` / `artifact_too_large` / `schema_limit` | submitted source, canonical input, compiled artifact or input schema exceeds the current operator-policy byte/depth/node cap |
 | `event_too_large` / `event_queue_limit` | initial admission event exceeds `eventBytes`, or `queuedEvents` leaves no slot for the event plus the terminal failure reserve |
 | `lock_unavailable` | a closed admission host refuses further work |
 | `run_unknown` | a dispatch recheck named an unknown run |
+
+## Writable-workers candidate implementation (2026-12-25, Phase 7)
+
+The candidate enables `shared-checkout` in the `hc` adapter capability set and matching durable
+dispatch guards without changing the trusted template, project cwd, permissions, protocol or the
+two enforcement flags (`enforcesReadOnly: false`, `enforcesWorktreeIsolation: false`). Policy
+grants are home-wide maxima; the SDK optional `write` field is per-call opt-in. Canonical Git
+worktree resolution, alias/nested/symlink identity, durable ticket queues, exact exclusive
+lease/generation owner checks, verified-stop ownership, inspection holds, opaque checkout
+references and authenticated `argos checkout acknowledge` implement the scheduling/recovery
+contract; failed writer outcomes hold rather than retry and no automatic Git state mutation exists.
+Unmappable legacy live owners bar writer activation until drained/reconciled; old histories replay
+read-only with unchanged bytes. Evidence is in `docs/v2-release-evidence.md` and
+`docs/v2-writable-workers-evidence.md`; no release/rollout is authorized by this document.
 
 ## Phase 7 production implementation (2026-12-24)
 
@@ -317,14 +403,20 @@ and `packages/core/test/e2e/v2/admission.test.ts` (real isolated compiler, temp 
 - `loadV2Policy`/`validateV2Policy` enforce the strict six-key version-1 object, stable refusal
   codes, 64 KiB policy cap, `0600` (or stricter, no group/other bits) regular non-symlink
   file owned by the operator, canonicalized real roots, 1–64 own-key role grants, executor-prefixed
-  targets, trusted-only workers, read-only/isolated-worktree writes, voluntary approvals and every
-  finite positive limit at or below its ceiling. Project-local policy files are never authority.
+  targets, trusted-only workers, `read-only`/`shared-checkout`/`isolated-worktree` writes, voluntary
+  approvals and every finite positive limit at or below its ceiling. Project-local policy files are
+  never authority.
   Roles use a null-prototype map, so inherited names are denied unless explicitly declared.
 - `recheckCurrentGrant` reloads the file on every call; revocation, target changes, missing roles or
   an invalid policy edit fail closed, and restoring a valid file resumes checks against the frozen
   run. It requires the exact frozen canonical project (never following a redirect, even into another
-  allowed root) and intersects the frozen/current worker write mode, returning `workerWriteMode`;
-  an omitted frozen write mode defaults to the narrower `read-only`. `createPolicySnapshot` freezes
+  allowed root) and resolves a read-only call against frozen/current write grants, returning
+  `workerWriteMode`; an omitted frozen write mode defaults to the narrower `read-only`. Per-call
+  resolution for every dispatch/launch boundary uses `resolveWorkerAccess` (call intent + frozen and
+  current grants + adapter capabilities) and never downgrades a denial or promotes a reader.
+  Canonical checkout identity, durable queue/lease/owner generation, recovery holds and explicit
+  acknowledgement are specified in `docs/argos-v2.md`, `docs/architecture.md` and
+  `docs/v2-security.md`. `createPolicySnapshot` freezes
   normalized roots, roles, workers, approvals and effective limits as plain JSON provenance.
 - `validatePolicyLimits`, `narrowLimits` (narrow only; `limit_broadening` above a policy value) and
   `tightenLimits` (dispatch rechecks take the minimum of frozen and current values) bound all limit
@@ -402,8 +494,10 @@ and `packages/core/test/e2e/v2/admission.test.ts` (real isolated compiler, temp 
   run data. It is read `0600` from a `0700` home and its content is never logged by default.
 - Policy loading is independent of the daemon startup cwd; only the operator-owned v2 home supplies
   authority. A project cannot grant itself a role, target, write mode, approval bypass or limit.
-- Mandatory approval, untrusted workers, shared writes and unsupported cost caps are refused before
-  any task, worktree or external call.
+- Mandatory approval, untrusted workers, unsupported write modes and unsupported cost caps are
+  refused before any task, worktree or external call. A candidate `shared-checkout` grant is a
+  trusted-worker scheduling intent, never a sandbox: use a dedicated narrow home, and remember that
+  readers, tests, generators and formatters are not confined.
 - The Phase 4 probe uses only synthetic roots/targets and temp homes; no real project, executor,
   credential or v1 state is opened. Ownership uses the E2E-only native addon compiled from
   `packages/core/test/e2e/v2/probes/native.c`; no Python helper holds the lock, and the addon is not
