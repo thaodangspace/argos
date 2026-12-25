@@ -955,9 +955,10 @@ export class V2Host {
    * Rebuild the shared home worker/checkout capacity from the authoritative per-run histories in
    * one serialized transaction. Every indexed history must be readable and valid (fail closed,
    * never silently dropping a live reservation). Legacy live owners without a versioned checkout
-   * snapshot are mapped conservatively; unprovable mappings keep their old key and raise a
-   * home-wide writer barrier until the owning attempts drain/reconcile. Contradictory owners fail
-   * the startup closed.
+   * snapshot keep their old path key with no inferred root identity and raise a home-wide writer
+   * barrier until every owning attempt verifiably drains/reconciles; the current project path is
+   * never used to infer historical identity. Contradictory verified owners fail startup closed,
+   * while multiple legacy owners on distinct old paths may coexist under the shared barrier.
    */
   async #ensureHomeCapacity(): Promise<void> {
     let nextBarrierActive = false;
@@ -972,12 +973,13 @@ export class V2Host {
         const checkoutLeases: Record<string, V2CheckoutLease> = {};
         const queueHistories = new Map<string, ReconcileQueueHistory>();
         const barrierLaunches = new Set<string>();
-        const ownerScopes = new Map<string, { readonly checkoutKey: string; readonly checkoutRootId?: string; readonly exclusive: boolean }>();
+        const ownerScopes = new Map<string, { readonly checkoutKey: string; readonly checkoutRootId?: string; readonly exclusive: boolean; readonly legacyUnmappable: boolean }>();
         const addOwner = (
           key: string,
           rootId: string | undefined,
           launchId: string,
           exclusive: boolean,
+          legacyUnmappable = false,
         ): void => {
           if (Object.prototype.hasOwnProperty.call(checkoutOwners, launchId)) {
             throw new ArgosV2Error(
@@ -1001,7 +1003,11 @@ export class V2Host {
                 scope,
               )
             ) {
-              if (existing.exclusive || exclusive) {
+              const bothLegacyDistinct =
+                existing.legacyUnmappable &&
+                legacyUnmappable &&
+                existing.checkoutKey !== key;
+              if ((existing.exclusive || exclusive) && !bothLegacyDistinct) {
                 throw new ArgosV2Error(
                   "invalid_run_state",
                   existing.exclusive
@@ -1021,15 +1027,16 @@ export class V2Host {
           if (exclusive) exclusiveCheckouts[key] = launchId;
           checkoutWorkers[key] = workers + 1;
           checkoutOwners[launchId] = key;
-          ownerScopes.set(launchId, { ...scope, exclusive });
+          ownerScopes.set(launchId, { ...scope, exclusive, legacyUnmappable });
         };
         const addLeaseOwner = (
           key: string,
           rootId: string | undefined,
           history: V2HistoryDocumentValue,
           attempt: import("./documents.js").V2WorkerAttemptState,
+          legacyUnmappable = false,
         ): void => {
-          addOwner(key, rootId, attempt.launchId, attempt.exclusiveCheckout);
+          addOwner(key, rootId, attempt.launchId, attempt.exclusiveCheckout, legacyUnmappable);
           const mode = isAgentWriteMode(attempt.workerWriteMode) ? attempt.workerWriteMode : "read-only";
           checkoutLeases[attempt.launchId] = {
             checkoutKey: key,
@@ -1101,13 +1108,9 @@ export class V2Host {
               barrierLaunches.add(attempt.launchId);
               continue;
             }
-            const mapping = mapLegacyCheckoutOwner(attempt, this.#checkoutResolver);
-            if (mapping.kind === "verified") {
-              addLeaseOwner(mapping.key, mapping.rootId, history, attempt);
-            } else {
-              barrierLaunches.add(attempt.launchId);
-              addLeaseOwner(mapping.fallbackKey, mapping.rootId, history, attempt);
-            }
+            const mapping = mapLegacyCheckoutOwner(attempt);
+            barrierLaunches.add(attempt.launchId);
+            addLeaseOwner(mapping.fallbackKey, undefined, history, attempt, true);
           }
         }
         const writerBarrier =

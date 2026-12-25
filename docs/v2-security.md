@@ -98,7 +98,9 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   that does not enforce read-only, but never overlap an exclusive writer or inspection hold; old
   persisted exclusive reader reservations remain exclusive conservatively; queued writers precede
   late readers across aliases and
-  restart. Ownership is held through verified stop/cleanup and restart; a result frame, cancel
+  restart, and active-worker counts are incremented and decremented per canonical path key while
+  exclusion counts every conflicting lease, so alias readers release exact counts without phantom
+  entries. Ownership is held through verified stop/cleanup and restart; a result frame, cancel
   reply, missing listing or timeout alone never proves stop. A possible writer launch that stopped
   without a valid outcome holds the checkout for inspection, suppresses automatic retry, and
   remains discoverable after restart. Only an authenticated
@@ -111,16 +113,23 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   alias, path or inode change never releases the hold. The opaque checkout reference is a
   home-keyed SHA-256 of the private canonical key and exact root identity, never a public absolute
   path. On startup the home rebuilds leases from authoritative history snapshots and reconstructs
-  old queue records before accepting work; unprovable legacy records retain their old path key and
-  are treated conservatively (a missing root identity conflicts with every scope) plus a home-wide
-  writer barrier until drained/reconciled, and contradictory owners fail closed. Argos never resets, cleans, stashes, commits or discards checkout edits automatically.
+  old queue records before accepting work without inferring legacy historical identity from the
+  current project path (a renamed or replaced path cannot prove an old owner): every live legacy
+  owner without a versioned snapshot retains its old path key with no inferred root identity,
+  conflicts conservatively with every scope, and raises a home-wide writer barrier until all such
+  owners verifiably drain. Multiple legacy owners on distinct old paths may coexist safely under
+  the barrier, stable path keys remain fenced, and contradictory verified owners fail closed. A
+  conservative recovered legacy lease carrying an assigned root id clears only on exact
+  path-key/generation/verified-stop match, preserving unrelated generations and barrier entries
+  and waking queued successors without a restart. Argos never resets, cleans, stashes, commits or discards checkout edits automatically.
   Rollback revokes `workers.write` to `read-only` first, confirms queued writers cannot launch,
   drains/reconciles existing owners, inspects/acknowledges verified holds, and never downgrades a
   daemon while unresolved live/incompatible writer records remain; private history and checkout
   edits are preserved. Ownership covers one attempt including cleanup, not a phase lease; other
   runs may intervene, and external terminals, other homes, shared Git refs and detached child
-  processes are outside this guarantee. Legacy unmappable live owners raise a home-wide writer
-  activation barrier until drained/reconciled.
+  processes are outside this guarantee. Legacy live owners without snapshots raise a home-wide
+  writer activation barrier until drained/reconciled and their identity is never inferred from the
+  current project path.
 
 ## 3. Isolation, defensive validation and bounds
 

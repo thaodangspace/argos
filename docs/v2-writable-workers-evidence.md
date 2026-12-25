@@ -41,7 +41,7 @@ Test names below are exact `it(...)`/describe names in the current tree. `test/v
 
 | ID | Required observation | Exact tests (file) and observed evidence |
 |---|---|---|
-| W01 | Existing review/old replay fixture: no new grant, hash drift or relaunch | `packages/core/test/v2/writable-workers.test.ts`: “keeps the captured old artifact, receipt digest and history bytes unchanged”, “normalizes omitted and explicit read-only to the old bytes and rejects malformed intents”, “carries non-default intent and normalizes read-only in history and bridge decoding”, “diverges before emitting commands when root or branch intent changes on replay”. `packages/core/test/e2e/v2/writable-workers.test.ts`: “W01/W04 offline CLI validate accepts old review and new writable syntax without a home and refuses invalid modes”, “replays captured legacy completed and unfinished fixtures with identical hashes and zero relaunch”, “reopens a legacy completed run with identical hashes and zero launches, and restarts an unfinished reader once”. `packages/core/test/v2/checkout.test.ts`: “maps a verified legacy live owner from its old project key to the canonical worktree key”, “bars writer activation home-wide when a legacy live owner cannot be mapped and clears it after drain”. No hash drift, grant change or extra launch observed. |
+| W01 | Existing review/old replay fixture: no new grant, hash drift or relaunch | `packages/core/test/v2/writable-workers.test.ts`: “keeps the captured old artifact, receipt digest and history bytes unchanged”, “normalizes omitted and explicit read-only to the old bytes and rejects malformed intents”, “carries non-default intent and normalizes read-only in history and bridge decoding”, “diverges before emitting commands when root or branch intent changes on replay”. `packages/core/test/e2e/v2/writable-workers.test.ts`: “W01/W04 offline CLI validate accepts old review and new writable syntax without a home and refuses invalid modes”, “replays captured legacy completed and unfinished fixtures with identical hashes and zero relaunch”, “reopens a legacy completed run with identical hashes and zero launches, and restarts an unfinished reader once”. `packages/core/test/v2/checkout.test.ts`: “keeps every legacy owner on its old path key without inferring identity from the current path”, “bars writers and holds successors for an unchanged legacy path until verified cleanup drains it”. No hash drift, grant change or extra launch observed. |
 | W02 | Writer under read-only denied; queued grant revocation denied before launch | `packages/core/test/v2/writable-workers.test.ts`: “W02/W04 denies writer and isolation requests under read-only or shared policies with zero launches”, “resolves every policy grant and call intent exactly per the specification table”, “table-tests frozen/current combinations, expansion denial and missing fields”, “reauthorizes after a wait and immediately before the launch fence, denying revoked writers with zero launches”. `packages/core/test/v2/checkout-queue.test.ts`: “W02 denies a queued writer after revocation before launch and removes its waiting request”. Zero launches on all denials; waiting request removed. |
 | W03 | Shared policy enabled + omitted call stays reader; hc writer still closed | `packages/core/test/v2/writable-workers.test.ts`: “W03 keeps omitted/read-only calls readers and passes exact shared mode to a capable adapter”, “resolves mixed parallel branches independently with exact requested modes and no group mode”. `packages/core/test/e2e/v2/writable-workers.test.ts`: “W03 enables shared-checkout policy while omitted-call workflows remain readers and hc keeps shared writers closed”. Omitted/read-only attempts stay `read-only`; production hc test adapter sees zero shared writer launches and remains `write_mode_unsupported`. |
 | W04 | Unknown/isolated explicit rejection without fallback | `packages/core/test/v2/writable-workers.test.ts`: “W02/W04 denies writer and isolation requests under read-only or shared policies with zero launches”, “checks adapter capabilities separately from policy denial and fails closed on missing capabilities”. `packages/core/test/e2e/v2/writable-workers.test.ts`: “W01/W04 offline CLI validate accepts old review and new writable syntax without a home and refuses invalid modes”, “W04 fails closed before launch on unsupported writable intents without fallback”, “rejects a mismatched frozen runtime with version_incompatible per the host contract”. Explicit rejection, zero fallback launches. |
@@ -160,3 +160,63 @@ overlap proof uses the actual hc adapter over an in-process deterministic port b
 core may serialize terminal creation internally; the 5 s per-call default bounds slow-core waits
 and still suspends `launch_uncertain` if exceeded. No release, rollout, pilot, `/impl` or additional
 publication is authorized; this section was added after final code/test runs.
+
+## Review fix R3 re-review corrections (2026-12-25)
+
+**Status:** PASS on the corrected candidate based on `890eae6` plus uncommitted working-tree changes
+(no commit/stage/stash/amend/push/branch/tag/release/publication/rollout/pilot/`/impl`; untracked
+`docs/01_impl_writable_workers.md` and `scripts/local-restart.sh` untouched). This re-review
+corrects three defects in the R2/R3 candidate: (1) live legacy workers without a trustworthy
+historical checkout snapshot are never mapped from the current project path, retain their old
+path key with no inferred root identity, conflict conservatively with every scope, and keep a
+home-wide writer barrier until every legacy owner verifiably drains; a rename/replacement test
+renames `/repo` to `/moved`, replaces `/repo` with a fresh Git identity and asserts the barrier
+survives; multiple legacy owners on distinct old paths start safely under the shared barrier.
+(2) Conservative legacy leases clear exactly on verified matching stop/generation: lease matching
+accepts a legacy attempt without a snapshot against a recovered lease with an assigned root id,
+an absent attempt generation binds legacy generation 0 so stale callbacks cannot release a newer
+generation, resume preserves the conservative legacy exclusive lease without inferring the current
+root id, and verified cleanup removes only that lease/barrier entry/path count and wakes queued
+successors without restart. (3) Per-path checkout accounting no longer derives `checkoutWorkers[key]`
+from the count of all conflicting alias leases: exclusion still counts all conflicting leases, but
+increments/decrements each canonical path key from its own count, and simultaneous readers on two
+distinct paths with the same exact root identity release exact counts in both orders and across
+restart with no phantoms, with a queued writer entering after both. Both `enforcesReadOnly` and
+`enforcesWorktreeIsolation` remain false and `isolated-worktree` remains refused. No privileged
+mounts, user state, real services or production switches were used.
+
+**Tests replaced/added (process-free):** `packages/core/test/v2/checkout.test.ts` replaced the
+obsolete current-path/mapped-owner assertions with “keeps every legacy owner on its old path key
+without inferring identity from the current path”, “bars writers and holds successors for an
+unchanged legacy path until verified cleanup drains it”, “never infers a legacy owner from a
+renamed-and-replaced checkout path”, “starts safely with multiple legacy owners and clears the
+barrier only after all verified stops”, and “fails closed on contradictory verified exclusive
+owners across aliases” (independent launch counts and startup/cleanup barriers asserted).
+`packages/core/test/v2/checkout-queue.test.ts` adds “R3 counts alias readers per path and releases
+without phantoms in both orders”, “R3 restores exact alias reader counts across restart and
+releases without phantoms”, and “matches and releases a recovered legacy lease with a root id
+only on exact matching stop and generation” (stale callback/unrelated generation assertions).
+
+**Local macOS implementer verification (host Node v26.12.1/npm 11.20.0, focused scope; parent
+runs the full macOS sweep):** `npm run build` PASS; `npm run typecheck` PASS; `npm test` PASS — 30
+files / 311 tests, 2.35 s; focused E2E
+`npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/checkout*.test.ts` PASS —
+3 files / 9 tests, 58.95 s; `git diff --check` PASS. Full macOS `test:e2e`/`test:v2:release`/
+`test:v2:hc` were not run in this implementer step (not claimed).
+
+**Linux Orb `argos-v2` full recheck:** aarch64 (`7.2.12-orbstack-00394-gbecdd6130068`, Ubuntu
+24.04.5), Node v26.12.1, npm 11.20.0, git 2.43.0, `hc 0.1.23` at `/home/dt/.local/bin/hc`. A fresh
+disposable tree was created only from tracked + non-ignored working-tree files excluding the
+untracked plan under `/tmp/argos-v2-r3rr-jUml4S` (no VM checkout modification), installed with
+`npm ci --no-audit --no-fund` (135 packages), and tested with `HC_BIN=/home/dt/.local/bin/hc`.
+Results: build PASS; `npm test` PASS 30 files / 311 tests 2.30 s; typecheck PASS; version:check OK
+(`0.1.6` lockstep); audit `found 0 vulnerabilities`; `test:package` PASS 8.21 s; full `test:e2e`
+PASS 23 files / 234 tests 203.52 s; `test:v2:release` PASS 3 files / 6 tests 15.41 s;
+`test:v2:hc` PASS 1 file / 2 tests 42.89 s. The disposable tree and temporary logs were removed;
+`/home/dt/argos` mtime remained `2026-12-24 08:41:57.901874318 +0700`. No VM checkout, operator
+install, user state or real service was modified.
+
+**Limitations:** legacy writers without snapshots keep the conservative home-wide barrier (no
+current-path recovery claim); W12/real hc smoke uses the same isolated fixture; both enforcement
+flags remain false and readers are trusted cooperating intent, not confined. No release/rollout/
+pilot/publication is authorized.

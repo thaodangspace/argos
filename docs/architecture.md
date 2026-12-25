@@ -150,8 +150,10 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    distinct linked worktrees differ; non-Git writers refuse; equal path or equal exact root identity
    conflicts, so bind-mount aliases and an active worktree renamed while a worker holds cwd cannot
    start a conflicting reader/writer), and an exclusive admitted owner lease/generation checked
-   again at launch. Readers use the same conflict scope and queue. Admission persists monotonic
-   tickets before consuming worker slots or
+   again at launch. Readers use the same conflict scope and queue; active-worker accounting is
+   per canonical path key (exclusion still counts every conflicting lease), so simultaneous alias
+   readers increment and release exact per-path counts without phantom entries while a queued
+   writer waits for all of them. Admission persists monotonic tickets before consuming worker slots or
    attempts; declared-intent reader batches (omitted or explicit `read-only`) may overlap under
    either ordinary operator grant even when the adapter does not enforce read-only, while an
    exclusive writer or inspection hold is never overlapped; old persisted exclusive reservations
@@ -162,13 +164,20 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    termination releases only that hold; the opaque ref binds the private canonical key and exact
    root identity, and acknowledgement re-resolves both so an alias, path or inode change never
    releases it. On startup leases/queue are rebuilt from authoritative histories before accepting
-   work, with conservative legacy fallback for unprovable records. Lease/attempt route bindings are
+   work without inferring legacy identity from the current project path: a live legacy owner
+   without a versioned snapshot keeps its old path key with no inferred root identity, conflicts
+   conservatively with every scope, and raises a home-wide writer barrier until all such owners
+   verifiably drain; multiple legacy owners on distinct old paths may coexist safely under that
+   barrier, while contradictory verified owners fail closed. Lease/attempt route bindings are
    checked before dispatch:
    non-null `attempt.routingDigest` and `lease.route` are frozen assertions that must equal each
    other and the verified current adapter route; `null` is the legitimate pre-binding state (absent
    assertion) and is bound on the attempt and lease during the launch crossing, while any
-   mismatched non-null route fails `invalid_run_state` before external I/O. Legacy unmappable live
-   owners bar writer activation until drained; rollback revokes shared access first and preserves
+   mismatched non-null route fails `invalid_run_state` before external I/O. Legacy live owners
+   without snapshots bar writer activation until drained; a conservative recovered legacy lease
+   carrying an assigned root id clears only on exact path-key/generation/verified-stop match,
+   preserving unrelated generations and barrier entries and waking queued successors without a
+   restart; rollback revokes shared access first and preserves
    history/edits; no Git reset/clean/stash/commit occurs. A result frame or cancel reply never alone
    proves stop.
 

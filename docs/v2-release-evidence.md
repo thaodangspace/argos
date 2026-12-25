@@ -357,3 +357,51 @@ simultaneous OS worker processes. `enforcesReadOnly` and `enforcesWorktreeIsolat
 readers are trusted cooperating intent, not confined, and no release/rollout/publication is
 authorized. This R3 section is a documentation update after the final runs; no code or test changed
 after the matrix above.
+
+## Review fix R3 re-review corrections (2026-12-25)
+
+**Scope and baseline:** corrected candidate after `890eae6` (R3 declared-intent reader scheduling)
+plus uncommitted working-tree changes. No commit, stage, stash, amend, push, branch, tag, release,
+publication, rollout, pilot or `/impl` use occurred; untracked `docs/01_impl_writable_workers.md`
+and `scripts/local-restart.sh` were untouched. This corrects the R2/R3 candidate: live legacy
+workers without a trustworthy historical checkout snapshot are never mapped from the current
+project path (renaming `/repo` to `/moved` and replacing `/repo` with a fresh Git checkout keeps
+the home-wide writer barrier until every legacy owner verifiably drains; multiple legacy owners
+start safely under the shared barrier); conservative legacy leases clear only on exact matching
+verified stop/generation without inferring the fresh path root identity, preserve unrelated
+generations/barrier entries and wake successors without restart; and per-path `checkoutWorkers`
+counts use the per-path count while exclusion still counts all conflicting alias leases, so two
+simultaneous readers on distinct paths with the same exact root identity release exact counts in
+both orders and across restart with no phantoms before a queued writer enters. Both enforcement
+flags remain false and `isolated-worktree` remains refused. Prior R3 test names and results above
+remain historical; the corrected tests are listed in `docs/v2-writable-workers-evidence.md`.
+
+**Corrected candidate gate results:**
+
+- macOS implementer focused verification (host Node v26.12.1, npm 11.20.0, git 2.54.0, `hc 0.1.23`
+at `/Users/dt/.local/bin/hc`): `npm run build` PASS; `npm run typecheck` PASS; `npm test` PASS —
+  30 files / 311 tests, 2.35 s; focused E2E
+  `npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/checkout*.test.ts` PASS —
+  3 files / 9 tests, 58.95 s; `git diff --check` PASS. Independent macOS arm64 verification on the same candidate passed:
+  `npm run version:check`, `npm run build`, `npm test` (311 tests), `npm run typecheck`,
+  `npm audit --audit-level=high` (0 vulnerabilities), `npm run test:package`, `npm run test:e2e`
+  (234 tests, 591.96 s), `npm run test:v2:release` (6 tests, 54.26 s) and
+  `HC_BIN=/Users/dt/.local/bin/hc npm run test:v2:hc` (2 tests, 63.73 s).
+- Linux Orb `argos-v2` aarch64 (`7.2.12-orbstack-00394-gbecdd6130068`, Ubuntu 24.04.5), Node
+  v26.12.1 / npm 11.20.0 / git 2.43.0 / `hc 0.1.23` at `/home/dt/.local/bin/hc`, fresh disposable
+  tree `/tmp/argos-v2-r3rr-jUml4S` from tracked + non-ignored working-tree files excluding the
+  untracked plan (no VM checkout changes), `npm ci --no-audit --no-fund` (135 packages):
+  `npm run build` PASS; `npm test` PASS 30 files / 311 tests 2.30 s; `npm run typecheck` PASS;
+  `npm run version:check` OK (`0.1.6` lockstep); `npm audit --audit-level=high`
+  `found 0 vulnerabilities`; `npm run test:package` PASS 8.21 s; full `npm run test:e2e` PASS
+  23 files / 234 tests 203.52 s; `npm run test:v2:release` PASS 3 files / 6 tests 15.41 s;
+  `HC_BIN=/home/dt/.local/bin/hc npm run test:v2:hc` PASS 1 file / 2 tests 42.89 s. Disposable
+  tree/temporary logs removed; `/home/dt/argos` mtime unchanged
+  `2026-12-24 08:41:57.901874318 +0700`. No VM checkout, operator install or user state modified.
+
+**Limitations:** same as the R3 section: host Node v26.12.1 only on both platforms for this
+recheck; declared-reader overlap is proven with the actual `hc` adapter over an in-process
+deterministic port because real `hc` core may serialize terminal creation; legacy owners keep a
+conservative barrier because their historical checkout cannot be proven from the current path;
+both enforcement flags remain false and readers are trusted cooperating intent, not confined. No
+release, rollout, pilot, `/impl` or publication is authorized.

@@ -1,13 +1,13 @@
 /**
  * Private checkout-record helpers shared by the durable history, attempt driver and host.
  *
- * Versioned identity snapshots are bound to runs and worker attempts, compared for dispatch
- * revalidation, and mapped conservatively when upgrading legacy live owners that predate the
- * snapshot fields. Legacy mapping never mutates old history bytes; an owner that cannot be
- * mapped keeps its old key defensively and raises a home-wide writer barrier until it drains.
+ * Versioned identity snapshots are bound to runs and worker attempts and compared for dispatch
+ * revalidation. Legacy live owners that predate the snapshot fields cannot prove their historical
+ * checkout from the current project path (the directory may have been renamed or replaced), so
+ * they keep their old path key with no inferred root identity and raise a home-wide writer
+ * barrier until every legacy owner verifiably drains. Legacy mapping never mutates old history
+ * bytes.
  */
-
-import { realpathSync, statSync } from "node:fs";
 
 import { ArgosV2Error } from "../errors.js";
 import { sha256HexText } from "../json.js";
@@ -188,64 +188,26 @@ export function legacyAttemptPossiblyLive(attempt: V2WorkerAttemptState): boolea
   return true;
 }
 
-export type LegacyOwnerMapping =
-  | { readonly kind: "verified"; readonly key: string; readonly rootId: string }
-  | {
-      readonly kind: "unmappable";
-      readonly fallbackKey: string;
-      readonly rootId?: string;
-      readonly reason: string;
-    };
-
-function canonicalDirectory(path: string): boolean {
-  try {
-    if (realpathSync(path) !== path) return false;
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
+export type LegacyOwnerMapping = {
+  readonly kind: "unmappable";
+  readonly fallbackKey: string;
+  readonly reason: string;
+};
 
 /**
- * Map one legacy live owner's old project key to the canonical checkout key only when the old
- * canonical project path still resolves to an identity containing it. Anything uncertain keeps
- * the old key for occupancy and asks the caller to raise the home-wide writer barrier.
+ * Keep one legacy live owner's old project key for conservative occupancy. A current-path lookup
+ * cannot prove the historical checkout (the directory may have been renamed and replaced), so no
+ * root identity is inferred and the caller raises the home-wide writer barrier until verified
+ * cleanup drains every legacy owner.
  */
 export function mapLegacyCheckoutOwner(
   attempt: Pick<V2WorkerAttemptState, "projectRoot" | "workerWriteMode">,
-  resolver: CheckoutResolver,
+  _resolver?: CheckoutResolver,
 ): LegacyOwnerMapping {
-  const fallbackKey = attempt.projectRoot;
-  if (!canonicalDirectory(attempt.projectRoot)) {
-    return { kind: "unmappable", fallbackKey, reason: "legacy project path is no longer canonical" };
-  }
-  let resolution: CheckoutResolution;
-  try {
-    resolution = resolver(attempt.projectRoot);
-  } catch {
-    return { kind: "unmappable", fallbackKey, reason: "legacy checkout resolver failed" };
-  }
-  if (!resolution.ok) {
-    return { kind: "unmappable", fallbackKey, reason: resolution.code };
-  }
-  if (checkoutIdentityError(resolution.identity, "legacy checkout identity") !== null) {
-    return { kind: "unmappable", fallbackKey, reason: "legacy checkout identity is invalid" };
-  }
-  if (!checkoutMatchesProjectRoot(resolution.identity, attempt.projectRoot)) {
-    return { kind: "unmappable", fallbackKey, reason: "legacy checkout identity does not contain its project" };
-  }
-  if (resolution.identity.kind === "non-git" && attempt.workerWriteMode !== "read-only") {
-    return {
-      kind: "unmappable",
-      fallbackKey,
-      rootId: resolution.identity.rootId,
-      reason: "legacy non-Git writer cannot be mapped to a Git worktree",
-    };
-  }
   return {
-    kind: "verified",
-    key: resolution.identity.key,
-    rootId: resolution.identity.rootId,
+    kind: "unmappable",
+    fallbackKey: attempt.projectRoot,
+    reason: "legacy checkout identity cannot be proved from the current project path",
   };
 }
 

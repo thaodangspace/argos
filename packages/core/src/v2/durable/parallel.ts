@@ -747,22 +747,33 @@ export async function reconcileHomeCheckoutQueue(
   doc.nextGeneration = maxGeneration;
 }
 
-/** Whether a lease belongs to the exact checkout/run/operation/attempt/generation fence. */
+/**
+ * Whether a lease belongs to the exact checkout/run/operation/attempt/generation fence. Modern
+ * attempts require an exact root identity match. Legacy attempts without a historical snapshot
+ * may clear a conservative recovered lease that carries an assigned root id only by its old path
+ * key and exact generation; an absent generation binds legacy generation 0 so stale callbacks
+ * cannot release a newer generation.
+ */
 export function checkoutLeaseMatchesAttempt(
   lease: V2CheckoutLease,
   attempt: V2WorkerAttemptState,
 ): boolean {
   const key = checkoutKeyOfAttempt(attempt);
-  const attemptRootId = attempt.checkout?.rootId;
-  if (lease.checkoutRootId !== attemptRootId) return false;
+  if (attempt.checkout !== undefined) {
+    if (lease.checkoutRootId !== attempt.checkout.rootId) return false;
+  }
+  const generationMatches =
+    attempt.generation === undefined
+      ? lease.generation === 0
+      : lease.generation === attempt.generation;
+  if (!generationMatches) return false;
   return (
     lease.checkoutKey === key &&
     lease.operationKey === attempt.operationKey &&
     lease.branchPath === attempt.branchPath &&
     lease.ordinal === attempt.ordinal &&
     lease.launchId === attempt.launchId &&
-    lease.attempt === attempt.attempt &&
-    (attempt.generation === undefined || lease.generation === attempt.generation)
+    lease.attempt === attempt.attempt
   );
 }
 
@@ -937,6 +948,19 @@ export async function admitCheckoutRequest(
   }
   const existingLease = doc.checkoutLeases[input.launchId];
   if (existingLease !== undefined) {
+    const existingAttempt = input.history.workerAttempts.find(
+      (candidate) => candidate.launchId === input.launchId,
+    );
+    // A conservative legacy owner may carry an exclusive reader lease while its older frozen
+    // entry omits exclusivity. Keep that reservation exclusive instead of failing its resume
+    // before verified cleanup can drain it.
+    const legacyExclusiveReader =
+      existingAttempt !== undefined &&
+      existingAttempt.checkout === undefined &&
+      existingAttempt.exclusiveCheckout === true &&
+      existingLease.exclusive === true &&
+      input.exclusive === false &&
+      existingLease.mode === input.mode;
     if (
       existingLease.runId !== input.runId ||
       existingLease.operationKey !== input.operationKey ||
@@ -947,14 +971,18 @@ export async function admitCheckoutRequest(
         existingLease.checkoutRootId !== input.checkoutRootId) ||
       (existingLease.checkoutRootId !== undefined && input.checkoutRootId === undefined) ||
       existingLease.mode !== input.mode ||
-      existingLease.exclusive !== input.exclusive
+      (existingLease.exclusive !== input.exclusive && !legacyExclusiveReader)
     ) {
       return {
         kind: "fatal",
         failure: { code: "invalid_run_state", message: "checkout lease does not match its admitted operation" },
       };
     }
-    if (existingLease.checkoutRootId === undefined && input.checkoutRootId !== undefined) {
+    if (
+      existingLease.checkoutRootId === undefined &&
+      input.checkoutRootId !== undefined &&
+      existingAttempt?.checkout !== undefined
+    ) {
       existingLease.checkoutRootId = input.checkoutRootId;
     }
     doc.queue = doc.queue.filter(
@@ -1025,7 +1053,14 @@ export async function admitCheckoutRequest(
       failure: { code: "invalid_run_state", message: "checkout queue request diverged from its frozen operation" },
     };
   }
-  if (queueEntry.checkoutRootId === undefined && input.checkoutRootId !== undefined) {
+  const queueAttempt = input.history.workerAttempts.find(
+    (candidate) => candidate.launchId === input.launchId,
+  );
+  if (
+    queueEntry.checkoutRootId === undefined &&
+    input.checkoutRootId !== undefined &&
+    (queueAttempt === undefined || queueAttempt.checkout !== undefined)
+  ) {
     queueEntry.checkoutRootId = input.checkoutRootId;
   }
   if (queueEntry.exclusive !== input.exclusive) {
@@ -1048,9 +1083,9 @@ export async function admitCheckoutRequest(
   );
   const conflictingLeases = activeLeasesConflictingWith(doc, scope);
   const holder = conflictingLeases.find((lease) => lease.exclusive);
-  const workers = conflictingLeases.length;
+  const conflictingWorkers = conflictingLeases.length;
   if (queueEntry.exclusive) {
-    if (earlierAny || workers > 0 || holder !== undefined) {
+    if (earlierAny || conflictingWorkers > 0 || holder !== undefined) {
       return { kind: "waiting", reason: "queue" };
     }
   } else if (earlierExclusive || holder !== undefined) {
@@ -1087,7 +1122,8 @@ export async function admitCheckoutRequest(
   entry.reservationReleased = false;
   const generation = doc.nextGeneration + 1;
   doc.nextGeneration = generation;
-  doc.checkoutWorkers[key] = workers + 1;
+  const pathWorkers = doc.checkoutWorkers[key] ?? 0;
+  doc.checkoutWorkers[key] = pathWorkers + 1;
   if (queueEntry.exclusive) doc.exclusiveCheckouts[key] = input.launchId;
   doc.checkoutOwners[input.launchId] = key;
   const labels: Record<string, string> = {};

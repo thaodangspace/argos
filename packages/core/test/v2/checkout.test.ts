@@ -13,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -401,59 +402,57 @@ describe("checkout resolver and trusted process boundary", () => {
     ).not.toBeNull();
   });
 
-  it("maps only proved legacy owners and keeps old keys with an explicit unmappable classification", () => {
+  it("keeps every legacy owner on its old path key without inferring identity from the current path", () => {
     const base = makeTempBase();
     const repo = makeDir(join(base, "repo"));
     const sub = makeDir(join(repo, "sub"));
-    const verified = mapLegacyCheckoutOwner(
-      { projectRoot: sub, workerWriteMode: "read-only" },
-      okResolver(() => gitIdentity(sub, repo)),
-    );
-    expect(verified).toEqual({
-      kind: "verified",
-      key: repo,
-      rootId: defaultRootIdFor(repo),
-    });
-
-    const failed = mapLegacyCheckoutOwner(
-      { projectRoot: sub, workerWriteMode: "read-only" },
-      () => ({ ok: false, code: "permission_denied", message: "no" }),
-    );
-    expect(failed).toEqual({
-      kind: "unmappable",
-      fallbackKey: sub,
-      reason: "permission_denied",
-    });
-
-    const mismatch = mapLegacyCheckoutOwner(
-      { projectRoot: sub, workerWriteMode: "read-only" },
-      okResolver(() => gitIdentity(sub, join(base, "elsewhere"))),
-    );
-    expect(mismatch.kind).toBe("unmappable");
-
-    const nonGitReader = mapLegacyCheckoutOwner(
-      { projectRoot: sub, workerWriteMode: "read-only" },
-      okResolver((path) => nonGitIdentity(path)),
-    );
-    expect(nonGitReader).toEqual({
-      kind: "verified",
-      key: sub,
-      rootId: "4:4",
-    });
-    const nonGitWriter = mapLegacyCheckoutOwner(
-      { projectRoot: sub, workerWriteMode: "shared-checkout" },
-      okResolver((path) => nonGitIdentity(path)),
-    );
-    expect(nonGitWriter.kind).toBe("unmappable");
-    expect(nonGitWriter).toMatchObject({ fallbackKey: sub });
-
     const alias = join(base, "alias-sub");
     symlinkSync(sub, alias, "dir");
-    const nonCanonical = mapLegacyCheckoutOwner(
-      { projectRoot: alias, workerWriteMode: "read-only" },
+    const expected = {
+      kind: "unmappable",
+      fallbackKey: sub,
+      reason: "legacy checkout identity cannot be proved from the current project path",
+    };
+    const samePath = mapLegacyCheckoutOwner(
+      { projectRoot: sub, workerWriteMode: "read-only" },
       okResolver(() => gitIdentity(sub, repo)),
     );
-    expect(nonCanonical.kind).toBe("unmappable");
+    expect(samePath).toEqual(expected);
+    expect("rootId" in samePath).toBe(false);
+    expect(
+      mapLegacyCheckoutOwner(
+        { projectRoot: sub, workerWriteMode: "read-only" },
+        () => ({ ok: false, code: "permission_denied", message: "no" }),
+      ),
+    ).toEqual(expected);
+    expect(
+      mapLegacyCheckoutOwner(
+        { projectRoot: sub, workerWriteMode: "read-only" },
+        okResolver(() => gitIdentity(sub, join(base, "elsewhere"))),
+      ),
+    ).toEqual(expected);
+    expect(
+      mapLegacyCheckoutOwner(
+        { projectRoot: sub, workerWriteMode: "read-only" },
+        okResolver((path) => nonGitIdentity(path)),
+      ),
+    ).toEqual(expected);
+    expect(
+      mapLegacyCheckoutOwner(
+        { projectRoot: sub, workerWriteMode: "shared-checkout" },
+        okResolver((path) => nonGitIdentity(path)),
+      ),
+    ).toEqual(expected);
+    expect(
+      mapLegacyCheckoutOwner(
+        { projectRoot: alias, workerWriteMode: "read-only" },
+        okResolver(() => gitIdentity(sub, repo)),
+      ),
+    ).toEqual({
+      kind: "unmappable",
+      fallbackKey: alias,
+      reason: "legacy checkout identity cannot be proved from the current project path",
+    });
 
     expect(RunDocumentFamily.definition.version).toBe(2);
     expect(HistoryDocumentFamily.definition.version).toBe(2);
@@ -466,12 +465,12 @@ describe("checkout resolver and trusted process boundary", () => {
 
 // ------------------------------------------------------------------ host fixtures
 
-function artifactProvider() {
+function artifactProvider(inputSchema: unknown = INPUT_SCHEMA) {
   return async () =>
     createArtifactEnvelope({
       source: SOURCE,
       compiled: '"use strict";exports.default={};',
-      inputSchema: INPUT_SCHEMA,
+      inputSchema: inputSchema as typeof INPUT_SCHEMA,
       versions: VERSIONS,
     });
 }
@@ -649,13 +648,14 @@ async function openTestHost(
     readonly adapter: WorkerAttemptAdapter;
     readonly resolver?: CheckoutResolver;
     readonly storage?: V2HostOptions["storage"];
+    readonly inputSchema?: unknown;
   },
 ): Promise<V2Host> {
   const host = await V2Host.open({
     home: fixture.home,
     clock: { now: () => NOW },
     authenticate: () => undefined,
-    artifactProvider: artifactProvider(),
+    artifactProvider: artifactProvider(options.inputSchema),
     adapters: { hc: options.adapter },
     workflowEvaluator: options.evaluator,
     workerPollMs: 1,
@@ -1135,135 +1135,255 @@ async function createLegacyLiveRun(
   return admitted.runId;
 }
 
+const LEGACY_INPUT_SCHEMA = {
+  kind: "object" as const,
+  shape: { write: { kind: "string" as const } },
+};
+
+function legacyModeEvaluator(): V2WorkflowEvaluator {
+  return async (request) => {
+    const raw = request.input as { readonly write?: unknown } | undefined;
+    const write = typeof raw?.write === "string" ? raw.write : undefined;
+    return await singleAgentEvaluator({
+      role: "worker",
+      prompt: "Legacy mode",
+      ...(write === "shared-checkout" ? { write: "shared-checkout" } : { write: "read-only" }),
+    })(request);
+  };
+}
+
+function legacyAdmit(
+  fixture: HostFixture,
+  requestId: string,
+  cwd: string,
+  write: WorkerWriteMode,
+) {
+  return { ...admitRequest(fixture, requestId, cwd), input: { write } };
+}
+
 describe("legacy reopen upgrade safety", () => {
-  it("maps a verified legacy live owner from its old project key to the canonical worktree key", async () => {
-    const fixture = makeHostFixture("read-only");
-    const legacyAdapter = controlledAdapter({ hold: true });
-    const legacyRunId = await createLegacyLiveRun(fixture, {
-      runId: "req-ck-legacy-mapped",
-      cwd: fixture.projectA,
-      resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
-      adapter: legacyAdapter,
-    });
-    expect(legacyAdapter.launches).toHaveLength(1);
-
-    // Reopen the untouched legacy records with a resolver whose canonical key is the shared parent.
-    const reopenAdapter = legacyAdapter;
-    const reopened = await openTestHost(fixture, {
-      evaluator: singleAgentEvaluator({ role: "worker", prompt: "Mapped reader" }),
-      adapter: reopenAdapter.adapter,
-      resolver: okResolver((projectRoot) => gitIdentity(projectRoot, fixture.base)),
-      storage: await tamperedStorage(fixture, stripLegacyCheckout),
-    });
-    try {
-      await waitUntil(
-        async () => {
-          const state = await reopened.getRunState(legacyRunId);
-          return state === undefined || state.status !== "queued";
-        },
-        "legacy run state after reopen",
-      );
-      const launchesBefore = reopenAdapter.launches.length;
-      expect(launchesBefore).toBe(1);
-      const blocked = await reopened.admit({
-        requestId: "req-ck-legacy-mapped-blocked",
-        source: SOURCE,
-        cwd: fixture.projectB,
-        input: {},
-      });
-      await waitUntil(
-        async () => {
-          const blockedHistory = await reopened.getHistory(blocked.runId);
-          return blockedHistory?.entries.length === 1 && blockedHistory.workerAttempts.length === 0;
-        },
-        "mapped legacy owner blocks shared worktree run without an attempt",
-      );
-      await sleep(25);
-      expect(reopenAdapter.launches).toHaveLength(launchesBefore);
-      expect((await reopened.getRun(blocked.runId))?.checkout?.key).toBe(fixture.base);
-    } finally {
-      await closeTestHost(reopened);
-    }
-  });
-
-  it("bars writer activation home-wide when a legacy live owner cannot be mapped and clears it after drain", async () => {
+  it("bars writers and holds successors for an unchanged legacy path until verified cleanup drains it", async () => {
     const fixture = makeHostFixture("shared-checkout");
     const legacyAdapter = controlledAdapter({ hold: true });
     const legacyRunId = await createLegacyLiveRun(fixture, {
-      runId: "req-ck-legacy-unmapped",
+      runId: "req-ck-legacy-unchanged",
       cwd: fixture.projectA,
       resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
       adapter: legacyAdapter,
     });
     expect(legacyAdapter.launches).toHaveLength(1);
 
-    const resolverWithFailure: CheckoutResolver = (projectRoot) => {
-      if (projectRoot === fixture.projectA) {
-        return { ok: false, code: "permission_denied", message: "not accessible" };
-      }
-      return { ok: true, identity: gitIdentity(projectRoot, projectRoot) };
-    };
-    const blockedHost = await openTestHost(fixture, {
-      evaluator: singleAgentEvaluator({ role: "worker", prompt: "Writer blocked by legacy barrier", write: "shared-checkout" }),
+    const reopened = await openTestHost(fixture, {
+      evaluator: legacyModeEvaluator(),
       adapter: legacyAdapter.adapter,
-      resolver: resolverWithFailure,
+      // The current path still resolves to a valid Git identity, but that cannot prove the
+      // historical checkout of the legacy attempt.
+      resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
       storage: await tamperedStorage(fixture, stripLegacyCheckout),
+      inputSchema: LEGACY_INPUT_SCHEMA,
     });
     try {
-      const admitted = await blockedHost.admit(
-        admitRequest(fixture, "req-ck-barrier-writer", fixture.projectB),
-      );
-      const state = await waitTerminal(blockedHost, admitted.runId);
+      const writer = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-unchanged-writer", fixture.projectB, "shared-checkout"));
+      const state = await waitTerminal(reopened, writer.runId);
       expect(state.status).toBe("suspended");
       expect(state.suspensionReason).toContain("write_mode_unsupported");
       expect(state.suspensionReason).toContain("barred");
       expect(state.suspensionReason).not.toContain(fixture.projectA);
       expect(state.suspensionReason).not.toContain(fixture.projectB);
+      expect((await reopened.getHistory(writer.runId))?.entries).toEqual([]);
       expect(legacyAdapter.launches).toHaveLength(1);
-      expect((await blockedHost.getHistory(admitted.runId))?.entries).toEqual([]);
 
-      // Reconciling the unmappable legacy owner clears the barrier on the same host.
-      await blockedHost.cancel(legacyRunId);
-      const unblocked = await blockedHost.admit(
-        admitRequest(fixture, "req-ck-barrier-cleared-same-host", fixture.projectB),
+      const queuedReader = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-unchanged-reader", fixture.projectB, "read-only"));
+      await waitUntil(
+        async () => {
+          const history = await reopened.getHistory(queuedReader.runId);
+          return history?.entries.length === 1 && history.workerAttempts.length === 0;
+        },
+        "reader queued behind conservative legacy lease",
       );
-      await waitUntil(() => legacyAdapter.launches.length === 2, "writer launch after same-host barrier clear");
-      expect(legacyAdapter.launches).toHaveLength(2);
+      expect(legacyAdapter.launches).toHaveLength(1);
+
+      // Verified cleanup of the legacy owner clears its conservative lease and barrier on the
+      // same host and wakes the queued successor without a restart.
+      await reopened.cancel(legacyRunId);
+      await waitUntil(
+        () => legacyAdapter.launches.length === 2,
+        "queued reader launched after legacy drain",
+      );
+      expect(legacyAdapter.launches[1]?.runId).toBe(queuedReader.runId);
       legacyAdapter.finish(legacyAdapter.launches[1]?.launchId as string);
-      expect((await waitTerminal(blockedHost, unblocked.runId)).status).toBe("completed");
-    } finally {
-      await closeTestHost(blockedHost);
-    }
+      expect((await waitTerminal(reopened, queuedReader.runId)).status).toBe("completed");
 
-    const drainedAdapter = controlledAdapter({ hold: false });
-    const drainedHost = await openTestHost(fixture, {
-      evaluator: singleAgentEvaluator({ role: "worker", prompt: "Writer after legacy drain", write: "shared-checkout" }),
-      adapter: drainedAdapter.adapter,
-      resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
-      storage: await tamperedStorage(fixture, markLegacyDrained),
-    });
-    try {
-      const admitted = await drainedHost.admit(
-        admitRequest(fixture, "req-ck-barrier-cleared", fixture.projectB),
+      const successor = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-unchanged-successor", fixture.projectB, "shared-checkout"));
+      await waitUntil(
+        () => legacyAdapter.launches.length === 3,
+        "writer launched after same-host legacy drain",
       );
-      expect((await waitTerminal(drainedHost, admitted.runId)).status).toBe("completed");
-      expect(drainedAdapter.launches).toHaveLength(1);
+      expect(legacyAdapter.launches[2]?.runId).toBe(successor.runId);
+      expect(legacyAdapter.launches[2]?.workerWriteMode).toBe("shared-checkout");
+      legacyAdapter.finish(legacyAdapter.launches[2]?.launchId as string);
+      expect((await waitTerminal(reopened, successor.runId)).status).toBe("completed");
     } finally {
-      await closeTestHost(drainedHost);
+      await closeTestHost(reopened);
     }
   });
 
-  it("fails closed on contradictory mapped exclusive legacy owners", async () => {
+  it("never infers a legacy owner from a renamed-and-replaced checkout path", async () => {
+    const fixture = makeHostFixture("shared-checkout");
+    const repo = makeDir(join(fixture.base, "repo"));
+    const moved = join(fixture.base, "moved");
+    const legacyAdapter = controlledAdapter({ hold: true });
+    const legacyRunId = await createLegacyLiveRun(fixture, {
+      runId: "req-ck-legacy-replaced",
+      cwd: repo,
+      resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot, { rootId: "11:11" })),
+      adapter: legacyAdapter,
+    });
+    expect(legacyAdapter.launches).toHaveLength(1);
+
+    renameSync(repo, moved);
+    makeDir(repo);
+    const reopenResolver: CheckoutResolver = (projectRoot) => {
+      if (projectRoot === repo) {
+        return {
+          ok: true,
+          identity: gitIdentity(projectRoot, projectRoot, {
+            rootId: "22:22",
+            gitDir: join(projectRoot, ".git"),
+          }),
+        };
+      }
+      if (projectRoot === moved) {
+        return {
+          ok: true,
+          identity: gitIdentity(projectRoot, projectRoot, {
+            rootId: "11:11",
+            gitDir: join(projectRoot, ".git"),
+          }),
+        };
+      }
+      return { ok: true, identity: gitIdentity(projectRoot, projectRoot) };
+    };
+    const reopened = await openTestHost(fixture, {
+      evaluator: legacyModeEvaluator(),
+      adapter: legacyAdapter.adapter,
+      resolver: reopenResolver,
+      storage: await tamperedStorage(fixture, stripLegacyCheckout),
+      inputSchema: LEGACY_INPUT_SCHEMA,
+    });
+    try {
+      // The replacement Git checkout at the old path must not be mistaken for the legacy
+      // worker's historical checkout; activation stays barred until the legacy owner drains.
+      const writer = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-replaced-writer", repo, "shared-checkout"));
+      const state = await waitTerminal(reopened, writer.runId);
+      expect(state.status).toBe("suspended");
+      expect(state.suspensionReason).toContain("write_mode_unsupported");
+      expect(state.suspensionReason).toContain("barred");
+      expect(state.suspensionReason).not.toContain(repo);
+      expect(state.suspensionReason).not.toContain(moved);
+      expect(legacyAdapter.launches).toHaveLength(1);
+
+      await reopened.cancel(legacyRunId);
+      const successor = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-replaced-successor", repo, "shared-checkout"));
+      await waitUntil(
+        () => legacyAdapter.launches.length === 2,
+        "replacement checkout writer launched after legacy drain",
+      );
+      expect(legacyAdapter.launches[1]?.runId).toBe(successor.runId);
+      expect(legacyAdapter.launches[1]?.workerWriteMode).toBe("shared-checkout");
+      const launched = legacyAdapter.launches[1] as WorkerAttemptIdentity & {
+        readonly checkout?: CheckoutIdentitySnapshot;
+      };
+      expect(launched.checkout?.key).toBe(repo);
+      expect(launched.checkout?.rootId).toBe("22:22");
+      legacyAdapter.finish(legacyAdapter.launches[1]?.launchId as string);
+      expect((await waitTerminal(reopened, successor.runId)).status).toBe("completed");
+    } finally {
+      await closeTestHost(reopened);
+    }
+  });
+
+  it("starts safely with multiple legacy owners and clears the barrier only after all verified stops", async () => {
+    const fixture = makeHostFixture("shared-checkout");
+    const legacyAdapter = controlledAdapter({ hold: true });
+    const runA = await createLegacyLiveRun(fixture, {
+      runId: "req-ck-legacy-multiple-a",
+      cwd: fixture.projectA,
+      resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
+      adapter: legacyAdapter,
+    });
+    const runB = await createLegacyLiveRun(fixture, {
+      runId: "req-ck-legacy-multiple-b",
+      cwd: fixture.projectB,
+      resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
+      adapter: legacyAdapter,
+    });
+    expect(legacyAdapter.launches).toHaveLength(2);
+
+    const reopened = await openTestHost(fixture, {
+      evaluator: legacyModeEvaluator(),
+      adapter: legacyAdapter.adapter,
+      resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
+      storage: await tamperedStorage(fixture, stripLegacyCheckout),
+      inputSchema: LEGACY_INPUT_SCHEMA,
+    });
+    try {
+      const firstWriter = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-multiple-writer-a", fixture.base, "shared-checkout"));
+      const firstState = await waitTerminal(reopened, firstWriter.runId);
+      expect(firstState.status).toBe("suspended");
+      expect(firstState.suspensionReason).toContain("barred");
+      expect(legacyAdapter.launches).toHaveLength(2);
+
+      await reopened.cancel(runA);
+      const secondWriter = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-multiple-writer-b", fixture.base, "shared-checkout"));
+      const secondState = await waitTerminal(reopened, secondWriter.runId);
+      expect(secondState.status).toBe("suspended");
+      expect(secondState.suspensionReason).toContain("barred");
+      expect(legacyAdapter.launches).toHaveLength(2);
+
+      const queuedReader = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-multiple-reader", fixture.base, "read-only"));
+      await waitUntil(
+        async () => {
+          const history = await reopened.getHistory(queuedReader.runId);
+          return history?.entries.length === 1 && history.workerAttempts.length === 0;
+        },
+        "multi-owner reader queued behind remaining legacy lease",
+      );
+
+      await reopened.cancel(runB);
+      await waitUntil(
+        () => legacyAdapter.launches.length === 3,
+        "reader launched after all legacy owners drained",
+      );
+      expect(legacyAdapter.launches[2]?.runId).toBe(queuedReader.runId);
+      legacyAdapter.finish(legacyAdapter.launches[2]?.launchId as string);
+      expect((await waitTerminal(reopened, queuedReader.runId)).status).toBe("completed");
+
+      const successor = await reopened.admit(legacyAdmit(fixture, "req-ck-legacy-multiple-successor", fixture.base, "shared-checkout"));
+      await waitUntil(
+        () => legacyAdapter.launches.length === 4,
+        "writer launched after all legacy owners drained",
+      );
+      expect(legacyAdapter.launches[3]?.runId).toBe(successor.runId);
+      expect(legacyAdapter.launches[3]?.workerWriteMode).toBe("shared-checkout");
+      legacyAdapter.finish(legacyAdapter.launches[3]?.launchId as string);
+      expect((await waitTerminal(reopened, successor.runId)).status).toBe("completed");
+    } finally {
+      await closeTestHost(reopened);
+    }
+  });
+
+  it("fails closed on contradictory verified exclusive owners across aliases", async () => {
     const fixture = makeHostFixture("read-only");
     const sharedAdapter = controlledAdapter({ hold: true });
     await createLegacyLiveRun(fixture, {
-      runId: "req-ck-legacy-conflict-a",
+      runId: "req-ck-verified-conflict-a",
       cwd: fixture.projectA,
       resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
       adapter: sharedAdapter,
     });
     await createLegacyLiveRun(fixture, {
-      runId: "req-ck-legacy-conflict-b",
+      runId: "req-ck-verified-conflict-b",
       cwd: fixture.projectB,
       resolver: okResolver((projectRoot) => gitIdentity(projectRoot, projectRoot)),
       adapter: sharedAdapter,
@@ -1275,7 +1395,29 @@ describe("legacy reopen upgrade safety", () => {
         evaluator: singleAgentEvaluator({ role: "worker", prompt: "Conflict" }),
         adapter: controlledAdapter().adapter,
         resolver: okResolver((projectRoot) => gitIdentity(projectRoot, fixture.base)),
-        storage: await tamperedStorage(fixture, stripLegacyCheckout),
+        storage: await tamperedStorage(fixture, (doc) => {
+          if (doc.kind !== "argos.v2.history") return undefined;
+          const attempts = doc.value["workerAttempts"];
+          if (!Array.isArray(attempts)) return undefined;
+          for (const attempt of attempts) {
+            if (typeof attempt !== "object" || attempt === null || Array.isArray(attempt)) continue;
+            const record = attempt as Record<string, unknown>;
+            const projectRoot = record["projectRoot"];
+            if (typeof projectRoot !== "string") continue;
+            delete record["checkout"];
+            record["exclusiveCheckout"] = true;
+            record["checkout"] = {
+              version: CHECKOUT_IDENTITY_VERSION,
+              kind: "git-worktree",
+              key: projectRoot,
+              projectId: "1:1",
+              rootId: "42:42",
+              gitDir: join(projectRoot, ".git"),
+              gitDirId: "3:3",
+            };
+          }
+          return doc.value;
+        }),
       }),
       "invalid_run_state",
     );
