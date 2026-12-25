@@ -1176,8 +1176,7 @@ export async function driveWorkerAttempt(
       }
       const exclusiveCheckout =
         request.exclusiveCheckout === true ||
-        request.workerWriteMode !== "read-only" ||
-        adapter.capabilities.enforcesReadOnly !== true;
+        request.workerWriteMode !== "read-only";
       const crossed = await commitWorkerAttemptCrossed(
         environment,
         runId,

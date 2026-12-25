@@ -1324,6 +1324,20 @@ describe("writable-workers Phase 2 per-call authorization matrix", () => {
       maxConcurrentWorkers: 3,
       exclusiveCheckout: false,
     });
+    // A trusted adapter that does not enforce read-only still schedules declared readers
+    // non-exclusively under both ordinary grants; the capability flag is not an exclusion claim.
+    for (const [frozen, current] of [
+      ["read-only", "read-only"],
+      ["shared-checkout", "shared-checkout"],
+    ] as const) {
+      expect(resolve("read-only", frozen, current, capabilities(["read-only", "shared-checkout"]))).toEqual({
+        ok: true,
+        workerWriteMode: "read-only",
+        mode: "declared-read-only",
+        maxConcurrentWorkers: 3,
+        exclusiveCheckout: false,
+      });
+    }
 
     const sharedRefused = decideSharedWorkerAccess({
       workerWriteMode: "shared-checkout",
@@ -1341,6 +1355,18 @@ describe("writable-workers Phase 2 per-call authorization matrix", () => {
       maxConcurrentWorkersPerRun: 3,
     });
     expect(sharedAllowed).toEqual({ ok: true, mode: "exclusive-writer", maxConcurrentWorkers: 1 });
+    const declaredBranchReaders = decideSharedWorkerAccess({
+      workerWriteMode: "read-only",
+      capabilities: capabilities(["read-only"], { enforcesReadOnly: false }),
+      branchConcurrent: true,
+      verifiedCheckout: false,
+      maxConcurrentWorkersPerRun: 3,
+    });
+    expect(declaredBranchReaders).toEqual({
+      ok: true,
+      mode: "declared-read-only",
+      maxConcurrentWorkers: 3,
+    });
   });
 });
 

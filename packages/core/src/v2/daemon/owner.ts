@@ -216,9 +216,10 @@ async function discoverDefaultHcAdapter(
   env: NodeJS.ProcessEnv | undefined,
 ): Promise<NonNullable<V2HostOptions["adapters"]>> {
   normalizeHcRoutingEnv(env ?? process.env);
+  // Use the client's default per-call timeout: declared hc readers may launch concurrently, and
+  // hc can serialize terminal creation beyond one second without proving the launch failed.
   const client = createHcClient({
     ...(env === undefined ? {} : { env }),
-    timeoutMs: 1_000,
   });
   try {
     const hello = await client.hello();

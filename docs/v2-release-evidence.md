@@ -275,3 +275,85 @@ line above record the final re-verified candidate.
   and another run may intervene between calls. No rollback/reset/clean/stash/commit is performed by
   Argos; the operator-only pilot, Claude Code disposable-checkout smoke and `/impl` remain outside
   this evidence and unauthorized.
+
+## Review fix R3 declared-intent reader evidence (2026-12-25)
+
+**Scope and baseline:** R3 implements declared-intent reader scheduling for trusted `hc` after
+commits `7c62f73` (Phase 7 candidate), `39a4e0d` (R1 unknown-launch reconciliation) and `1e68953`
+(R2 alias/rootId checkout conflicts) plus uncommitted working-tree changes. No commit, stage,
+stash, amend, push, branch, tag, release, publication, rollout, pilot or `/impl` use occurred. The
+untracked plan `docs/01_impl_writable_workers.md` and `scripts/local-restart.sh` were not touched.
+`packages/core/src/v2/adapters/access.ts`, `durable/{worker,attempts,parallel}.ts` now treat omitted
+and explicit `read-only` intent as non-exclusive declared readers under both ordinary `workers.write`
+grants regardless of the honest `enforcesReadOnly: false` capability; writers remain exclusive and
+never overlap readers, active writers or inspection holds. Existing persisted exclusive reader
+reservations remain exclusive conservatively in queue/attempt/admission/startup/retry paths. Both
+enforcement flags remain false and `isolated-worktree` remains refused before launch. The only
+non-scope-file code change directly required by real `hc` concurrency was
+`packages/core/src/v2/daemon/owner.ts`: the default `HcClient` timeout (5 s from `client.ts`) is
+now used instead of a 1 s override, because `hc 0.1.23` may serialize concurrent `terminal.run`
+past 1 s; with 1 s both readers timed out and suspended `launch_uncertain`, while the default lets
+both complete. Directly affected docs were updated (`docs/{argos-v2,architecture,v2-policy,v2-security}.md`)
+and all four identical README copies retain equal SHA-256
+`b25c3f7adfdfe0e98ce15f3a7e1c78dfa0e25785c833d46a426a621b1b4d40d0`.
+
+**W06 tests added/updated (process-free, actual `hc` adapter over in-process port with real
+capability flags, barriers and independent launch/stop ledger):**
+`packages/core/test/v2/checkout-queue.test.ts`:
+“R3 W06 overlaps actual hc declared readers, then runs queued writer before late reader under
+shared-checkout grant”, “R3 W06 executes an actual hc declared reader batch, queued writer and late
+reader in branch order”, “R3 W06 overlaps actual hc declared readers under the read-only grant and
+denies shared writers before launch”, “R3 W06 never overlaps actual hc readers with an inspection
+hold until acknowledgement”, and “R3 preserves an old exclusive reader reservation conservatively
+across startup”. `packages/core/test/v2/parallel.test.ts` replaced obsolete serialization
+expectations with declared-reader overlap/exclusive-writer ordering tests (“schedules declared
+readers concurrently, holds writers exclusive and refuses isolation”, “overlaps declared trusted hc
+read-only branches at bounded concurrency without claiming enforcement”, “allows declared trusted hc
+readers across simultaneous runs without claiming enforcement”, “orders mixed
+declared-reader/declared-writer siblings in both orders and never overtakes a blocked index”,
+“retains exclusive writer checkout protection across restart until the original worker is
+released”). `packages/core/test/v2/writable-workers.test.ts` adds declared-reader access matrix
+assertions; `packages/core/test/v2/checkout.test.ts` legacy tamper fixtures explicitly mark
+pre-R3 exclusive reader attempts `exclusiveCheckout: true`.
+
+**Final gate matrix on the completed R3 candidate:**
+
+| Platform / OS | Node / npm / hc / git | `npm run build` | `npm test` | `npm run typecheck` | `npm run version:check` | `npm audit --audit-level=high` | `npm run test:package` | `npm run test:e2e` | `npm run test:v2:release` | `HC_BIN=... npm run test:v2:hc` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| macOS 27.0.1 arm64 (`Darwin 27.0.0`), `hc 0.1.23` at `/Users/dt/.local/bin/hc` | v26.12.1 / 11.20.0 / 0.1.23 / 2.54.0 | PASS | PASS — 30 files / 307 tests, 2.23 s | PASS | OK (`0.1.6` lockstep) | `found 0 vulnerabilities` | PASS (`package-smoke` all three tarballs) | PASS — 23 files / 234 tests, 574.66 s | PASS — 3 files / 6 tests, 46.95 s | PASS — 1 file / 2 tests, 64.69 s |
+| Linux Orb `argos-v2` aarch64 (`7.2.12-orbstack-00394-gbecdd6130068`, Ubuntu 24.04.5), `hc 0.1.23` at `/home/dt/.local/bin/hc` | v26.12.1 / 11.20.0 / 0.1.23 / 2.43.0 | PASS | PASS — 30 files / 307 tests, 2.40 s | PASS | OK (`0.1.6` lockstep) | `found 0 vulnerabilities` | PASS (`package-smoke` all three tarballs) | PASS — 23 files / 234 tests, 195.80 s | PASS — 3 files / 6 tests, 15.05 s | PASS — 1 file / 2 tests, 42.82 s |
+
+Exact follow-up commands run on macOS (repository root): `npm run typecheck`; `npm test`;
+`npm run build`; focused E2E
+`npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/writable-workers.test.ts packages/core/test/e2e/v2/parallel.test.ts packages/core/test/e2e/v2/checkout.test.ts packages/core/test/e2e/v2/checkout-recovery.test.ts packages/core/test/e2e/v2/checkout-acknowledge.test.ts`
+(PASS — 5 files / 27 tests, 107.20 s); `npm run version:check`;
+`npm audit --audit-level=high`; `npm run test:package`; `npm run test:e2e`;
+`npm run test:v2:release`; `HC_BIN=/Users/dt/.local/bin/hc npm run test:v2:hc`; `git diff --check`.
+On Linux Orb `argos-v2`, a fresh disposable tree was created only from
+`git ls-files -z --cached --others --exclude-standard` (excluding the untracked plan) under
+`/tmp/argos-v2-r3-20261225-FPojez`, installed with `npm ci --no-audit --no-fund` (135 packages),
+then the same gates were run with `HC_BIN=/home/dt/.local/bin/hc`; the disposable tree was removed
+afterwards and `/home/dt/argos` mtime remained `2026-12-24 08:41:57.901874318 +0700`. No VM checkout,
+operator install or user state was modified.
+
+**Failure captured and resolved during R3 verification:** the first macOS
+`HC_BIN=/Users/dt/.local/bin/hc npm run test:v2:hc` run failed one of two tests (49.10 s): the
+parallel two-reviewer `review.ts` workflow suspended `launch_uncertain: hc protocol check did not
+prove a safe adoption scan`. Diagnostics showed both reviewer launches timed out at 1 s because the
+daemon client had `timeoutMs: 1_000` while `hc 0.1.23` serialized concurrent `terminal.run` work
+past 1 s, and the immediate adoption `hello` also timed out. Changing
+`packages/core/src/v2/daemon/owner.ts` to the `HcClient` default 5 s per-call timeout fixed it;
+the final macOS and Linux `test:v2:hc` runs both passed 2 tests. `npm run test:v2:release` passed on
+both the pre-fix and final macOS candidates (45.09 s and 46.95 s) and Linux (15.05 s); no
+intermittent release failure was observed on this R3 candidate (the earlier Phase 7 intermittent
+release note above remains historical and unresolved).
+
+**Limitations:** only host Node `v26.12.1` / npm `11.20.0` was exercised for R3 on both platforms;
+the historical Node `22.19.0`/`22.24.0` floor matrix above was not re-run. W06 scheduling overlap is
+proven with the actual `hc` adapter over a deterministic in-process port with real capability
+flags, barriers and an independent launch/stop ledger; real `hc` core may serialize terminal
+creation internally, so the real `hc` smoke validates completion and cleanup rather than measuring
+simultaneous OS worker processes. `enforcesReadOnly` and `enforcesWorktreeIsolation` remain false;
+readers are trusted cooperating intent, not confined, and no release/rollout/publication is
+authorized. This R3 section is a documentation update after the final runs; no code or test changed
+after the matrix above.

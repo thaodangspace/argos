@@ -549,7 +549,7 @@ export async function enqueueCheckoutRequest(
         existing.checkoutRootId !== input.checkoutRootId) ||
       (existing.checkoutRootId !== undefined && input.checkoutRootId === undefined) ||
       existing.mode !== input.mode ||
-      existing.exclusive !== input.exclusive ||
+      (input.mode !== "read-only" && existing.exclusive !== input.exclusive) ||
       (input.chargeWorker !== undefined && existing.chargeWorker !== input.chargeWorker) ||
       (input.chargeAttempt !== undefined && existing.chargeAttempt !== input.chargeAttempt)
     ) {
@@ -564,6 +564,11 @@ export async function enqueueCheckoutRequest(
     if (input.maxActive < existing.maxActive) {
       existing.maxActive = Math.max(1, Math.floor(input.maxActive));
       existing.deadlineAt = input.deadlineAt;
+    }
+    if (existing.exclusive !== input.exclusive) {
+      // Keep an already-durable exclusive reservation conservatively; declared readers cannot
+      // silently downgrade old exclusive records, and a new exclusion may upgrade a replay.
+      existing.exclusive = existing.exclusive || input.exclusive;
     }
     return { ticket: existing.ticket, created: false };
   }
@@ -1024,8 +1029,9 @@ export async function admitCheckoutRequest(
     queueEntry.checkoutRootId = input.checkoutRootId;
   }
   if (queueEntry.exclusive !== input.exclusive) {
-    // Legacy omitted-mode readers inherit the adapter's resolved exclusivity at admission.
-    queueEntry.exclusive = input.exclusive;
+    // Preserve old exclusive reader reservations conservatively; a declared reader cannot
+    // downgrade a durable exclusive queue record.
+    queueEntry.exclusive = queueEntry.exclusive || input.exclusive;
   }
   const key = queueEntry.checkoutKey;
   const scope = queueScope(queueEntry);

@@ -152,8 +152,10 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    start a conflicting reader/writer), and an exclusive admitted owner lease/generation checked
    again at launch. Readers use the same conflict scope and queue. Admission persists monotonic
    tickets before consuming worker slots or
-   attempts; reader batches overlap only when the adapter enforces read-only, otherwise serialize,
-   and a queued writer precedes late readers. Ownership is held through verified stop and cleanup
+   attempts; declared-intent reader batches (omitted or explicit `read-only`) may overlap under
+   either ordinary operator grant even when the adapter does not enforce read-only, while an
+   exclusive writer or inspection hold is never overlapped; old persisted exclusive reservations
+   remain conservative; and a queued writer precedes late readers. Ownership is held through verified stop and cleanup
    (including restart); a possible writer launch stopped without a valid outcome suppresses
    automatic retry and holds the checkout for inspection until authenticated operator
    `checkout acknowledge` bound to the exact current owner/generation/checkout ref and verified

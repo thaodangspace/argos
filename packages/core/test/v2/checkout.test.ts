@@ -1070,7 +1070,10 @@ function stripLegacyCheckout(doc: StoredDocView): Record<string, unknown> | unde
     if (Array.isArray(attempts)) {
       for (const attempt of attempts) {
         if (typeof attempt === "object" && attempt !== null && !Array.isArray(attempt)) {
-          delete (attempt as Record<string, unknown>)["checkout"];
+          const record = attempt as Record<string, unknown>;
+          delete record["checkout"];
+          // Pre-R3 hc read-only owners were persisted with exclusiveCheckout: true.
+          record["exclusiveCheckout"] = true;
         }
       }
     }

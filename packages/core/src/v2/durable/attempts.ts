@@ -103,7 +103,10 @@ export function recordWorkerAttemptIntent(
         existing.routingDigest = admission.routingDigest;
       }
       existing.checkoutHeld = admission.checkoutHeld === true;
-      existing.exclusiveCheckout = admission.exclusiveCheckout === true;
+      // Preserve an existing exclusive reservation conservatively; never downgrade it to a
+      // reader on replay/resume.
+      existing.exclusiveCheckout =
+        existing.exclusiveCheckout === true || admission.exclusiveCheckout === true;
       if (existing.cleanup === "done" && existing.phase === "intended") {
         existing.cleanup = "none";
         existing.cleanupReason = null;

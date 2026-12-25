@@ -166,7 +166,9 @@ activation barrier until they drain/reconcile; a newer daemon keeps compatible h
 **Boundary of the guarantee.** `hc` now advertises `accessModes: ["read-only","shared-checkout"]`
 with `enforcesReadOnly: false` and `enforcesWorktreeIsolation: false`; it still refuses
 `isolated-worktree`. Both flags are reported in `status`/`watch`. Argos authorizes declared intent
-and serializes cooperating workers on one canonical Git worktree key; it does not confine a reader
+and coordinates cooperating workers on one canonical Git worktree key (declared readers may overlap
+as trusted intent, while a writer holds the checkout exclusively and readers wait behind a queued
+writer or inspection hold); it does not confine a reader
 or prevent an underlying process/template from writing. Treat tests, generators and formatters that
 write into the checkout as writers. The grant applies home-wide, so use a dedicated narrow v2 home
 with trusted templates and no second home on the same checkout. Ownership covers one worker attempt

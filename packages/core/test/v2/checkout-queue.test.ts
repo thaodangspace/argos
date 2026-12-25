@@ -52,12 +52,21 @@ import type {
   WorkerAttemptOutcome,
   WorkerHandle,
 } from "../../src/v2/adapters/port.js";
+import { createHcWorkerAdapter } from "../../src/v2/adapters/hc.js";
+import { encodeFramedStructuredResult } from "../../src/v2/adapters/result.js";
+import type {
+  HcPort,
+  HcRemoveResult,
+  HcRunInput,
+  HcRunResult,
+} from "../../src/hc/port.js";
 import type { WorkerWriteMode } from "../../src/v2/policy.js";
 import type {
   V2CheckoutLease,
   V2HistoryDocumentValue,
   V2WorkerAttemptState,
 } from "../../src/v2/durable/documents.js";
+import { createFakeHcPort } from "./fakes/hc.js";
 
 const NOW = 1_700_000_000_000;
 const SOURCE = "export default {};\n";
@@ -283,11 +292,13 @@ function queueEvaluator(): V2WorkflowEvaluator {
     { prompt: "Read 1", write: "read-only" },
   ]);
   return async (request) => {
-    const raw = request.input as { readonly mode?: unknown };
+    const raw = request.input as { readonly mode?: unknown; readonly caught?: unknown };
     const mode = typeof raw?.mode === "string" ? raw.mode : "read-only";
+    const caught = raw?.caught === true || mode === "caught-shared-checkout";
     if (mode === "branch-writers") return await branches(request);
     if (mode === "branch-readers") return await readerBranches(request);
-    const writeShared = mode === "shared-checkout";
+    const writeShared = mode === "shared-checkout" || mode === "caught-shared-checkout";
+    const explicitReadOnly = mode === "explicit-read-only";
     const entry = request.history.find(
       (candidate) => candidate.kind === "agent" && candidate.branchPath === "" && candidate.ordinal === 0,
     );
@@ -304,7 +315,11 @@ function queueEvaluator(): V2WorkflowEvaluator {
             args: {
               role: "worker",
               prompt: writeShared ? "Write" : "Read",
-              ...(writeShared ? { write: "shared-checkout" } : {}),
+              ...(writeShared
+                ? { write: "shared-checkout" }
+                : explicitReadOnly
+                  ? { write: "read-only" }
+                  : {}),
             } as never,
             schema: OUTPUT_SCHEMA as never,
           },
@@ -321,6 +336,13 @@ function queueEvaluator(): V2WorkflowEvaluator {
       });
     }
     if (entry.status === "failed") {
+      if (caught) {
+        return evaluateResult(request, {
+          kind: "complete",
+          consumed: [trace],
+          result: { caught: entry.failure },
+        });
+      }
       return evaluateResult(request, {
         kind: "operation_failure",
         consumed: [trace],
@@ -418,6 +440,83 @@ function createLedgerAdapter(options: {
     activeCount: () => running.size,
     maxActive: () => maxActive,
     finish: stop,
+  };
+}
+
+interface HcLedgerLaunch {
+  readonly address: string;
+  readonly runId: string | undefined;
+  readonly operationKey: string | undefined;
+  readonly mode: string | undefined;
+  readonly name: string | null;
+}
+
+/**
+ * Actual hc worker adapter with its real capability flags (both enforcement flags false) over a
+ * deterministic in-process port plus an independent launch/stop ledger. Terminals stay running
+ * until the test releases their address through an explicit barrier; removal records the stop.
+ */
+function createActualHcQueueAdapter(options: {
+  readonly outcomes?: readonly ("success" | "invalid-output" | "running")[];
+} = {}) {
+  const fake = createFakeHcPort({
+    templates: ["claude"],
+    outcomes: options.outcomes ?? ["running"],
+  });
+  const launches: HcLedgerLaunch[] = [];
+  const stops: HcLedgerLaunch[] = [];
+  const active = new Map<string, HcLedgerLaunch>();
+  let maxActive = 0;
+  let writerOverlapViolations = 0;
+  const port: HcPort = {
+    ...fake,
+    async runTerminal(input: HcRunInput): Promise<HcRunResult> {
+      const activeBefore = [...active.values()].map((entry) => entry.mode);
+      const result = await fake.runTerminal(input);
+      const record: HcLedgerLaunch = {
+        address: result.address,
+        runId: input.labels?.["argos/v2/run"],
+        operationKey: input.labels?.["argos/v2/operation"],
+        mode: input.labels?.["argos/v2/mode"],
+        name: result.name,
+      };
+      if (record.mode === "shared-checkout" && active.size > 0) writerOverlapViolations += 1;
+      if (activeBefore.includes("shared-checkout")) writerOverlapViolations += 1;
+      launches.push(record);
+      active.set(result.address, record);
+      if (active.size > maxActive) maxActive = active.size;
+      return result;
+    },
+    async removeTerminal(terminal: string): Promise<HcRemoveResult> {
+      const result = await fake.removeTerminal(terminal);
+      const record = active.get(terminal);
+      if (record !== undefined) {
+        active.delete(terminal);
+        stops.push(record);
+      }
+      return result;
+    },
+  };
+  const adapter = createHcWorkerAdapter({
+    port,
+    templates: [{ name: "claude", description: "claude", command: "claude", error: null }],
+  });
+  const release = (address: string): void => {
+    fake.releaseTerminal(address, {
+      text: encodeFramedStructuredResult(JSON.stringify("ok")),
+    });
+  };
+  return {
+    adapter,
+    fake,
+    launches,
+    stops,
+    release,
+    activeRecords: () => [...active.values()],
+    activeCount: () => active.size,
+    activeModes: () => [...active.values()].map((entry) => entry.mode),
+    maxActive: () => maxActive,
+    writerOverlapViolations: () => writerOverlapViolations,
   };
 }
 
@@ -531,7 +630,12 @@ function admitRequest(
   fixture: Fixture,
   requestId: string,
   cwd: string,
-  mode: "read-only" | "shared-checkout" | "branch-writers" | "branch-readers" = "read-only",
+  mode:
+    | "read-only"
+    | "explicit-read-only"
+    | "shared-checkout"
+    | "branch-writers"
+    | "branch-readers" = "read-only",
 ) {
   return { requestId, source: SOURCE, cwd, input: { mode } };
 }
@@ -834,6 +938,395 @@ describe("Phase 4 durable checkout queue", () => {
       expect(ledger.maxActive()).toBe(2);
     } finally {
       await closeFixtureHost(host);
+    }
+  });
+
+  it("R3 W06 overlaps actual hc declared readers, then runs queued writer before late reader under shared-checkout grant", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const resolver = resolverFor(new Map());
+    const hc = createActualHcQueueAdapter();
+    const host = await openFixtureHost(fixture, { adapter: hc.adapter, resolver });
+    try {
+      expect(hc.adapter.capabilities).toMatchObject({
+        enforcesReadOnly: false,
+        enforcesWorktreeIsolation: false,
+      });
+      expect(hc.adapter.capabilities.accessModes).toEqual(["read-only", "shared-checkout"]);
+
+      const readerA = await host.admit(
+        admitRequest(fixture, "r3-w06-reader-a", fixture.projectA, "read-only"),
+      );
+      const readerB = await host.admit(
+        admitRequest(fixture, "r3-w06-reader-b", fixture.projectA, "explicit-read-only"),
+      );
+      await waitFor(
+        () => hc.launches.length === 2 && hc.activeCount() === 2,
+        "two overlapping actual hc reader launches",
+      );
+      expect(hc.maxActive()).toBe(2);
+      for (const runId of [readerA.runId, readerB.runId]) {
+        const attempt = (await waitingHistory(host, runId)).workerAttempts[0];
+        expect(attempt).toMatchObject({
+          workerWriteMode: "read-only",
+          exclusiveCheckout: false,
+        });
+      }
+      expect(hc.launches.map((launch) => launch.mode)).toEqual(["read-only", "read-only"]);
+
+      const writer = await host.admit(
+        admitRequest(fixture, "r3-w06-writer", fixture.projectA, "shared-checkout"),
+      );
+      await waitFor(
+        async () => (await host.getHistory(writer.runId))?.entries.length === 1,
+        "queued hc writer request",
+      );
+      expectWaitingWithoutCapacity(await waitingHistory(host, writer.runId));
+      const lateReader = await host.admit(
+        admitRequest(fixture, "r3-w06-late-reader", fixture.projectA, "read-only"),
+      );
+      await waitFor(
+        async () => (await host.getHistory(lateReader.runId))?.entries.length === 1,
+        "late hc reader request",
+      );
+      expectWaitingWithoutCapacity(await waitingHistory(host, lateReader.runId));
+      const lateInspection = await host.inspectRun(lateReader.runId);
+      const lateWaiting = lateInspection.checkout?.requests.find(
+        (request) => request.state === "waiting",
+      );
+      expect(lateWaiting).toMatchObject({
+        mode: "read-only",
+        state: "waiting",
+        reason: "queue",
+        blockingRunId: writer.runId,
+      });
+      expect(lateWaiting?.blockingAttemptId).toBeUndefined();
+      expect(hc.launches).toHaveLength(2);
+      expect(hc.activeModes()).toEqual(["read-only", "read-only"]);
+
+      hc.release(hc.launches[0]!.address);
+      await waitFor(() => hc.activeCount() === 1, "first actual hc reader stopped");
+      await sleep(20);
+      expect(hc.launches).toHaveLength(2);
+      expect(hc.launches[2]).toBeUndefined();
+      hc.release(hc.launches[1]!.address);
+      await waitFor(() => hc.launches.length === 3, "actual hc writer launch after reader batch");
+      expect(hc.launches[2]).toMatchObject({ runId: writer.runId, mode: "shared-checkout" });
+      expect(hc.activeModes()).toEqual(["shared-checkout"]);
+      await sleep(20);
+      expect(hc.launches).toHaveLength(3);
+
+      hc.release(hc.launches[2]!.address);
+      await waitFor(() => hc.launches.length === 4, "late actual hc reader launch after writer");
+      expect(hc.launches[3]).toMatchObject({ runId: lateReader.runId, mode: "read-only" });
+      expect(hc.activeModes()).toEqual(["read-only"]);
+      hc.release(hc.launches[3]!.address);
+      for (const run of [readerA, readerB, writer, lateReader]) {
+        expect((await waitTerminal(host, run.runId)).status).toBe("completed");
+      }
+      expect(hc.launches).toHaveLength(4);
+      expect(hc.stops).toHaveLength(4);
+      expect(hc.maxActive()).toBe(2);
+      expect(hc.writerOverlapViolations()).toBe(0);
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("R3 W06 executes an actual hc declared reader batch, queued writer and late reader in branch order", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const resolver = resolverFor(new Map());
+    const hc = createActualHcQueueAdapter();
+    const host = await openFixtureHost(fixture, {
+      adapter: hc.adapter,
+      resolver,
+      evaluator: parallelBranchEvaluator([
+        { prompt: "Read 0" },
+        { prompt: "Read 1", write: "read-only" },
+        { prompt: "Write 2", write: "shared-checkout" },
+        { prompt: "Read 3" },
+      ]),
+    });
+    try {
+      const admitted = await host.admit(
+        admitRequest(fixture, "r3-w06-branches", fixture.projectA, "read-only"),
+      );
+      await waitFor(
+        () => hc.launches.length === 2 && hc.activeCount() === 2,
+        "two overlapping actual hc branch readers",
+      );
+      expect(hc.maxActive()).toBe(2);
+      const attempts = (await waitingHistory(host, admitted.runId)).workerAttempts;
+      expect(attempts.map((attempt) => attempt.workerWriteMode)).toEqual(["read-only", "read-only"]);
+      expect(attempts.every((attempt) => attempt.exclusiveCheckout === false)).toBe(true);
+      expect(attempts.map((attempt) => attempt.branchPath)).toEqual(["0.0", "0.1"]);
+
+      hc.release(hc.launches[0]!.address);
+      await waitFor(() => hc.activeCount() === 1, "first actual hc branch reader stopped");
+      await sleep(20);
+      expect(hc.launches).toHaveLength(2);
+      hc.release(hc.launches[1]!.address);
+      await waitFor(() => hc.launches.length === 3, "actual hc branch writer launch");
+      expect(hc.launches[2]?.mode).toBe("shared-checkout");
+      expect(hc.activeModes()).toEqual(["shared-checkout"]);
+      await sleep(20);
+      expect(hc.launches).toHaveLength(3);
+      hc.release(hc.launches[2]!.address);
+      await waitFor(() => hc.launches.length === 4, "late actual hc branch reader launch");
+      expect(hc.launches[3]?.mode).toBe("read-only");
+      expect(hc.activeModes()).toEqual(["read-only"]);
+      hc.release(hc.launches[3]!.address);
+      expect((await waitTerminal(host, admitted.runId)).status).toBe("completed");
+      expect(hc.launches).toHaveLength(4);
+      expect(hc.stops).toHaveLength(4);
+      expect(hc.maxActive()).toBe(2);
+      expect(hc.writerOverlapViolations()).toBe(0);
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("R3 W06 overlaps actual hc declared readers under the read-only grant and denies shared writers before launch", async () => {
+    const fixture = makeFixture("read-only");
+    const resolver = resolverFor(new Map());
+    const hc = createActualHcQueueAdapter();
+    const rootEvaluator = queueEvaluator();
+    const branchEvaluator = parallelBranchEvaluator([
+      { prompt: "Read 0" },
+      { prompt: "Read 1", write: "read-only" },
+    ]);
+    const evaluator: V2WorkflowEvaluator = async (request) => {
+      const raw = request.input as { readonly mode?: unknown };
+      return raw?.mode === "r3-branch-readers"
+        ? await branchEvaluator(request)
+        : await rootEvaluator(request);
+    };
+    const host = await openFixtureHost(fixture, { adapter: hc.adapter, resolver, evaluator });
+    try {
+      const readerA = await host.admit(
+        admitRequest(fixture, "r3-w06-grant-reader-a", fixture.projectA, "read-only"),
+      );
+      const readerB = await host.admit(
+        admitRequest(fixture, "r3-w06-grant-reader-b", fixture.projectA, "explicit-read-only"),
+      );
+      await waitFor(
+        () => hc.launches.length === 2 && hc.activeCount() === 2,
+        "two overlapping hc readers under read-only grant",
+      );
+      for (const runId of [readerA.runId, readerB.runId]) {
+        expect((await waitingHistory(host, runId)).workerAttempts[0]).toMatchObject({
+          workerWriteMode: "read-only",
+          exclusiveCheckout: false,
+        });
+      }
+      hc.release(hc.launches[0]!.address);
+      hc.release(hc.launches[1]!.address);
+      expect((await waitTerminal(host, readerA.runId)).status).toBe("completed");
+      expect((await waitTerminal(host, readerB.runId)).status).toBe("completed");
+      expect(hc.stops).toHaveLength(2);
+
+      const branchRun = await host.admit({
+        requestId: "r3-w06-grant-branches",
+        source: SOURCE,
+        cwd: fixture.projectA,
+        input: { mode: "r3-branch-readers" },
+      });
+      await waitFor(
+        () => hc.launches.length === 4 && hc.activeCount() === 2,
+        "two overlapping hc branch readers under read-only grant",
+      );
+      const branchAttempts = (await waitingHistory(host, branchRun.runId)).workerAttempts;
+      expect(branchAttempts.every((attempt) => attempt.exclusiveCheckout === false)).toBe(true);
+      expect(branchAttempts.map((attempt) => attempt.branchPath)).toEqual(["0.0", "0.1"]);
+      hc.release(hc.launches[2]!.address);
+      hc.release(hc.launches[3]!.address);
+      expect((await waitTerminal(host, branchRun.runId)).status).toBe("completed");
+      expect(hc.stops).toHaveLength(4);
+
+      const denied = await host.admit(
+        admitRequest(fixture, "r3-w06-grant-denied-writer", fixture.projectA, "shared-checkout"),
+      );
+      const failed = await waitTerminal(host, denied.runId);
+      expect(failed.status).toBe("failed");
+      expect(failed.failure?.code).toBe("policy_denied");
+      expect(hc.launches).toHaveLength(4);
+      expect((await host.getHistory(denied.runId))?.entries).toEqual([]);
+      expect(hc.maxActive()).toBe(2);
+      expect(hc.writerOverlapViolations()).toBe(0);
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("R3 W06 never overlaps actual hc readers with an inspection hold until acknowledgement", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const resolver = resolverFor(new Map());
+    const hc = createActualHcQueueAdapter({ outcomes: ["invalid-output", "running"] });
+    const host = await openFixtureHost(fixture, { adapter: hc.adapter, resolver });
+    try {
+      const writer = await host.admit({
+        requestId: "r3-w06-hold-writer",
+        source: SOURCE,
+        cwd: fixture.projectA,
+        input: { mode: "caught-shared-checkout" },
+      });
+      const completed = await waitTerminal(host, writer.runId);
+      expect(completed.status).toBe("completed");
+      expect(completed.result).toEqual({
+        value: { caught: expect.objectContaining({ code: "invalid_output" }) },
+      });
+      const history = await waitingHistory(host, writer.runId);
+      expect(history.workerAttempts).toHaveLength(1);
+      expect(history.workerAttempts[0]).toMatchObject({
+        phase: "failed",
+        cleanup: "done",
+        stopVerified: true,
+        inspectionHold: true,
+        checkoutHeld: true,
+        exclusiveCheckout: true,
+        workerWriteMode: "shared-checkout",
+      });
+      expect(hc.launches).toHaveLength(1);
+      const heldInspection = await host.inspectRun(writer.runId);
+      const held = heldInspection.checkout?.requests.find((request) => request.state === "held");
+      expect(held).toMatchObject({
+        state: "held",
+        reason: "inspection_hold",
+        mode: "shared-checkout",
+        blockingRunId: writer.runId,
+        attemptId: history.workerAttempts[0]?.launchId,
+      });
+      expect(held?.generation).toBeGreaterThan(0);
+      expect(held?.checkout).toMatch(/^[0-9a-f]{64}$/u);
+
+      const readerA = await host.admit(
+        admitRequest(fixture, "r3-w06-hold-reader-a", fixture.projectA, "read-only"),
+      );
+      const readerB = await host.admit(
+        admitRequest(fixture, "r3-w06-hold-reader-b", fixture.projectA, "explicit-read-only"),
+      );
+      await waitFor(
+        async () =>
+          (await waitingHistory(host, readerA.runId)).entries.length === 1 &&
+          (await waitingHistory(host, readerB.runId)).entries.length === 1,
+        "readers queued behind held writer",
+      );
+      await sleep(20);
+      expect(hc.launches).toHaveLength(1);
+      const readerInspection = await host.inspectRun(readerA.runId);
+      expect(
+        readerInspection.checkout?.requests.find((request) => request.state === "waiting"),
+      ).toMatchObject({
+        state: "waiting",
+        reason: "queue",
+        blockingRunId: writer.runId,
+        blockingAttemptId: held?.attemptId,
+        blockingGeneration: held?.generation,
+      });
+
+      const acknowledged = await host.acknowledgeCheckout(
+        writer.runId,
+        held!.attemptId!,
+        held!.generation!,
+        held!.checkout!,
+      );
+      expect(acknowledged).toMatchObject({
+        runId: writer.runId,
+        attempt: held!.attemptId,
+        generation: held!.generation,
+        checkout: held!.checkout,
+        mode: "shared-checkout",
+      });
+      await waitFor(
+        () => hc.launches.length === 3 && hc.activeCount() === 2,
+        "two actual hc readers launch after acknowledgement",
+      );
+      expect(hc.launches.slice(1).map((launch) => launch.mode)).toEqual(["read-only", "read-only"]);
+      expect(hc.maxActive()).toBe(2);
+      hc.release(hc.launches[1]!.address);
+      hc.release(hc.launches[2]!.address);
+      expect((await waitTerminal(host, readerA.runId)).status).toBe("completed");
+      expect((await waitTerminal(host, readerB.runId)).status).toBe("completed");
+      expect(hc.launches).toHaveLength(3);
+      expect(hc.writerOverlapViolations()).toBe(0);
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("R3 preserves an old exclusive reader reservation conservatively across startup", async () => {
+    const fixture = makeFixture("shared-checkout");
+    const resolver = resolverFor(new Map());
+    const ledger = createLedgerAdapter({ enforcesReadOnly: false });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      const oldReader = await host.admit(
+        admitRequest(fixture, "r3-old-exclusive-reader", fixture.projectA, "read-only"),
+      );
+      await waitFor(() => ledger.launches.length === 1, "old reader launch");
+      await closeFixtureHost(host);
+
+      const storage = await legacyHistoryStorage(fixture, (doc) => {
+        if (doc.kind !== "argos.v2.history") return undefined;
+        const entries = doc.value["entries"];
+        if (Array.isArray(entries)) {
+          for (const entry of entries) {
+            if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+            const record = entry as Record<string, unknown>;
+            if (record["kind"] === "agent") record["exclusiveCheckout"] = true;
+          }
+        }
+        const attempts = doc.value["workerAttempts"];
+        if (Array.isArray(attempts)) {
+          for (const attempt of attempts) {
+            if (typeof attempt !== "object" || attempt === null || Array.isArray(attempt)) continue;
+            (attempt as Record<string, unknown>)["exclusiveCheckout"] = true;
+          }
+        }
+        return doc.value;
+      });
+      const reopened = await openFixtureHost(fixture, {
+        adapter: ledger.adapter,
+        resolver,
+        storage,
+      });
+      try {
+        await waitFor(
+          async () => (await reopened.getRunState(oldReader.runId))?.status === "running",
+          "old exclusive reader recovered active",
+        );
+        expect(
+          (await waitingHistory(reopened, oldReader.runId)).workerAttempts[0]?.exclusiveCheckout,
+        ).toBe(true);
+        const successor = await reopened.admit(
+          admitRequest(fixture, "r3-old-exclusive-successor", fixture.projectA, "read-only"),
+        );
+        await waitFor(
+          async () => (await waitingHistory(reopened, successor.runId)).entries.length === 1,
+          "new reader queued behind old exclusive owner",
+        );
+        expectWaitingWithoutCapacity(await waitingHistory(reopened, successor.runId));
+        await sleep(20);
+        expect(ledger.launches).toHaveLength(1);
+        const waiting = await reopened.inspectRun(successor.runId);
+        expect(waiting.checkout?.requests.find((request) => request.state === "waiting")).toMatchObject({
+          state: "waiting",
+          reason: "queue",
+          blockingRunId: oldReader.runId,
+        });
+        ledger.finish(ledger.launches[0]!.launchId);
+        await waitFor(
+          () => ledger.launches.length === 2,
+          "successor reader launch after old exclusive release",
+        );
+        expect(ledger.launches[1]?.workerWriteMode).toBe("read-only");
+        ledger.finish(ledger.launches[1]!.launchId);
+        expect((await waitTerminal(reopened, oldReader.runId)).status).toBe("completed");
+        expect((await waitTerminal(reopened, successor.runId)).status).toBe("completed");
+      } finally {
+        await closeFixtureHost(reopened);
+      }
+    } finally {
+      await closeFixtureHost(host).catch(() => undefined);
     }
   });
 

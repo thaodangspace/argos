@@ -210,9 +210,13 @@ const review = await ctx.agent({
 - **Canonical checkout, queue and ownership:** writers require a verified canonical Git worktree
   key (aliases/subdirectories collapse; distinct linked worktrees differ; non-Git writers refuse);
   readers use the same key. Admission persists monotonic tickets before consuming worker slots or
-  attempts; reader batches overlap only when the adapter enforces read-only, otherwise serialize,
-  and a queued writer precedes late readers. A held attempt launch requires an exact admitted
-  exclusive owner/lease/generation match; stale callbacks have no effect. Ownership lasts through
+  attempts; omitted and explicit `read-only` declared-intent readers may overlap under either
+  ordinary `workers.write` grant even when the adapter cannot enforce read-only (both enforcement
+  flags remain false), while never overlapping an active exclusive writer or inspection hold, and a
+  queued writer precedes late readers. Old persisted exclusive reservations are preserved
+  conservatively rather than reinterpreted as readers. A held writer launch requires an exact
+  admitted exclusive owner/lease/generation match and a held reader an exact non-conflicting lease
+  match; stale callbacks have no effect. Ownership lasts through
   verified stop/cleanup and restart. A possible writer launch that stopped without a valid outcome
   (timeout, invalid output, cancel or lost reply) holds the checkout for inspection, suppresses
   automatic retry, and is released only by authenticated `argos checkout acknowledge` bound to the

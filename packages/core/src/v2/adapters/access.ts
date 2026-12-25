@@ -1,11 +1,13 @@
 /**
  * Shared-checkout worker access decisions for Argos v2 parallel execution.
  *
- * A Git worktree or a role name never enforces read-only access. Concurrent branches on the same
- * checkout therefore require an executor that explicitly enforces read-only access; a trusted
- * read-only intent from an executor that does not enforce it may only run serialized (one active
- * worker at a time). `isolated-worktree` requires a verified per-branch checkout, which this
- * release does not provision, so shared writable branch work is refused before any launch.
+ * A Git worktree or a role name never enforces read-only access. `enforcesReadOnly` remains an
+ * honest adapter capability flag, not a scheduling guarantee: declared reader intent (omitted or
+ * explicit `read-only`) is scheduled as a reader that may overlap other declared readers under
+ * both ordinary operator grants, while never overlapping an exclusive writer or inspection hold.
+ * A writer holds the checkout exclusively. `isolated-worktree` requires a verified per-branch
+ * checkout, which this release does not provision, so shared writable branch work is refused
+ * before any launch.
  */
 
 import type { V2ErrorCode } from "../errors.js";
@@ -14,7 +16,7 @@ import type { WorkerAdapterCapabilities } from "./port.js";
 
 export type SharedWorkerAccessMode =
   | "enforced-read-only"
-  | "serialized-read-only"
+  | "declared-read-only"
   | "exclusive-writer"
   | "isolated-worktree";
 
@@ -75,19 +77,14 @@ export function decideSharedWorkerAccess(
       return {
         ok: true,
         mode: "enforced-read-only",
-        maxConcurrentWorkers: input.branchConcurrent ? limit : limit,
+        maxConcurrentWorkers: limit,
       };
     }
-    if (input.branchConcurrent) {
-      return {
-        ok: true,
-        mode: "serialized-read-only",
-        maxConcurrentWorkers: 1,
-      };
-    }
+    // Trusted declared readers overlap subject to run/home limits and queue ordering even when
+    // the adapter cannot enforce read-only; no enforcement claim is made.
     return {
       ok: true,
-      mode: "serialized-read-only",
+      mode: "declared-read-only",
       maxConcurrentWorkers: limit,
     };
   }
@@ -127,18 +124,11 @@ export function decideSharedWorkerAccess(
         "worker adapter does not enforce per-branch worktree isolation",
       );
     }
-    if (input.capabilities !== undefined && input.branchConcurrent && input.verifiedCheckout) {
-      return {
-        ok: true,
-        mode: "isolated-worktree",
-        maxConcurrentWorkers: limit,
-      };
-    }
     // Sequential legacy execution keeps its prior trusted-worker behavior; no branch is sharing
     // the checkout concurrently. Attempt adapters without the access mode were refused above.
     return {
       ok: true,
-      mode: input.verifiedCheckout ? "isolated-worktree" : "serialized-read-only",
+      mode: "isolated-worktree",
       maxConcurrentWorkers: limit,
     };
   }
@@ -221,6 +211,8 @@ export function resolveWorkerAccess(input: ResolveWorkerAccessInput): ResolveWor
     workerWriteMode: policyDecision.workerWriteMode,
     mode: access.mode,
     maxConcurrentWorkers: access.maxConcurrentWorkers,
-    exclusiveCheckout: access.mode !== "enforced-read-only",
+    // Declared read-only intent is a reader regardless of the honest capability flag; only
+    // write modes hold the checkout exclusively.
+    exclusiveCheckout: policyDecision.workerWriteMode !== "read-only",
   };
 }

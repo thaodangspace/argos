@@ -93,8 +93,11 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   route binding is part of that identity (non-null attempt and lease route digests must equal each
   other and the verified current adapter route before dispatch, while a pre-binding `null` asserts
   nothing and is bound on both records during the crossing; any non-null mismatch fails closed
-  before external I/O). Waiting consumes no slot/attempt; readers overlap only when the adapter
-  enforces read-only (otherwise serialize); queued writers precede late readers across aliases and
+  before external I/O). Waiting consumes no slot/attempt; declared-intent readers (omitted or
+  explicit `read-only`) may overlap under either ordinary `workers.write` grant even on an adapter
+  that does not enforce read-only, but never overlap an exclusive writer or inspection hold; old
+  persisted exclusive reader reservations remain exclusive conservatively; queued writers precede
+  late readers across aliases and
   restart. Ownership is held through verified stop/cleanup and restart; a result frame, cancel
   reply, missing listing or timeout alone never proves stop. A possible writer launch that stopped
   without a valid outcome holds the checkout for inspection, suppresses automatic retry, and

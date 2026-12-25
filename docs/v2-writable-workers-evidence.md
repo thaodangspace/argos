@@ -112,3 +112,51 @@ Test names below are exact `it(...)`/describe names in the current tree. `test/v
 - Remaining gates are release authorization, a separately approved operator-only pilot preceded by
   the opt-in Claude Code disposable-checkout smoke with normal permissions, and `/impl` (deferred,
   not part of this plan).
+
+## Review fix R3 declared-intent reader evidence (2026-12-25)
+
+**Status:** PASS on the R3 candidate based on `7c62f73`, `39a4e0d`, `1e68953` plus uncommitted
+working-tree changes (no commit/stage/stash/push/branch/tag/release/publication/rollout). Omitted and
+explicit `read-only` trusted `hc` calls are now scheduled as declared-intent readers that may
+overlap under both ordinary `workers.write` grants even with `enforcesReadOnly: false`; writers
+remain exclusive, readers never overlap an exclusive writer or inspection hold, and old persisted
+exclusive reader records stay conservative. Both enforcement flags remain false and
+`isolated-worktree` remains refused. R1 unknown-launch handling and R2 alias/rootId guards remain.
+Directly affected docs and the four identical README copies were updated (README SHA-256
+`b25c3f7adfdfe0e98ce15f3a7e1c78dfa0e25785c833d46a426a621b1b4d40d0`). The only additional code file
+required by real `hc` concurrency was `packages/core/src/v2/daemon/owner.ts`, which now uses the
+`HcClient` default 5 s timeout instead of a 1 s override after the first real `hc` R3 run suspended
+`launch_uncertain` when two concurrent readers each exceeded 1 s during serialized `terminal.run`.
+
+**W06 tests (`packages/core/test/v2/checkout-queue.test.ts`, actual `hc` adapter with real
+capability flags over a deterministic in-process port, barriers and independent launch/stop ledger):**
+“R3 W06 overlaps actual hc declared readers, then runs queued writer before late reader under
+shared-checkout grant”, “R3 W06 executes an actual hc declared reader batch, queued writer and late
+reader in branch order”, “R3 W06 overlaps actual hc declared readers under the read-only grant and
+denies shared writers before launch”, “R3 W06 never overlaps actual hc readers with an inspection
+hold until acknowledgement”, “R3 preserves an old exclusive reader reservation conservatively
+across startup”. Related updated coverage: `packages/core/test/v2/parallel.test.ts` declared-reader
+overlap/exclusive-writer ordering tests; `packages/core/test/v2/writable-workers.test.ts` access
+matrix assertions; `packages/core/test/v2/checkout.test.ts` legacy exclusive reader fixtures.
+
+**Final gate results:** macOS 27.0.1 arm64 (`Darwin 27.0.0`), Node v26.12.1, npm 11.20.0, git
+2.54.0, `hc 0.1.23` at `/Users/dt/.local/bin/hc`: `npm run build` PASS; `npm test` PASS 30 files /
+307 tests 2.23 s; `npm run typecheck` PASS; `npm run version:check` OK (`0.1.6` lockstep);
+`npm audit --audit-level=high` `found 0 vulnerabilities`; `npm run test:package` PASS;
+`npm run test:e2e` PASS 23 files / 234 tests 574.66 s; `npm run test:v2:release` PASS 3 files / 6
+tests 46.95 s; `HC_BIN=/Users/dt/.local/bin/hc npm run test:v2:hc` PASS 1 file / 2 tests 64.69 s.
+Linux Orb `argos-v2` aarch64 (`7.2.12-orbstack-00394-gbecdd6130068`, Ubuntu 24.04.5), Node v26.12.1,
+npm 11.20.0, git 2.43.0, `hc 0.1.23` at `/home/dt/.local/bin/hc`: fresh disposable tree
+`/tmp/argos-v2-r3-20261225-FPojez` from tracked+non-ignored files excluding the untracked plan,
+`npm ci --no-audit --no-fund` 135 packages; build PASS; `npm test` PASS 30/307 2.40 s; typecheck
+PASS; version:check OK; audit 0; package PASS; full `test:e2e` PASS 23/234 195.80 s;
+`test:v2:release` PASS 3/6 15.05 s; `HC_BIN=/home/dt/.local/bin/hc npm run test:v2:hc` PASS 1/2
+42.82 s. Disposable Linux tree removed; VM `/home/dt/argos` mtime unchanged
+`2026-12-24 08:41:57.901874318 +0700`. Detailed logs/commands and the first hc timeout failure/fix are
+recorded in `docs/v2-release-evidence.md`.
+
+**Limitations:** host Node v26.12.1 only (Node 22.19/22.24 floor matrix not re-run for R3); W06
+overlap proof uses the actual hc adapter over an in-process deterministic port because real `hc`
+core may serialize terminal creation internally; the 5 s per-call default bounds slow-core waits
+and still suspends `launch_uncertain` if exceeded. No release, rollout, pilot, `/impl` or additional
+publication is authorized; this section was added after final code/test runs.
