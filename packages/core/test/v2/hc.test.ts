@@ -33,6 +33,7 @@ import {
   parseBoundedStructuredResult,
 } from "../../src/v2/adapters/result.js";
 import { WORKER_LABELS } from "../../src/v2/adapters/registry.js";
+import { HcKindError } from "../../src/hc/port.js";
 import { createFakeHcPort } from "./fakes/hc.js";
 
 const PROJECT = "/tmp/argos-v2-phase10-project";
@@ -397,6 +398,89 @@ describe("v2 Phase 10 hc adapter contract and identity", () => {
     const launched = await prepareAndLaunch(launchAdapter, request);
     expect(launched).toMatchObject({ status: "uncertain" });
     expect(base.launches).toHaveLength(0);
+  });
+
+  it("confirms only explicit hc pre-creation launch refusals without creating a terminal", async () => {
+    const request = frozenIdentity();
+    for (const kind of ["invalid_params", "not_found"] as const) {
+      const fake = createFakeHcPort({
+        templates: [{ name: "claude", description: "", command: "claude", error: null }],
+      });
+      const port = {
+        ...fake,
+        async runTerminal() {
+          throw new HcKindError(kind, "terminal.run");
+        },
+      };
+      const adapter = createHcWorkerAdapter({
+        port,
+        templates: [{ name: "claude", description: "", command: "claude", error: null }],
+      });
+      const launched = await prepareAndLaunch(adapter, request);
+      expect(launched, kind).toMatchObject({
+        status: "failed",
+        failure: { code: "operation_failed" },
+        confirmed: true,
+        retryable: true,
+      });
+      expect(fake.launches, kind).toHaveLength(0);
+      expect(fake.terminals(), kind).toHaveLength(0);
+      expect(await adapter.adopt(request), kind).toEqual({ status: "absent" });
+    }
+  });
+
+  it("enters uncertain adoption for unknown, missing or ambiguous hc launch errors after terminal creation", async () => {
+    const request = frozenIdentity();
+    const templates = [{ name: "claude", description: "", command: "claude", error: null }];
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly error: () => Error;
+    }> = [
+      {
+        label: "unfamiliar kind",
+        error: () =>
+          Object.assign(new Error("hc terminal.run failed"), {
+            name: "HcKindError",
+            kind: "brand_new_kind",
+            method: "terminal.run",
+          }),
+      },
+      {
+        label: "missing kind",
+        error: () =>
+          Object.assign(new Error("hc terminal.run failed"), {
+            name: "HcKindError",
+            method: "terminal.run",
+          }),
+      },
+      { label: "normalized unknown", error: () => new HcKindError("unknown", "terminal.run") },
+      ...(["blocked", "status_mismatch", "finished", "live", "spawn_failed", "conflict", "unreachable"] as const).map(
+        (kind) => ({
+          label: `ambiguous ${kind}`,
+          error: () => new HcKindError(kind, "terminal.run"),
+        }),
+      ),
+    ];
+    for (const testCase of cases) {
+      const fake = createFakeHcPort({ templates });
+      const port = {
+        ...fake,
+        async runTerminal(input: Parameters<typeof fake.runTerminal>[0]) {
+          await fake.runTerminal(input);
+          throw testCase.error();
+        },
+      };
+      const adapter = createHcWorkerAdapter({ port, templates });
+      const launched = await prepareAndLaunch(adapter, request);
+      expect(launched, testCase.label).toMatchObject({ status: "uncertain" });
+      expect(fake.launches, testCase.label).toHaveLength(1);
+      expect(fake.terminals(), testCase.label).toHaveLength(1);
+      const found = await adapter.adopt(request);
+      expect(found.status, testCase.label).toBe("found");
+      if (found.status === "found") {
+        expect(found.handle.address, testCase.label).toBe(fake.launches[0]?.address);
+      }
+    }
   });
 });
 

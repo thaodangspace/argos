@@ -27,6 +27,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { V2_PROPOSED_LIMITS } from "../../src/v2/limits.js";
 import { PINNED_COMPILER_VERSION, PINNED_SDK_VERSION } from "../../src/v2/evaluator/compiler.js";
 import { createArtifactEnvelope } from "../../src/v2/evaluator/artifact.js";
+import { createHcWorkerAdapter } from "../../src/v2/adapters/hc.js";
+import { encodeFramedStructuredResult } from "../../src/v2/adapters/result.js";
+import { HcKindError, type HcTemplate } from "../../src/hc/port.js";
+import { createFakeHcPort } from "./fakes/hc.js";
 import { V2Host, type V2Clock, type V2HostOptions } from "../../src/v2/durable/host.js";
 import type {
   V2EvaluateRequest,
@@ -66,6 +70,13 @@ const VERSIONS = {
   compiler: PINNED_COMPILER_VERSION,
   runtime: process.version,
 };
+const HC_TEMPLATE: HcTemplate = {
+  name: "claude",
+  description: "",
+  command: "claude",
+  error: null,
+};
+const HC_OK_RESULT = encodeFramedStructuredResult(JSON.stringify("ok"));
 
 const tempDirs: string[] = [];
 const openHosts = new Set<V2Host>();
@@ -1290,4 +1301,200 @@ describe("Phase 5 checkout recovery", () => {
     }
   });
 
+  it("adopts a unique hc terminal after an unfamiliar or unknown writer launch error without a second launch", async () => {
+    for (const errorFactory of [
+      () =>
+        Object.assign(new Error("hc terminal.run failed"), {
+          name: "HcKindError",
+          kind: "brand_new_kind",
+          method: "terminal.run",
+        }),
+      () =>
+        Object.assign(new Error("hc terminal.run failed"), {
+          name: "HcKindError",
+          method: "terminal.run",
+        }),
+    ]) {
+      const fixture = makeFixture("shared-checkout", { maxAttemptsPerCall: 2 });
+      const resolver = resolverFor(new Map());
+      const fake = createFakeHcPort({ templates: [HC_TEMPLATE], successText: HC_OK_RESULT });
+      const port = {
+        ...fake,
+        async runTerminal(input: Parameters<typeof fake.runTerminal>[0]) {
+          await fake.runTerminal(input);
+          throw errorFactory();
+        },
+      };
+      const adapter = createHcWorkerAdapter({ port, templates: [HC_TEMPLATE] });
+      const host = await openFixtureHost(fixture, { adapter, resolver });
+      try {
+        const admitted = await host.admit(
+          admitRequest(fixture, "r1-hc-unknown-adopt", fixture.projectA, "shared-checkout"),
+        );
+        const state = await waitState(host, admitted.runId, (value) => value.status === "completed", "completed");
+        expect(state.result).toEqual({ value: "ok" });
+        expect(fake.launches).toHaveLength(1);
+        const history = await historyOf(host, admitted.runId);
+        expect(history.workerAttempts).toHaveLength(1);
+        expect(history.workerAttempts[0]).toMatchObject({
+          phase: "settled",
+          attempt: 1,
+          handle: { address: fake.launches[0]?.address },
+          launchProvenImpossible: false,
+          cleanup: "done",
+          stopVerified: true,
+          checkoutHeld: false,
+          durableOutcome: { status: "settled", value: "ok" },
+        });
+        expect(history.unresolvedWorkers).toHaveLength(0);
+        expect(history.reservations.activeWorkers).toBe(0);
+      } finally {
+        await closeFixtureHost(host);
+      }
+    }
+  });
+
+  it("retains an unknown-error writer as unresolved across restart when hc adoption is ambiguous or absent and blocks successors", async () => {
+    for (const mode of ["ambiguous", "absent"] as const) {
+      const fixture = makeFixture("shared-checkout");
+      const resolver = resolverFor(new Map());
+      const fake = createFakeHcPort({ templates: [HC_TEMPLATE], successText: HC_OK_RESULT });
+      const port = {
+        ...fake,
+        async runTerminal(input: Parameters<typeof fake.runTerminal>[0]) {
+          const terminal = await fake.runTerminal(input);
+          if (mode === "ambiguous") {
+            fake.seedTerminal({
+              name: "duplicate-worker",
+              labels: input.labels ?? {},
+              argv: [...input.argv],
+              cwd: input.cwd ?? fixture.projectA,
+              template: terminal.template,
+              state: "live",
+              completion: "running",
+            });
+          }
+          throw Object.assign(new Error("hc terminal.run failed"), {
+            name: "HcKindError",
+            kind: "unfamiliar_kind",
+            method: "terminal.run",
+          });
+        },
+        async listTerminals(listOptions?: Parameters<typeof fake.listTerminals>[0]) {
+          if (mode === "absent") return [];
+          return await fake.listTerminals(listOptions);
+        },
+      };
+      const adapter = createHcWorkerAdapter({ port, templates: [HC_TEMPLATE] });
+      const host = await openFixtureHost(fixture, { adapter, resolver });
+      let runId = "";
+      let successorRunId = "";
+      try {
+        const admitted = await host.admit(
+          admitRequest(fixture, `r1-hc-${mode}`, fixture.projectA, "shared-checkout"),
+        );
+        runId = admitted.runId;
+        const suspended = await waitState(host, admitted.runId, (value) => value.status === "suspended", "suspended");
+        expect(suspended.suspensionReason).toContain("launch_uncertain");
+        let history = await historyOf(host, admitted.runId);
+        expect(history.workerAttempts).toHaveLength(1);
+        expect(history.workerAttempts[0]).toMatchObject({
+          phase: "suspended",
+          cleanup: "unresolved",
+          checkoutHeld: true,
+          stopVerified: false,
+          inspectionHold: false,
+          launchProvenImpossible: false,
+          handle: null,
+        });
+        expect(history.unresolvedWorkers).toHaveLength(1);
+        expect(fake.launches).toHaveLength(1);
+
+        const successor = await host.admit(
+          admitRequest(fixture, `r1-hc-${mode}-successor`, fixture.projectA, "shared-checkout"),
+        );
+        successorRunId = successor.runId;
+        await waitFor(async () => (await historyOf(host, successor.runId)).entries.length === 1, "successor queued");
+        await sleep(30);
+        expect(fake.launches).toHaveLength(1);
+        expect((await historyOf(host, successor.runId)).entries[0]).toMatchObject({
+          status: "pending",
+          workerReserved: false,
+        });
+        await closeFixtureHost(host);
+
+        const reopened = await openFixtureHost(fixture, { adapter, resolver });
+        try {
+          await sleep(30);
+          expect(fake.launches).toHaveLength(1);
+          history = await historyOf(reopened, runId);
+          expect(history.workerAttempts[0]).toMatchObject({
+            phase: "suspended",
+            cleanup: "unresolved",
+            checkoutHeld: true,
+            launchProvenImpossible: false,
+          });
+          expect(history.unresolvedWorkers).toHaveLength(1);
+          expect((await historyOf(reopened, successorRunId)).entries[0]).toMatchObject({
+            status: "pending",
+            workerReserved: false,
+          });
+        } finally {
+          await closeFixtureHost(reopened);
+        }
+      } finally {
+        await closeFixtureHost(host).catch(() => undefined);
+        expect(runId.length).toBeGreaterThan(0);
+        expect(successorRunId.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("retries a writer after an explicit hc pre-creation refusal and marks only that launch impossible", async () => {
+    const fixture = makeFixture("shared-checkout", { maxAttemptsPerCall: 2 });
+    const resolver = resolverFor(new Map());
+    const fake = createFakeHcPort({ templates: [HC_TEMPLATE], successText: HC_OK_RESULT });
+    let launchCalls = 0;
+    const port = {
+      ...fake,
+      async runTerminal(input: Parameters<typeof fake.runTerminal>[0]) {
+        launchCalls += 1;
+        if (launchCalls === 1) throw new HcKindError("invalid_params", "terminal.run");
+        return await fake.runTerminal(input);
+      },
+    };
+    const adapter = createHcWorkerAdapter({ port, templates: [HC_TEMPLATE] });
+    const host = await openFixtureHost(fixture, { adapter, resolver });
+    try {
+      const admitted = await host.admit(
+        admitRequest(fixture, "r1-hc-precreate-refusal", fixture.projectA, "shared-checkout"),
+      );
+      const state = await waitState(host, admitted.runId, (value) => value.status === "completed", "completed");
+      expect(state.result).toEqual({ value: "ok" });
+      expect(launchCalls).toBe(2);
+      expect(fake.launches).toHaveLength(1);
+      const history = await historyOf(host, admitted.runId);
+      expect(history.entries[0]).toMatchObject({ status: "settled", attempt: 2 });
+      expect(history.workerAttempts).toHaveLength(2);
+      const firstAttempt = history.workerAttempts.find((attempt) => attempt.attempt === 1);
+      expect(firstAttempt).toMatchObject({
+        launchProvenImpossible: true,
+        inspectionHold: false,
+        cleanup: "done",
+        checkoutHeld: false,
+      });
+      const secondAttempt = history.workerAttempts.find((attempt) => attempt.attempt === 2);
+      expect(secondAttempt).toMatchObject({
+        cleanup: "done",
+        checkoutHeld: false,
+        stopVerified: true,
+        launchProvenImpossible: false,
+      });
+      expect(history.workerAttempts.some((attempt) => attempt.inspectionHold === true)).toBe(false);
+      expect(history.reservations.activeWorkers).toBe(0);
+      expect(history.unresolvedWorkers).toHaveLength(0);
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
 });

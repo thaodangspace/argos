@@ -116,7 +116,7 @@ interface HcErrorShape {
 }
 
 function hcKindErrorOf(error: unknown): HcErrorShape | undefined {
-  if (error instanceof HcKindError) return { kind: error.kind, method: error.method };
+  if (error instanceof HcKindError) return { kind: normalizeHcKind(error.kind), method: error.method };
   if (errorName(error) !== "HcKindError") return undefined;
   const record = error as { kind?: unknown; method?: unknown };
   const kind = normalizeHcKind(record.kind);
@@ -575,51 +575,57 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
         }
         const kind = hcKindErrorOf(error);
         if (kind !== undefined) {
-          if (kind.kind === "name_taken") {
-            const adopted = await adapter.adopt(request);
-            if (adopted.status === "found") return { status: "launched", handle: adopted.handle };
-            return {
-              status: "uncertain",
-              reason: "hc terminal name is taken and no unique verified label match exists",
-            };
+          switch (kind.kind) {
+            case "name_taken": {
+              const adopted = await adapter.adopt(request);
+              if (adopted.status === "found") return { status: "launched", handle: adopted.handle };
+              return {
+                status: "uncertain",
+                reason: "hc terminal name is taken and no unique verified label match exists",
+              };
+            }
+            case "hc_missing":
+            case "incompatible":
+            case "unsupported_generation":
+            case "needs_update":
+            case "unavailable":
+              return {
+                status: "failed",
+                failure: {
+                  code: "version_incompatible",
+                  message: "hc core is unavailable or incompatible",
+                },
+                confirmed: true,
+                retryable: false,
+              };
+            case "machine_unknown":
+              return {
+                status: "uncertain",
+                reason: "hc machine is unknown; launch outcome cannot be verified",
+              };
+            case "invalid_params":
+              return {
+                status: "failed",
+                failure: { code: "operation_failed", message: "hc worker launch parameters were refused" },
+                confirmed: true,
+                retryable: true,
+              };
+            case "not_found":
+              return {
+                status: "failed",
+                failure: { code: "operation_failed", message: "hc worker target or terminal was not found" },
+                confirmed: true,
+                retryable: true,
+              };
+            default:
+              // Missing/unfamiliar kinds normalize to `unknown`, and the remaining kinds can be
+              // reported after a terminal exists. Never record such a launch as impossible; the
+              // driver must verify adoption by labels or suspend as `launch_uncertain`.
+              return {
+                status: "uncertain",
+                reason: "hc launch outcome is uncertain after an unrecognized or ambiguous error",
+              };
           }
-          if (
-            kind.kind === "hc_missing" ||
-            kind.kind === "incompatible" ||
-            kind.kind === "unsupported_generation" ||
-            kind.kind === "needs_update" ||
-            kind.kind === "unavailable"
-          ) {
-            return {
-              status: "failed",
-              failure: {
-                code: "version_incompatible",
-                message: "hc core is unavailable or incompatible",
-              },
-              confirmed: true,
-              retryable: false,
-            };
-          }
-          if (kind.kind === "machine_unknown") {
-            return {
-              status: "uncertain",
-              reason: "hc machine is unknown; launch outcome cannot be verified",
-            };
-          }
-          if (kind.kind === "not_found") {
-            return {
-              status: "failed",
-              failure: { code: "operation_failed", message: "hc worker target or terminal was not found" },
-              confirmed: true,
-              retryable: true,
-            };
-          }
-          return {
-            status: "failed",
-            failure: { code: "operation_failed", message: "hc worker launch was refused" },
-            confirmed: true,
-            retryable: true,
-          };
         }
         return { status: "uncertain", reason: "hc launch did not complete safely" };
       }
