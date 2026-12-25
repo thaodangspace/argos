@@ -132,6 +132,7 @@ import {
   checkoutIdentityError,
   checkoutMatchesProjectRoot,
   checkoutPublicRef,
+  checkoutScopesConflict,
   legacyAttemptPossiblyLive,
   mapLegacyCheckoutOwner,
   requestCheckoutIdentity,
@@ -446,6 +447,16 @@ function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean
 /** SDK operations supported by the Phase 13 workflow evaluator. */
 const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "parallel", "gate", "sleep"] as const;
 
+function checkoutLeaseScope(lease: Pick<V2CheckoutLease, "checkoutKey" | "checkoutRootId">): {
+  readonly checkoutKey: string;
+  readonly checkoutRootId?: string;
+} {
+  return {
+    checkoutKey: lease.checkoutKey,
+    ...(lease.checkoutRootId === undefined ? {} : { checkoutRootId: lease.checkoutRootId }),
+  };
+}
+
 function checkoutBlockerFromLease(
   lease: V2CheckoutLease,
   homeIdentity: string,
@@ -455,7 +466,7 @@ function checkoutBlockerFromLease(
     attemptId: lease.launchId,
     attemptNumber: lease.attempt,
     generation: lease.generation,
-    checkout: checkoutPublicRef(homeIdentity, lease.checkoutKey),
+    checkout: checkoutPublicRef(homeIdentity, lease.checkoutKey, lease.checkoutRootId),
   };
 }
 
@@ -477,7 +488,6 @@ function buildRunCheckoutDiagnostic(
   const queue = Array.isArray(capacity?.queue) ? capacity.queue : [];
   const leases = capacity?.checkoutLeases ?? {};
   const exclusive = capacity?.exclusiveCheckouts ?? {};
-  const workers = capacity?.checkoutWorkers ?? {};
   const requests: RunCheckoutRequestDiagnostic[] = [];
 
   for (const attempt of history.workerAttempts) {
@@ -496,7 +506,7 @@ function buildRunCheckoutDiagnostic(
       state: "held",
       reason: "inspection_hold",
       exclusive: attempt.exclusiveCheckout,
-      checkout: checkoutPublicRef(homeIdentity, key),
+      checkout: checkoutPublicRef(homeIdentity, key, attempt.checkout?.rootId),
       attemptId: attempt.launchId,
       ...(generation === undefined || generation < 1 ? {} : { generation }),
       blockingRunId: runId,
@@ -519,36 +529,74 @@ function buildRunCheckoutDiagnostic(
     );
     if (queued === undefined) continue;
     const key = queued.checkoutKey;
-    const checkout = checkoutPublicRef(homeIdentity, key);
+    const scope = {
+      checkoutKey: key,
+      ...(queued.checkoutRootId === undefined ? {} : { checkoutRootId: queued.checkoutRootId }),
+    };
+    const checkout = checkoutPublicRef(homeIdentity, key, queued.checkoutRootId);
+    const queueScope = (candidate: (typeof queue)[number]) => ({
+      checkoutKey: candidate.checkoutKey,
+      ...(candidate.checkoutRootId === undefined
+        ? {}
+        : { checkoutRootId: candidate.checkoutRootId }),
+    });
+    const conflictingLeases = Object.values(leases).filter((lease) =>
+      checkoutScopesConflict(checkoutLeaseScope(lease), scope),
+    );
     const earlierAny = queue.some(
-      (candidate) => candidate.checkoutKey === key && candidate.ticket < queued.ticket,
+      (candidate) =>
+        candidate.ticket < queued.ticket &&
+        checkoutScopesConflict(queueScope(candidate), scope),
     );
     const earlierExclusive = queue.some(
       (candidate) =>
-        candidate.checkoutKey === key &&
         candidate.ticket < queued.ticket &&
-        candidate.exclusive,
+        candidate.exclusive &&
+        checkoutScopesConflict(queueScope(candidate), scope),
     );
-    const holderLaunch = exclusive[key];
-    const activeReaders = workers[key] ?? 0;
+    const holderLease = conflictingLeases.find((lease) => lease.exclusive);
+    let holderLaunch = holderLease?.launchId;
+    if (holderLaunch === undefined) {
+      for (const [exclusiveKey, exclusiveLaunch] of Object.entries(exclusive)) {
+        if (exclusiveLaunch === undefined) continue;
+        const mapped = leases[exclusiveLaunch];
+        if (mapped !== undefined) {
+          if (checkoutScopesConflict(checkoutLeaseScope(mapped), scope)) {
+            holderLaunch = exclusiveLaunch;
+            break;
+          }
+        } else if (exclusiveKey === key) {
+          holderLaunch = exclusiveLaunch;
+          break;
+        }
+      }
+    }
+    const activeReaders = conflictingLeases.length;
     let reason: "queue" | "capacity";
     let blocker: RunCheckoutBlockerDiagnostic | undefined;
     if (queued.exclusive) {
       if (earlierAny || activeReaders > 0 || holderLaunch !== undefined) {
         reason = "queue";
-        if (holderLaunch !== undefined) {
-          const holderLease = leases[holderLaunch];
-          if (holderLease !== undefined) blocker = checkoutBlockerFromLease(holderLease, homeIdentity);
+        if (holderLease !== undefined) {
+          blocker = checkoutBlockerFromLease(holderLease, homeIdentity);
+        }
+        if (blocker === undefined && holderLaunch !== undefined) {
+          const mapped = leases[holderLaunch];
+          if (mapped !== undefined) blocker = checkoutBlockerFromLease(mapped, homeIdentity);
         }
         if (blocker === undefined && earlierAny) {
           const earlier = queue
-            .filter((candidate) => candidate.checkoutKey === key && candidate.ticket < queued.ticket)
+            .filter(
+              (candidate) =>
+                candidate.ticket < queued.ticket &&
+                checkoutScopesConflict(queueScope(candidate), scope),
+            )
             .sort((left, right) => left.ticket - right.ticket)[0];
           if (earlier !== undefined) blocker = { runId: earlier.runId, checkout };
         }
         if (blocker === undefined && activeReaders > 0) {
-          const active = Object.values(leases)
-            .filter((lease) => lease.checkoutKey === key)
+          const active = conflictingLeases
+            .slice()
             .sort(
               (left, right) =>
                 left.generation - right.generation || left.launchId.localeCompare(right.launchId),
@@ -560,17 +608,20 @@ function buildRunCheckoutDiagnostic(
       }
     } else if (earlierExclusive || holderLaunch !== undefined) {
       reason = "queue";
-      if (holderLaunch !== undefined) {
-        const holderLease = leases[holderLaunch];
-        if (holderLease !== undefined) blocker = checkoutBlockerFromLease(holderLease, homeIdentity);
+      if (holderLease !== undefined) {
+        blocker = checkoutBlockerFromLease(holderLease, homeIdentity);
+      }
+      if (blocker === undefined && holderLaunch !== undefined) {
+        const mapped = leases[holderLaunch];
+        if (mapped !== undefined) blocker = checkoutBlockerFromLease(mapped, homeIdentity);
       }
       if (blocker === undefined && earlierExclusive) {
         const earlier = queue
           .filter(
             (candidate) =>
-              candidate.checkoutKey === key &&
               candidate.ticket < queued.ticket &&
-              candidate.exclusive,
+              candidate.exclusive &&
+              checkoutScopesConflict(queueScope(candidate), scope),
           )
           .sort((left, right) => left.ticket - right.ticket)[0];
         if (earlier !== undefined) blocker = { runId: earlier.runId, checkout };
@@ -747,7 +798,8 @@ export class V2Host {
         notifyWorkChanged: () => {
           hostRef?.notifyWorkChanged();
         },
-        checkoutRef: (checkoutKey) => checkoutPublicRef(home.identity, checkoutKey),
+        checkoutRef: (checkoutKey, checkoutRootId) =>
+          checkoutPublicRef(home.identity, checkoutKey, checkoutRootId),
       };
       const operationTask = createWorkflowOperationTaskDefinition(services);
       workflowRootTask = createWorkflowRootTaskDefinition(services, operationTask);
@@ -920,38 +972,68 @@ export class V2Host {
         const checkoutLeases: Record<string, V2CheckoutLease> = {};
         const queueHistories = new Map<string, ReconcileQueueHistory>();
         const barrierLaunches = new Set<string>();
-        const addOwner = (key: string, launchId: string, exclusive: boolean): void => {
+        const ownerScopes = new Map<string, { readonly checkoutKey: string; readonly checkoutRootId?: string; readonly exclusive: boolean }>();
+        const addOwner = (
+          key: string,
+          rootId: string | undefined,
+          launchId: string,
+          exclusive: boolean,
+        ): void => {
           if (Object.prototype.hasOwnProperty.call(checkoutOwners, launchId)) {
             throw new ArgosV2Error(
               "invalid_run_state",
               "home capacity rebuild found a duplicate checkout owner",
             );
           }
-          const workers = checkoutWorkers[key] ?? 0;
-          const holder = exclusiveCheckouts[key];
-          if (holder !== undefined) {
+          const scope = {
+            checkoutKey: key,
+            ...(rootId === undefined ? {} : { checkoutRootId: rootId }),
+          };
+          for (const existing of ownerScopes.values()) {
+            if (
+              checkoutScopesConflict(
+                {
+                  checkoutKey: existing.checkoutKey,
+                  ...(existing.checkoutRootId === undefined
+                    ? {}
+                    : { checkoutRootId: existing.checkoutRootId }),
+                },
+                scope,
+              )
+            ) {
+              if (existing.exclusive || exclusive) {
+                throw new ArgosV2Error(
+                  "invalid_run_state",
+                  existing.exclusive
+                    ? "home capacity rebuild found conflicting exclusive checkout holders"
+                    : "home capacity rebuild found an exclusive checkout holder with active readers",
+                );
+              }
+            }
+          }
+          if (exclusive && exclusiveCheckouts[key] !== undefined) {
             throw new ArgosV2Error(
               "invalid_run_state",
               "home capacity rebuild found conflicting exclusive checkout holders",
             );
           }
-          if (exclusive) {
-            if (workers > 0) {
-              throw new ArgosV2Error(
-                "invalid_run_state",
-                "home capacity rebuild found an exclusive checkout holder with active readers",
-              );
-            }
-            exclusiveCheckouts[key] = launchId;
-          }
+          const workers = checkoutWorkers[key] ?? 0;
+          if (exclusive) exclusiveCheckouts[key] = launchId;
           checkoutWorkers[key] = workers + 1;
           checkoutOwners[launchId] = key;
+          ownerScopes.set(launchId, { ...scope, exclusive });
         };
-        const addLeaseOwner = (key: string, history: V2HistoryDocumentValue, attempt: import("./documents.js").V2WorkerAttemptState): void => {
-          addOwner(key, attempt.launchId, attempt.exclusiveCheckout);
+        const addLeaseOwner = (
+          key: string,
+          rootId: string | undefined,
+          history: V2HistoryDocumentValue,
+          attempt: import("./documents.js").V2WorkerAttemptState,
+        ): void => {
+          addOwner(key, rootId, attempt.launchId, attempt.exclusiveCheckout);
           const mode = isAgentWriteMode(attempt.workerWriteMode) ? attempt.workerWriteMode : "read-only";
           checkoutLeases[attempt.launchId] = {
             checkoutKey: key,
+            ...(rootId === undefined ? {} : { checkoutRootId: rootId }),
             runId: history.runId,
             operationKey: attempt.operationKey,
             branchPath: attempt.branchPath,
@@ -992,7 +1074,11 @@ export class V2Host {
             runRaw.checkout === undefined
               ? undefined
               : requireCheckoutIdentity(runRaw.checkout, "run checkout identity");
-          queueHistories.set(runId, { history, checkoutKey: runCheckout?.key ?? runRaw.projectRoot });
+          queueHistories.set(runId, {
+            history,
+            checkoutKey: runCheckout?.key ?? runRaw.projectRoot,
+            ...(runCheckout === undefined ? {} : { checkoutRootId: runCheckout.rootId }),
+          });
           active += history.reservations.activeWorkers;
           for (const attempt of history.workerAttempts) {
             if (
@@ -1007,7 +1093,7 @@ export class V2Host {
             }
             if (attempt.checkout !== undefined) {
               if (!attempt.checkoutHeld) continue;
-              addLeaseOwner(attempt.checkout.key, history, attempt);
+              addLeaseOwner(attempt.checkout.key, attempt.checkout.rootId, history, attempt);
               continue;
             }
             if (!legacyAttemptPossiblyLive(attempt)) continue;
@@ -1017,10 +1103,10 @@ export class V2Host {
             }
             const mapping = mapLegacyCheckoutOwner(attempt, this.#checkoutResolver);
             if (mapping.kind === "verified") {
-              addLeaseOwner(mapping.key, history, attempt);
+              addLeaseOwner(mapping.key, mapping.rootId, history, attempt);
             } else {
               barrierLaunches.add(attempt.launchId);
-              addLeaseOwner(mapping.fallbackKey, history, attempt);
+              addLeaseOwner(mapping.fallbackKey, mapping.rootId, history, attempt);
             }
           }
         }
@@ -2633,7 +2719,6 @@ export class V2Host {
     identity: WorkerAttemptIdentity | null,
     port: WorkerAdapterPort,
     checkoutIdentity: CheckoutIdentitySnapshot,
-    checkoutKey: string,
     limits: V2PolicyLimits,
   ): Promise<
     | { readonly kind: "admitted"; readonly already: boolean }
@@ -2719,7 +2804,8 @@ export class V2Host {
         ordinal: draftEntry.ordinal,
         attempt: draftEntry.attempt,
         launchId: launchRequest.launchId,
-        checkoutKey,
+        checkoutKey: checkoutIdentity.key,
+        checkoutRootId: checkoutIdentity.rootId,
         mode: launchRequest.workerWriteMode,
         exclusive: launchRequest.exclusiveCheckout === true,
         maxActive: limits.maxConcurrentWorkersPerRun,
@@ -2752,7 +2838,11 @@ export class V2Host {
             runId,
             emptyEventsDocSeed(runId),
           )) as unknown as EventsDocumentValue;
-          const checkoutRef = checkoutPublicRef(this.#home.identity, queueEntry.checkoutKey);
+          const checkoutRef = checkoutPublicRef(
+            this.#home.identity,
+            queueEntry.checkoutKey,
+            queueEntry.checkoutRootId,
+          );
           const diagnostic = buildRunCheckoutDiagnostic(
             this.#home.identity,
             runId,
@@ -2915,7 +3005,6 @@ export class V2Host {
           limits,
         };
       }
-      const checkoutKey = frozenRunCheckout?.key ?? params.run.projectRoot;
       const admissionIdentity =
         existingLease === undefined && identity !== null
           ? freezeWorkerAttemptIdentity(launchRequest, {
@@ -2929,7 +3018,6 @@ export class V2Host {
         admissionIdentity,
         port,
         checkoutIdentity,
-        checkoutKey,
         limits,
       );
       if (outcome.kind === "admitted") {
@@ -3581,7 +3669,8 @@ export class V2Host {
         }
         const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
         markRunCancelled(historyDraft, runDraft, eventsDraft, now, limits, {
-          checkoutRef: (checkoutKey) => checkoutPublicRef(this.#home.identity, checkoutKey),
+          checkoutRef: (checkoutKey, checkoutRootId) =>
+            checkoutPublicRef(this.#home.identity, checkoutKey, checkoutRootId),
         });
         await releaseTerminalActiveWorkers(tx, historyDraft, now);
         const numeric = Number(runDraft.rootTaskId);
@@ -4165,7 +4254,7 @@ export class V2Host {
         if (
           !sameCheckoutIdentity(attemptCheckout, resolvedIdentity) ||
           attemptCheckout.key !== key ||
-          checkoutPublicRef(this.#home.identity, key) !== checkoutRef
+          checkoutPublicRef(this.#home.identity, key, resolvedIdentity.rootId) !== checkoutRef
         ) {
           conflict("the supplied checkout reference does not match the current held owner");
         }
@@ -4182,6 +4271,7 @@ export class V2Host {
           lease.branchPath !== heldAttempt.branchPath ||
           lease.ordinal !== heldAttempt.ordinal ||
           lease.checkoutKey !== key ||
+          lease.checkoutRootId !== resolvedIdentity.rootId ||
           lease.mode !== heldAttempt.workerWriteMode ||
           lease.exclusive !== heldAttempt.exclusiveCheckout ||
           capacity.checkoutOwners[checkedAttemptId] !== key ||

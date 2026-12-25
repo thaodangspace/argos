@@ -9,6 +9,12 @@
  * project-root key for readers. The resolver fails closed on missing tooling, dubious ownership,
  * malformed metadata, permission errors and ambiguous lookups, and never echoes paths in errors.
  *
+ * `rootId` is the exact (device, inode) pair of the verified worktree/project root captured as
+ * bigint decimal text (`dev:ino`, never a lossy JavaScript number). Path keys alone cannot detect
+ * bind-mounted aliases of one directory or an active worktree renamed while a worker retains its
+ * cwd, so coordination matches both the path key and the stable root filesystem identity: two
+ * scopes conflict when their keys are equal or their exact rootIds are equal.
+ *
  * Git is invoked only through the trusted host process boundary in `platform/helper.ts`, using a
  * fixed absolute executable, fixed argv, sanitized environment (no inherited Git overrides), no
  * shell, bounded time and bounded output.
@@ -119,7 +125,8 @@ function isBoundedAbsolutePath(value: unknown): value is string {
   );
 }
 
-function isFileIdentity(value: unknown): value is string {
+/** Validate exact bigint decimal `dev:ino` filesystem identity strings without numeric coercion. */
+export function isCheckoutFileIdentity(value: unknown): value is string {
   return typeof value === "string" && /^\d{1,32}:\d{1,32}$/u.test(value);
 }
 
@@ -153,13 +160,13 @@ export function checkoutIdentityError(
     return `${label} kind is invalid`;
   }
   if (!isBoundedAbsolutePath(value["key"])) return `${label} key is invalid`;
-  if (!isFileIdentity(value["projectId"])) return `${label} projectId is invalid`;
-  if (!isFileIdentity(value["rootId"])) return `${label} rootId is invalid`;
+  if (!isCheckoutFileIdentity(value["projectId"])) return `${label} projectId is invalid`;
+  if (!isCheckoutFileIdentity(value["rootId"])) return `${label} rootId is invalid`;
   const gitDir = value["gitDir"];
   const gitDirId = value["gitDirId"];
   if (kind === "git-worktree") {
     if (!isBoundedAbsolutePath(gitDir)) return `${label} gitDir is invalid`;
-    if (!isFileIdentity(gitDirId)) return `${label} gitDirId is invalid`;
+    if (!isCheckoutFileIdentity(gitDirId)) return `${label} gitDirId is invalid`;
     if (value["key"] === "/") return `${label} key is invalid`;
   } else {
     if (gitDir !== undefined || gitDirId !== undefined) {

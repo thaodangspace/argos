@@ -100,13 +100,22 @@ function makeDir(path: string): string {
   return path;
 }
 
-function gitIdentity(projectRoot: string, key: string): CheckoutIdentitySnapshot {
+function defaultRootIdFor(key: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < key.length; index += 1) {
+    hash ^= key.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `2:${String(hash >>> 0)}`;
+}
+
+function gitIdentity(projectRoot: string, key: string, rootId = defaultRootIdFor(key)): CheckoutIdentitySnapshot {
   return {
     version: CHECKOUT_IDENTITY_VERSION,
     kind: "git-worktree",
     key,
     projectId: `1:${String(projectRoot.length)}`,
-    rootId: "2:2",
+    rootId,
     gitDir: `${key}/.git`,
     gitDirId: "3:3",
   };
@@ -860,6 +869,220 @@ describe("Phase 4 durable checkout queue", () => {
     }
   });
 
+  it("R2 coordinates same-root filesystem aliases across restart with an independent launch ledger", async () => {
+    const fixture = makeFixture("shared-checkout", { maxWorkersPerHome: 2 });
+    const repoA = makeDir(join(fixture.base, "bind-alias-a"));
+    const repoB = makeDir(join(fixture.base, "bind-alias-b"));
+    const other = makeDir(join(fixture.base, "exact-root-other"));
+    const sharedRootId = "9007199254740993:18446744073709551615";
+    const distinctRootId = "9007199254740993:18446744073709551614";
+    const resolver: CheckoutResolver = (projectRoot) => {
+      if (projectRoot === repoA || projectRoot === repoB) {
+        return { ok: true, identity: gitIdentity(projectRoot, projectRoot, sharedRootId) };
+      }
+      if (projectRoot === other) {
+        return { ok: true, identity: gitIdentity(projectRoot, projectRoot, distinctRootId) };
+      }
+      return { ok: true, identity: gitIdentity(projectRoot, projectRoot) };
+    };
+    const ledger = createLedgerAdapter({ enforcesReadOnly: true });
+    const firstHost = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    let holder = {} as { readonly runId: string };
+    let queuedWriter = {} as { readonly runId: string };
+    let lateReader = {} as { readonly runId: string };
+    let otherWriter = {} as { readonly runId: string };
+    await (async () => {
+      holder = await firstHost.admit(
+        admitRequest(fixture, "r2-alias-writer-a", repoA, "shared-checkout"),
+      );
+      await waitFor(() => ledger.launches.length === 1, "alias writer A launch");
+      expect(ledger.launches[0]?.workerWriteMode).toBe("shared-checkout");
+      // Same exact rootId via a different canonical path (bind-mount style alias) must queue.
+      queuedWriter = await firstHost.admit(
+        admitRequest(fixture, "r2-alias-writer-b", repoB, "shared-checkout"),
+      );
+      await waitFor(
+        async () => (await firstHost.getHistory(queuedWriter.runId))?.entries.length === 1,
+        "alias writer B queued",
+      );
+      expectWaitingWithoutCapacity(await waitingHistory(firstHost, queuedWriter.runId));
+      lateReader = await firstHost.admit(
+        admitRequest(fixture, "r2-alias-late-reader", repoA, "read-only"),
+      );
+      await waitFor(
+        async () => (await firstHost.getHistory(lateReader.runId))?.entries.length === 1,
+        "alias late reader queued",
+      );
+      expectWaitingWithoutCapacity(await waitingHistory(firstHost, lateReader.runId));
+      expect(ledger.launches).toHaveLength(1);
+
+      // Root identities differing by one above Number.MAX_SAFE_INTEGER remain distinct, so a
+      // writer on an unrelated checkout overlaps the active alias owner.
+      otherWriter = await firstHost.admit(
+        admitRequest(fixture, "r2-exact-root-other", other, "shared-checkout"),
+      );
+      await waitFor(() => ledger.launches.length === 2, "exact-root other writer launch");
+      expect(ledger.activeCount()).toBe(2);
+      expect(new Set(ledger.launches.map((launch) => launch.projectRoot))).toEqual(
+        new Set([repoA, other]),
+      );
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      await waitFor(() => ledger.activeCount() === 1, "exact-root other writer stop");
+      expect((await waitTerminal(firstHost, otherWriter.runId)).status).toBe("completed");
+      expect(ledger.launches).toHaveLength(2);
+      await closeFixtureHost(firstHost);
+
+      const reopened = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+      try {
+        await waitFor(
+          async () => (await reopened.getRunState(holder.runId))?.status === "running",
+          "alias holder recovered after restart",
+        );
+        expectWaitingWithoutCapacity(await waitingHistory(reopened, queuedWriter.runId));
+        expectWaitingWithoutCapacity(await waitingHistory(reopened, lateReader.runId));
+        expect(ledger.launches).toHaveLength(2);
+        expect(ledger.activeCount()).toBe(1);
+
+        ledger.finish(ledger.launches[0]?.launchId as string);
+        await waitFor(() => ledger.launches.length === 3, "alias writer B after restart release");
+        expect(ledger.launches[2]?.runId).toBe(queuedWriter.runId);
+        expect(ledger.launches[2]?.workerWriteMode).toBe("shared-checkout");
+        await sleep(20);
+        expect(ledger.launches).toHaveLength(3);
+        ledger.finish(ledger.launches[2]?.launchId as string);
+        await waitFor(() => ledger.launches.length === 4, "alias late reader after writer B");
+        expect(ledger.launches[3]?.runId).toBe(lateReader.runId);
+        expect(ledger.launches[3]?.workerWriteMode).toBe("read-only");
+        ledger.finish(ledger.launches[3]?.launchId as string);
+        for (const run of [holder, queuedWriter, lateReader, otherWriter]) {
+          expect((await waitTerminal(reopened, run.runId)).status).toBe("completed");
+        }
+        expect(ledger.maxActive()).toBe(2);
+      } finally {
+        await closeFixtureHost(reopened);
+      }
+    })();
+  });
+
+  it("R2 keeps path conflicts when the same path resolves to a replaced root identity", async () => {
+    const fixture = makeFixture("shared-checkout", { maxWorkersPerHome: 2 });
+    const repo = makeDir(join(fixture.base, "replaced-repo"));
+    let rootId = "700:800";
+    const resolver: CheckoutResolver = (projectRoot) => ({
+      ok: true,
+      identity: gitIdentity(projectRoot, projectRoot, rootId),
+    });
+    const ledger = createLedgerAdapter({ enforcesReadOnly: true });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    try {
+      const first = await host.admit(
+        admitRequest(fixture, "r2-path-holder", repo, "shared-checkout"),
+      );
+      await waitFor(() => ledger.launches.length === 1, "path holder launch");
+      rootId = "900:1000";
+      const second = await host.admit(
+        admitRequest(fixture, "r2-path-replaced", repo, "shared-checkout"),
+      );
+      await waitFor(
+        async () => (await host.getHistory(second.runId))?.entries.length === 1,
+        "replaced-root writer queued",
+      );
+      expectWaitingWithoutCapacity(await waitingHistory(host, second.runId));
+      const reader = await host.admit(
+        admitRequest(fixture, "r2-path-late-reader", repo, "read-only"),
+      );
+      await waitFor(
+        async () => (await host.getHistory(reader.runId))?.entries.length === 1,
+        "replaced-root late reader queued",
+      );
+      expectWaitingWithoutCapacity(await waitingHistory(host, reader.runId));
+      await sleep(20);
+      expect(ledger.launches).toHaveLength(1);
+      ledger.finish(ledger.launches[0]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 2, "replaced-root writer launch");
+      expect(ledger.launches[1]?.runId).toBe(second.runId);
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 3, "replaced-root late reader launch");
+      expect(ledger.launches[2]?.runId).toBe(reader.runId);
+      ledger.finish(ledger.launches[2]?.launchId as string);
+      for (const run of [first, second, reader]) {
+        expect((await waitTerminal(host, run.runId)).status).toBe("completed");
+      }
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("R2 reconstructs old private capacity records from history before accepting alias work", async () => {
+    const fixture = makeFixture("shared-checkout", { maxWorkersPerHome: 2 });
+    const aliasA = makeDir(join(fixture.base, "reconstruct-a"));
+    const aliasB = makeDir(join(fixture.base, "reconstruct-b"));
+    const sharedRootId = "42:9007199254740993";
+    const resolver: CheckoutResolver = (projectRoot) =>
+      projectRoot === aliasA || projectRoot === aliasB
+        ? { ok: true, identity: gitIdentity(projectRoot, projectRoot, sharedRootId) }
+        : { ok: true, identity: gitIdentity(projectRoot, projectRoot) };
+    const ledger = createLedgerAdapter({ enforcesReadOnly: true });
+    const host = await openFixtureHost(fixture, { adapter: ledger.adapter, resolver });
+    const holder = await host.admit(
+      admitRequest(fixture, "r2-reconstruct-holder", aliasA, "shared-checkout"),
+    );
+    await waitFor(() => ledger.launches.length === 1, "reconstruct holder launch");
+    const successor = await host.admit(
+      admitRequest(fixture, "r2-reconstruct-successor", aliasB, "shared-checkout"),
+    );
+    await waitFor(
+      async () => (await host.getHistory(successor.runId))?.entries.length === 1,
+      "reconstruct successor queued",
+    );
+    expectWaitingWithoutCapacity(await waitingHistory(host, successor.runId));
+    await closeFixtureHost(host);
+
+    const storage = await legacyHistoryStorage(fixture, (doc) => {
+      if (doc.kind !== "argos.v2.capacity") return undefined;
+      doc.value["version"] = 2;
+      const queue = doc.value["queue"];
+      if (Array.isArray(queue)) {
+        for (const entry of queue) {
+          if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+            delete (entry as Record<string, unknown>)["checkoutRootId"];
+          }
+        }
+      }
+      const leases = doc.value["checkoutLeases"];
+      if (typeof leases === "object" && leases !== null && !Array.isArray(leases)) {
+        for (const entry of Object.values(leases as Record<string, unknown>)) {
+          if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+            delete (entry as Record<string, unknown>)["checkoutRootId"];
+          }
+        }
+      }
+      return doc.value;
+    });
+    const reopened = await openFixtureHost(fixture, {
+      adapter: ledger.adapter,
+      resolver,
+      storage,
+    });
+    try {
+      await waitFor(
+        async () => (await reopened.getRunState(holder.runId))?.status === "running",
+        "reconstructed holder running",
+      );
+      expectWaitingWithoutCapacity(await waitingHistory(reopened, successor.runId));
+      expect(ledger.launches).toHaveLength(1);
+      ledger.finish(ledger.launches[0]?.launchId as string);
+      await waitFor(() => ledger.launches.length === 2, "reconstructed alias successor launch");
+      expect(ledger.launches[1]?.runId).toBe(successor.runId);
+      expect(ledger.launches[1]?.workerWriteMode).toBe("shared-checkout");
+      ledger.finish(ledger.launches[1]?.launchId as string);
+      expect((await waitTerminal(reopened, holder.runId)).status).toBe("completed");
+      expect((await waitTerminal(reopened, successor.runId)).status).toBe("completed");
+    } finally {
+      await closeFixtureHost(reopened);
+    }
+  });
+
   it("preserves ticket order across restart so the queued writer precedes a late reader", async () => {
     const fixture = makeFixture("shared-checkout");
     const resolver = resolverFor(new Map());
@@ -1279,6 +1502,7 @@ describe("Phase 4 checkout lease fence", () => {
   function lease(overrides: Partial<V2CheckoutLease> = {}): V2CheckoutLease {
     return {
       checkoutKey: "/tmp/project",
+      checkoutRootId: "2:2",
       runId: "run",
       operationKey: "run::0",
       branchPath: "",
@@ -1330,6 +1554,11 @@ describe("Phase 4 checkout lease fence", () => {
         }),
       ),
     ).toBe(false);
+    expect(checkoutLeaseMatchesAttempt(lease(), attempt())).toBe(true);
+    expect(checkoutLeaseMatchesAttempt(lease({ checkoutRootId: "9:9" }), attempt())).toBe(false);
+    const legacyLease = lease();
+    delete legacyLease.checkoutRootId;
+    expect(checkoutLeaseMatchesAttempt(legacyLease, attempt())).toBe(false);
     expect(checkoutLeaseMatchesAttempt(lease({ branchPath: "0.1" }), attempt())).toBe(false);
     expect(checkoutLeaseMatchesAttempt(lease({ ordinal: 1 }), attempt())).toBe(false);
   });

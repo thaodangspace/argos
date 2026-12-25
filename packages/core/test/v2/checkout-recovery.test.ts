@@ -108,13 +108,22 @@ function makeDir(path: string): string {
   return path;
 }
 
-function gitIdentity(projectRoot: string, key: string): CheckoutIdentitySnapshot {
+function defaultRootIdFor(key: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < key.length; index += 1) {
+    hash ^= key.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `2:${String(hash >>> 0)}`;
+}
+
+function gitIdentity(projectRoot: string, key: string, rootId = defaultRootIdFor(key)): CheckoutIdentitySnapshot {
   return {
     version: CHECKOUT_IDENTITY_VERSION,
     kind: "git-worktree",
     key,
     projectId: `1:${String(projectRoot.length)}`,
-    rootId: "2:2",
+    rootId,
     gitDir: `${key}/.git`,
     gitDirId: "3:3",
   };

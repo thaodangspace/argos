@@ -247,7 +247,7 @@ export function buildRunDetail(
       inspectionHold: attempt.inspectionHold === true,
       stopVerified: attempt.stopVerified === true,
       ...(attempt.checkout !== undefined && homeIdentity !== undefined
-        ? { checkout: checkoutPublicRef(homeIdentity, attempt.checkout.key) }
+        ? { checkout: checkoutPublicRef(homeIdentity, attempt.checkout.key, attempt.checkout.rootId) }
         : {}),
       ...(attempt.checkoutAcknowledgement === undefined
         ? {}

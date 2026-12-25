@@ -121,6 +121,15 @@ async function expectReject(promise: Promise<unknown>, code: string): Promise<Ar
   return thrown;
 }
 
+function defaultRootIdFor(key: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < key.length; index += 1) {
+    hash ^= key.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `2:${String(hash >>> 0)}`;
+}
+
 function gitIdentity(
   projectRoot: string,
   key: string,
@@ -136,7 +145,7 @@ function gitIdentity(
     kind: "git-worktree",
     key,
     projectId: ids.projectId ?? `1:${projectRoot.length}`,
-    rootId: ids.rootId ?? "2:2",
+    rootId: ids.rootId ?? defaultRootIdFor(key),
     gitDir: ids.gitDir ?? `${key}/.git`,
     gitDirId: ids.gitDirId ?? "3:3",
   };
@@ -400,7 +409,11 @@ describe("checkout resolver and trusted process boundary", () => {
       { projectRoot: sub, workerWriteMode: "read-only" },
       okResolver(() => gitIdentity(sub, repo)),
     );
-    expect(verified).toEqual({ kind: "verified", key: repo });
+    expect(verified).toEqual({
+      kind: "verified",
+      key: repo,
+      rootId: defaultRootIdFor(repo),
+    });
 
     const failed = mapLegacyCheckoutOwner(
       { projectRoot: sub, workerWriteMode: "read-only" },
@@ -422,7 +435,11 @@ describe("checkout resolver and trusted process boundary", () => {
       { projectRoot: sub, workerWriteMode: "read-only" },
       okResolver((path) => nonGitIdentity(path)),
     );
-    expect(nonGitReader).toEqual({ kind: "verified", key: sub });
+    expect(nonGitReader).toEqual({
+      kind: "verified",
+      key: sub,
+      rootId: "4:4",
+    });
     const nonGitWriter = mapLegacyCheckoutOwner(
       { projectRoot: sub, workerWriteMode: "shared-checkout" },
       okResolver((path) => nonGitIdentity(path)),
@@ -440,9 +457,9 @@ describe("checkout resolver and trusted process boundary", () => {
 
     expect(RunDocumentFamily.definition.version).toBe(2);
     expect(HistoryDocumentFamily.definition.version).toBe(2);
-    expect(CapacityDoc.definition.version).toBe(2);
+    expect(CapacityDoc.definition.version).toBe(3);
     const capacitySeed = CapacityDoc.definition.initial() as unknown as Record<string, unknown>;
-    expect(capacitySeed["version"]).toBe(2);
+    expect(capacitySeed["version"]).toBe(3);
     expect(capacitySeed["writerBarrier"]).toBeNull();
   });
 });

@@ -17,6 +17,7 @@ import {
   checkoutIdentityError,
   checkoutMatchesProjectRoot,
   copyCheckoutIdentity,
+  isCheckoutFileIdentity,
   isCheckoutIdentitySnapshot,
   type CheckoutIdentitySnapshot,
   type CheckoutResolution,
@@ -35,9 +36,20 @@ export {
   type CheckoutResolver,
 };
 
-/** Opaque keyed checkout reference: deterministic within one private home without exposing a path. */
-export function checkoutPublicRef(homeIdentity: string, checkoutKey: string): string {
-  return sha256HexText(`argos.v2.checkout\u0000${homeIdentity}\u0000${checkoutKey}`);
+/**
+ * Opaque keyed checkout reference: deterministic within one private home without exposing a path
+ * or raw filesystem identity. The private path key and exact root filesystem identity are both
+ * bound, so an alias or a path/inode replacement yields a different reference and cannot satisfy
+ * an acknowledgement for the held owner.
+ */
+export function checkoutPublicRef(
+  homeIdentity: string,
+  checkoutKey: string,
+  checkoutRootId?: string,
+): string {
+  return sha256HexText(
+    `argos.v2.checkout\u0000${homeIdentity}\u0000${checkoutKey}\u0000${checkoutRootId ?? ""}`,
+  );
 }
 
 export interface CheckoutAcknowledgementRecord {
@@ -109,6 +121,44 @@ export function sameCheckoutIdentity(
   );
 }
 
+/** Canonical path key plus exact optional filesystem root identity for checkout conflicts. */
+export type CheckoutConflictScope = {
+  readonly checkoutKey: string;
+  readonly checkoutRootId?: string;
+};
+
+/**
+ * Whether two checkout scopes may address the same underlying directory or path. Equal path keys
+ * always conflict (including a replaced inode at the same path); distinct paths conflict only
+ * when both carry the same exact bigint root identity. A record missing a verified root identity
+ * is treated conservatively as conflicting with every scope because alias freedom cannot be proved.
+ */
+export function checkoutScopesConflict(
+  left: CheckoutConflictScope,
+  right: CheckoutConflictScope,
+): boolean {
+  if (left.checkoutKey === right.checkoutKey) return true;
+  if (left.checkoutRootId === undefined || right.checkoutRootId === undefined) return true;
+  return left.checkoutRootId === right.checkoutRootId;
+}
+
+/** Root filesystem identity of a durable attempt's verified snapshot, when present. */
+export function checkoutRootIdOfAttempt(attempt: {
+  readonly checkout?: CheckoutIdentitySnapshot;
+}): string | undefined {
+  if (attempt.checkout === undefined) return undefined;
+  const identity = requireCheckoutIdentity(attempt.checkout, "worker attempt checkout identity");
+  return identity.rootId;
+}
+
+export function checkoutRootIdForValidation(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isCheckoutFileIdentity(value)) {
+    throw new ArgosV2Error("invalid_run_state", `${label} is invalid`);
+  }
+  return value;
+}
+
 type CheckoutCarrier = { readonly checkout?: unknown };
 
 /**
@@ -139,8 +189,13 @@ export function legacyAttemptPossiblyLive(attempt: V2WorkerAttemptState): boolea
 }
 
 export type LegacyOwnerMapping =
-  | { readonly kind: "verified"; readonly key: string }
-  | { readonly kind: "unmappable"; readonly fallbackKey: string; readonly reason: string };
+  | { readonly kind: "verified"; readonly key: string; readonly rootId: string }
+  | {
+      readonly kind: "unmappable";
+      readonly fallbackKey: string;
+      readonly rootId?: string;
+      readonly reason: string;
+    };
 
 function canonicalDirectory(path: string): boolean {
   try {
@@ -183,10 +238,15 @@ export function mapLegacyCheckoutOwner(
     return {
       kind: "unmappable",
       fallbackKey,
+      rootId: resolution.identity.rootId,
       reason: "legacy non-Git writer cannot be mapped to a Git worktree",
     };
   }
-  return { kind: "verified", key: resolution.identity.key };
+  return {
+    kind: "verified",
+    key: resolution.identity.key,
+    rootId: resolution.identity.rootId,
+  };
 }
 
 export function checkoutKeyOfAttempt(

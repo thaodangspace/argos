@@ -187,7 +187,9 @@ export function markRunCancelled(
   events: EventsDocumentValue,
   at: number,
   limits: V2PolicyLimits,
-  options: { readonly checkoutRef?: (checkoutKey: string) => string } = {},
+  options: {
+    readonly checkoutRef?: (checkoutKey: string, checkoutRootId?: string) => string;
+  } = {},
 ): void {
   assertNotTerminal(history);
   history.status = "cancelled";
@@ -211,7 +213,7 @@ export function markRunCancelled(
         attemptId: attempt.launchId,
         mode: attempt.workerWriteMode,
         generation: attempt.generation,
-        checkout: options.checkoutRef(key),
+        checkout: options.checkoutRef(key, attempt.checkout?.rootId),
         reason: "inspection_hold",
       },
       at,

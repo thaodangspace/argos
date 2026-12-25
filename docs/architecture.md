@@ -146,15 +146,22 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    (omitted/`read-only` = reader; `shared-checkout` or `isolated-worktree` carried explicitly) and
    resolves it at every dispatch boundary against frozen + current operator grants and adapter
    capabilities. Shared writers require both grants `shared-checkout`, a verified canonical Git
-   worktree key (aliases/subdirectories collapse; distinct linked worktrees differ; non-Git writers
-   refuse), and an exclusive admitted owner lease/generation checked again at launch. Readers use
-   the same key and queue. Admission persists monotonic tickets before consuming worker slots or
+   worktree key plus exact `dev:ino` root filesystem identity (aliases/subdirectories collapse;
+   distinct linked worktrees differ; non-Git writers refuse; equal path or equal exact root identity
+   conflicts, so bind-mount aliases and an active worktree renamed while a worker holds cwd cannot
+   start a conflicting reader/writer), and an exclusive admitted owner lease/generation checked
+   again at launch. Readers use the same conflict scope and queue. Admission persists monotonic
+   tickets before consuming worker slots or
    attempts; reader batches overlap only when the adapter enforces read-only, otherwise serialize,
    and a queued writer precedes late readers. Ownership is held through verified stop and cleanup
    (including restart); a possible writer launch stopped without a valid outcome suppresses
    automatic retry and holds the checkout for inspection until authenticated operator
    `checkout acknowledge` bound to the exact current owner/generation/checkout ref and verified
-   termination releases only that hold. Lease/attempt route bindings are checked before dispatch:
+   termination releases only that hold; the opaque ref binds the private canonical key and exact
+   root identity, and acknowledgement re-resolves both so an alias, path or inode change never
+   releases it. On startup leases/queue are rebuilt from authoritative histories before accepting
+   work, with conservative legacy fallback for unprovable records. Lease/attempt route bindings are
+   checked before dispatch:
    non-null `attempt.routingDigest` and `lease.route` are frozen assertions that must equal each
    other and the verified current adapter route; `null` is the legitimate pre-binding state (absent
    assertion) and is bound on the attempt and lease during the launch crossing, while any

@@ -731,13 +731,15 @@ export type CapacityWriterBarrier = {
   readonly reason: string;
 };
 
-export const CAPACITY_DOC_VERSION = 2 as const;
+export const CAPACITY_DOC_VERSION = 3 as const;
 
 export type V2CheckoutQueueEntry = {
   /** Monotonic home queue ticket; smaller tickets are older. */
   ticket: number;
-  /** Canonical private checkout key (Git worktree top or legacy non-Git root). */
+  /** Canonical private checkout path key (Git worktree top or legacy non-Git root). */
   checkoutKey: string;
+  /** Exact private root filesystem identity `dev:ino`; absent only on legacy records. */
+  checkoutRootId?: string;
   /** Frozen resolved write mode requested by this logical operation. */
   mode: WorkerWriteMode;
   /** True when this request needs exclusive checkout access (writer or unsafe reader). */
@@ -763,6 +765,8 @@ export type V2CheckoutQueueEntry = {
 
 export type V2CheckoutLease = {
   checkoutKey: string;
+  /** Exact private root filesystem identity `dev:ino`; absent only on legacy/unmapped records. */
+  checkoutRootId?: string;
   runId: string;
   operationKey: string;
   branchPath: string;
@@ -803,7 +807,7 @@ export type CapacityDocumentValue = {
 
 export const CapacityDoc = defineDoc<CapacityDocumentValue>({
   kind: V2_CAPACITY_DOC_KIND,
-  version: 2,
+  version: 3,
   scope: "session",
   initial: () => ({
     version: CAPACITY_DOC_VERSION,

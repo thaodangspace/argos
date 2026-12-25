@@ -82,33 +82,42 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   missing identity fails closed for unverified legacy live attempts. Confirmed cleanup clears
   only that attempt's current unresolved record atomically while retaining the attempt history.
   Cancellation never claims remote rollback; operator cleanup of the named worker is explicit.
-- **Checkout ownership, holds and recovery (writable workers candidate).** One canonical Git
-  worktree key (aliases/subdirectories collapse; distinct linked worktrees differ; non-Git writer
-  refuses) coordinates cooperating workers through one durable home queue and exclusive owner
-  lease/generation per attempt, checked again at launch; the frozen route binding is part of that
-  identity (non-null attempt and lease route digests must equal each other and the verified current
-  adapter route before dispatch, while a pre-binding `null` asserts nothing and is bound on both
-  records during the crossing; any non-null mismatch fails closed before external I/O). Waiting
-  consumes no slot/attempt; readers
-  overlap only when the adapter enforces read-only (otherwise serialize); queued writers precede
-  late readers. Ownership is held through verified stop/cleanup and restart; a result frame,
-  cancel reply, missing listing or timeout alone never proves stop. A possible writer launch that
-  stopped without a valid outcome holds the checkout for inspection, suppresses automatic retry,
-  and remains discoverable after restart. Only an authenticated
+- **Checkout ownership, holds and recovery (writable workers candidate).** Coordination uses both
+  the canonical Git worktree path key (symlinks/subdirectories collapse; distinct linked worktrees
+  differ; non-Git writers refuse) and the exact root filesystem identity (`dev:ino`, captured as
+  bigint decimal text without Number coercion). Two requests conflict when their path keys are
+  equal or their exact root identities are equal, so bind-mounted aliases of one directory and an
+  active worktree renamed while a worker retains its cwd queue/serialize, while a same-path
+  directory replacement still conflicts by path. One durable home queue and exclusive owner
+  lease/generation per attempt coordinate cooperating workers, checked again at launch; the frozen
+  route binding is part of that identity (non-null attempt and lease route digests must equal each
+  other and the verified current adapter route before dispatch, while a pre-binding `null` asserts
+  nothing and is bound on both records during the crossing; any non-null mismatch fails closed
+  before external I/O). Waiting consumes no slot/attempt; readers overlap only when the adapter
+  enforces read-only (otherwise serialize); queued writers precede late readers across aliases and
+  restart. Ownership is held through verified stop/cleanup and restart; a result frame, cancel
+  reply, missing listing or timeout alone never proves stop. A possible writer launch that stopped
+  without a valid outcome holds the checkout for inspection, suppresses automatic retry, and
+  remains discoverable after restart. Only an authenticated
   `argos checkout acknowledge --run <id> --attempt <id> --generation <n> --checkout <opaque-id>`
   bound to the exact current held owner, generation, checkout reference and durable verified
   termination releases that hold; it leaves the attempt failed and is not a retry. Wrong, stale,
   duplicate, mismatched, live or unverified-stop requests fail `request_conflict` (validation exit
-  2) without mutation; a stale acknowledgement cannot release a newer owner. The opaque checkout
-  reference is a home-keyed SHA-256 of the canonical key, never a public absolute path. Argos never
-  resets, cleans, stashes, commits or discards checkout edits automatically. Unmappable legacy live
-  owners raise a home-wide writer activation barrier until drained/reconciled; contradictory owners
-  fail closed. Rollback revokes `workers.write` to `read-only` first, confirms queued writers cannot
-  launch, drains/reconciles existing owners, inspects/acknowledges verified holds, and never
-  downgrades a daemon while unresolved live/incompatible writer records remain; private history and
-  checkout edits are preserved. Ownership covers one attempt including cleanup, not a phase lease;
-  other runs may intervene, and external terminals, other homes, shared Git refs and detached child
-  processes are outside this guarantee.
+  2) without mutation; a stale acknowledgement cannot release a newer owner. Acknowledgement
+  re-resolves the current identity and requires exact path key and root identity match, so an
+  alias, path or inode change never releases the hold. The opaque checkout reference is a
+  home-keyed SHA-256 of the private canonical key and exact root identity, never a public absolute
+  path. On startup the home rebuilds leases from authoritative history snapshots and reconstructs
+  old queue records before accepting work; unprovable legacy records retain their old path key and
+  are treated conservatively (a missing root identity conflicts with every scope) plus a home-wide
+  writer barrier until drained/reconciled, and contradictory owners fail closed. Argos never resets, cleans, stashes, commits or discards checkout edits automatically.
+  Rollback revokes `workers.write` to `read-only` first, confirms queued writers cannot launch,
+  drains/reconciles existing owners, inspects/acknowledges verified holds, and never downgrades a
+  daemon while unresolved live/incompatible writer records remain; private history and checkout
+  edits are preserved. Ownership covers one attempt including cleanup, not a phase lease; other
+  runs may intervene, and external terminals, other homes, shared Git refs and detached child
+  processes are outside this guarantee. Legacy unmappable live owners raise a home-wide writer
+  activation barrier until drained/reconciled.
 
 ## 3. Isolation, defensive validation and bounds
 

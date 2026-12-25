@@ -102,13 +102,22 @@ function makeDir(path: string): string {
   return path;
 }
 
-function gitIdentity(projectRoot: string, key: string): CheckoutIdentitySnapshot {
+function defaultRootIdFor(key: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < key.length; index += 1) {
+    hash ^= key.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `2:${String(hash >>> 0)}`;
+}
+
+function gitIdentity(projectRoot: string, key: string, rootId = defaultRootIdFor(key)): CheckoutIdentitySnapshot {
   return {
     version: CHECKOUT_IDENTITY_VERSION,
     kind: "git-worktree",
     key,
     projectId: `1:${String(projectRoot.length)}`,
-    rootId: "2:2",
+    rootId,
     gitDir: `${key}/.git`,
     gitDirId: "3:3",
   };
@@ -684,6 +693,99 @@ describe("Phase 6 checkout acknowledgement and visibility", () => {
       } finally {
         await closeFixtureHost(reopened);
       }
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("R2 keeps an alias inspection hold exact and refuses acknowledgement on alias or root change", async () => {
+    const fixture = makeFixture("shared-checkout", { maxWorkersPerHome: 2 });
+    const aliasA = fixture.projectA;
+    const aliasB = fixture.projectB;
+    const sharedRootId = "77:9007199254740993";
+    let currentA = gitIdentity(aliasA, aliasA, sharedRootId);
+    const currentB = gitIdentity(aliasB, aliasB, sharedRootId);
+    const resolver: CheckoutResolver = (projectRoot) => {
+      if (projectRoot === aliasA) return { ok: true, identity: currentA };
+      if (projectRoot === aliasB) return { ok: true, identity: currentB };
+      return { ok: true, identity: gitIdentity(projectRoot, projectRoot) };
+    };
+    const ledger = createLedgerAdapter({
+      onLaunch: (_request, projectRoot) => {
+        writeFileSync(join(projectRoot, "writer-marker.txt"), "survives\n", { mode: 0o600 });
+      },
+    });
+    const { host, runId, launchId, generation, markerPath } =
+      await createHeldInvalidOutputWriter(fixture, ledger, resolver);
+    try {
+      const heldInspection = await host.inspectRun(runId);
+      const held = heldInspection.checkout?.requests.find((request) => request.state === "held");
+      const heldRef = held?.checkout as string;
+      expect(heldRef).toMatch(/^[0-9a-f]{64}$/u);
+
+      const successor = await host.admit(
+        admitRequest(fixture, "r2-alias-hold-successor", aliasB, "shared-checkout"),
+      );
+      await waitFor(async () => {
+        const events = await host.getEvents(successor.runId);
+        return events.some((event) => event.event.kind === "checkout_waiting");
+      }, "alias successor waiting");
+      expect(ledger.records.size).toBe(1);
+      const waitingInspection = await host.inspectRun(successor.runId);
+      const waiting = waitingInspection.checkout?.requests.find(
+        (request) => request.state === "waiting",
+      );
+      expect(waiting?.checkout).toMatch(/^[0-9a-f]{64}$/u);
+      expect(waiting?.checkout).not.toBe(heldRef);
+      expect(waiting).toMatchObject({
+        blockingRunId: runId,
+        blockingAttemptId: launchId,
+        blockingGeneration: generation,
+      });
+
+      const before = await historyOf(host, runId);
+      // An alias checkout reference cannot acknowledge the held owner.
+      await expectErrorCode(
+        () =>
+          host.acknowledgeCheckout(
+            runId,
+            launchId,
+            generation,
+            waiting?.checkout as string,
+          ),
+        "request_conflict",
+      );
+      // The same path with a replaced root inode is a different checkout.
+      currentA = gitIdentity(aliasA, aliasA, "78:9007199254740994");
+      await expectErrorCode(
+        () => host.acknowledgeCheckout(runId, launchId, generation, heldRef),
+        "request_conflict",
+      );
+      // A changed canonical checkout key (same stable root) is also refused.
+      currentA = gitIdentity(aliasA, fixture.base, sharedRootId);
+      await expectErrorCode(
+        () => host.acknowledgeCheckout(runId, launchId, generation, heldRef),
+        "request_conflict",
+      );
+      currentA = gitIdentity(aliasA, aliasA, sharedRootId);
+      expect(await historyOf(host, runId)).toEqual(before);
+      expect((await host.getHistory(successor.runId))?.workerAttempts).toHaveLength(0);
+      expect(ledger.records.size).toBe(1);
+
+      const acknowledged = await host.acknowledgeCheckout(runId, launchId, generation, heldRef);
+      expect(acknowledged.checkout).toBe(heldRef);
+      expect((await historyOf(host, runId)).workerAttempts[0]).toMatchObject({
+        phase: "failed",
+        failure: { code: "invalid_output" },
+        inspectionHold: false,
+        checkoutHeld: false,
+      });
+      await waitFor(() => ledger.launchCalls.length === 2, "alias successor launch after ack");
+      expect(ledger.launchCalls[1]?.runId).toBe(successor.runId);
+      expect(ledger.launchCalls[1]?.projectRoot).toBe(aliasB);
+      ledger.finish(ledger.launchCalls[1]?.launchId as string);
+      expect((await waitState(host, successor.runId, (state) => state.status === "completed", "alias successor completed")).status).toBe("completed");
+      expect(readFileSync(markerPath, "utf8")).toBe("survives\n");
     } finally {
       await closeFixtureHost(host);
     }

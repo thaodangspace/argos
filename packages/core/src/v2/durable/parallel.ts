@@ -32,7 +32,13 @@ import {
   type V2HistoryEntryValue,
   type V2WorkerAttemptState,
 } from "./documents.js";
-import { checkoutKeyOfAttempt } from "./checkout.js";
+import {
+  checkoutKeyOfAttempt,
+  checkoutRootIdForValidation,
+  checkoutRootIdOfAttempt,
+  checkoutScopesConflict,
+  type CheckoutConflictScope,
+} from "./checkout.js";
 import { attemptHasPossibleWorker, attemptInspectionHeld, attemptStopVerified } from "./attempts.js";
 
 const QUEUE_LIMIT = 512;
@@ -42,6 +48,37 @@ const LABEL_KEY = /^[a-z0-9][a-z0-9._/-]{0,63}$/u;
 const LABEL_VALUE = /^[^\0]{1,128}$/u;
 const ROUTING_DIGEST = /^[0-9a-f]{64}$/u;
 const WORKER_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+
+function queueScope(entry: Pick<V2CheckoutQueueEntry, "checkoutKey" | "checkoutRootId">): CheckoutConflictScope {
+  return {
+    checkoutKey: entry.checkoutKey,
+    ...(entry.checkoutRootId === undefined ? {} : { checkoutRootId: entry.checkoutRootId }),
+  };
+}
+
+function leaseScope(lease: Pick<V2CheckoutLease, "checkoutKey" | "checkoutRootId">): CheckoutConflictScope {
+  return {
+    checkoutKey: lease.checkoutKey,
+    ...(lease.checkoutRootId === undefined ? {} : { checkoutRootId: lease.checkoutRootId }),
+  };
+}
+
+function attemptScope(attempt: Pick<V2WorkerAttemptState, "checkout" | "projectRoot">): CheckoutConflictScope {
+  const checkoutRootId = checkoutRootIdOfAttempt(attempt);
+  return {
+    checkoutKey: checkoutKeyOfAttempt(attempt),
+    ...(checkoutRootId === undefined ? {} : { checkoutRootId }),
+  };
+}
+
+function activeLeasesConflictingWith(
+  doc: CapacityDocumentValue,
+  scope: CheckoutConflictScope,
+): V2CheckoutLease[] {
+  return Object.values(doc.checkoutLeases).filter((lease) =>
+    checkoutScopesConflict(leaseScope(lease), scope),
+  );
+}
 
 export function parallelBranchPath(parentPath: string, ordinal: number, index: number): string {
   const suffix = `${String(ordinal)}.${String(index)}`;
@@ -183,6 +220,10 @@ function normalizeQueueEntry(value: unknown, index: number): V2CheckoutQueueEntr
   if (!checkoutKey.startsWith("/")) {
     throw new ArgosV2Error("invalid_run_state", `${label}.checkoutKey is invalid`);
   }
+  const checkoutRootId = checkoutRootIdForValidation(
+    raw["checkoutRootId"],
+    `${label}.checkoutRootId`,
+  );
   const exclusive = raw["exclusive"];
   if (typeof exclusive !== "boolean") {
     throw new ArgosV2Error("invalid_run_state", `${label}.exclusive must be a boolean`);
@@ -198,6 +239,7 @@ function normalizeQueueEntry(value: unknown, index: number): V2CheckoutQueueEntr
   return {
     ticket: boundedInteger(raw["ticket"], `${label}.ticket`, 1),
     checkoutKey,
+    ...(checkoutRootId === undefined ? {} : { checkoutRootId }),
     mode,
     exclusive,
     runId: boundedString(raw["runId"], `${label}.runId`, 128),
@@ -233,6 +275,10 @@ function normalizeLease(value: unknown, key: string): V2CheckoutLease {
   if (!checkoutKey.startsWith("/")) {
     throw new ArgosV2Error("invalid_run_state", `${label}.checkoutKey is invalid`);
   }
+  const checkoutRootId = checkoutRootIdForValidation(
+    raw["checkoutRootId"],
+    `${label}.checkoutRootId`,
+  );
   const launchId = boundedString(raw["launchId"], `${label}.launchId`, 2_048);
   if (launchId !== key) throw new ArgosV2Error("invalid_run_state", `${label} key mismatch`);
   const exclusive = raw["exclusive"];
@@ -251,6 +297,7 @@ function normalizeLease(value: unknown, key: string): V2CheckoutLease {
   if (!WORKER_NAME.test(name)) throw new ArgosV2Error("invalid_run_state", `${label}.name is invalid`);
   return {
     checkoutKey,
+    ...(checkoutRootId === undefined ? {} : { checkoutRootId }),
     runId: boundedString(raw["runId"], `${label}.runId`, 128),
     operationKey: boundedString(raw["operationKey"], `${label}.operationKey`, OPERATION_KEY_LIMIT),
     branchPath:
@@ -455,6 +502,7 @@ export interface EnqueueCheckoutRequestInput {
   readonly ordinal: number;
   readonly attempt: number;
   readonly checkoutKey: string;
+  readonly checkoutRootId?: string;
   readonly mode: WorkerWriteMode;
   readonly exclusive: boolean;
   readonly maxActive: number;
@@ -478,6 +526,12 @@ export async function enqueueCheckoutRequest(
   if (typeof input.checkoutKey !== "string" || !input.checkoutKey.startsWith("/") || input.checkoutKey.length > 1_024 || input.checkoutKey.includes("\0")) {
     throw new ArgosV2Error("invalid_request", "checkout queue key must be a bounded canonical path");
   }
+  if (
+    input.checkoutRootId !== undefined &&
+    !/^\d{1,32}:\d{1,32}$/u.test(input.checkoutRootId)
+  ) {
+    throw new ArgosV2Error("invalid_request", "checkout queue root identity is invalid");
+  }
   const doc = capacityDraft((await tx.doc(CapacityDoc)) as unknown);
   const existing = doc.queue.find(
     (entry) =>
@@ -490,6 +544,10 @@ export async function enqueueCheckoutRequest(
   if (existing !== undefined) {
     if (
       existing.checkoutKey !== input.checkoutKey ||
+      (existing.checkoutRootId !== undefined &&
+        input.checkoutRootId !== undefined &&
+        existing.checkoutRootId !== input.checkoutRootId) ||
+      (existing.checkoutRootId !== undefined && input.checkoutRootId === undefined) ||
       existing.mode !== input.mode ||
       existing.exclusive !== input.exclusive ||
       (input.chargeWorker !== undefined && existing.chargeWorker !== input.chargeWorker) ||
@@ -499,6 +557,9 @@ export async function enqueueCheckoutRequest(
         "invalid_run_state",
         "checkout queue replay request diverged from its durable waiting entry",
       );
+    }
+    if (existing.checkoutRootId === undefined && input.checkoutRootId !== undefined) {
+      existing.checkoutRootId = input.checkoutRootId;
     }
     if (input.maxActive < existing.maxActive) {
       existing.maxActive = Math.max(1, Math.floor(input.maxActive));
@@ -521,6 +582,7 @@ export async function enqueueCheckoutRequest(
   doc.queue.push({
     ticket,
     checkoutKey: input.checkoutKey,
+    ...(input.checkoutRootId === undefined ? {} : { checkoutRootId: input.checkoutRootId }),
     mode: input.mode,
     exclusive: input.exclusive,
     runId: input.runId,
@@ -577,6 +639,7 @@ export async function removeCheckoutQueueForRun(tx: Tx, runId: string): Promise<
 export interface ReconcileQueueHistory {
   readonly history: V2HistoryDocumentValue;
   readonly checkoutKey: string;
+  readonly checkoutRootId?: string;
 }
 
 export async function reconcileHomeCheckoutQueue(
@@ -624,12 +687,19 @@ export async function reconcileHomeCheckoutQueue(
       operationMode !== entry.mode ||
       (operation.workerWriteMode !== undefined &&
         ((operation.exclusiveCheckout === true) !== entry.exclusive)) ||
-      info.checkoutKey !== entry.checkoutKey
+      info.checkoutKey !== entry.checkoutKey ||
+      (entry.checkoutRootId !== undefined &&
+        info.checkoutRootId !== undefined &&
+        entry.checkoutRootId !== info.checkoutRootId) ||
+      (entry.checkoutRootId !== undefined && info.checkoutRootId === undefined)
     ) {
       throw new ArgosV2Error(
         "invalid_run_state",
         "home capacity rebuild found a contradictory checkout queue request",
       );
+    }
+    if (entry.checkoutRootId === undefined && info.checkoutRootId !== undefined) {
+      entry.checkoutRootId = info.checkoutRootId;
     }
     const launchId = `${entry.operationKey}#${String(entry.attempt)}`;
     if (
@@ -678,6 +748,8 @@ export function checkoutLeaseMatchesAttempt(
   attempt: V2WorkerAttemptState,
 ): boolean {
   const key = checkoutKeyOfAttempt(attempt);
+  const attemptRootId = attempt.checkout?.rootId;
+  if (lease.checkoutRootId !== attemptRootId) return false;
   return (
     lease.checkoutKey === key &&
     lease.operationKey === attempt.operationKey &&
@@ -765,11 +837,21 @@ function heldCheckoutOwnerMatches(
   ) {
     return false;
   }
+  const scope = leaseScope(lease);
+  const conflicting = activeLeasesConflictingWith(doc, scope);
   const workers = doc.checkoutWorkers[key] ?? 0;
   if (exclusive) {
-    return doc.exclusiveCheckouts[key] === attempt.launchId && workers === 1;
+    return (
+      doc.exclusiveCheckouts[key] === attempt.launchId &&
+      workers === 1 &&
+      conflicting.every((candidate) => candidate.launchId === attempt.launchId)
+    );
   }
-  return doc.exclusiveCheckouts[key] === undefined && workers >= 1;
+  return (
+    doc.exclusiveCheckouts[key] === undefined &&
+    workers >= 1 &&
+    conflicting.every((candidate) => candidate.launchId === attempt.launchId || candidate.exclusive !== true)
+  );
 }
 
 /** Whether the held attempt still owns its exact admitted lease, generation and owner entry. */
@@ -798,6 +880,7 @@ export interface AdmitCheckoutRequestInput {
   readonly attempt: number;
   readonly launchId: string;
   readonly checkoutKey: string;
+  readonly checkoutRootId?: string;
   readonly mode: WorkerWriteMode;
   readonly exclusive: boolean;
   readonly maxActive: number;
@@ -854,6 +937,10 @@ export async function admitCheckoutRequest(
       existingLease.operationKey !== input.operationKey ||
       existingLease.attempt !== input.attempt ||
       existingLease.checkoutKey !== input.checkoutKey ||
+      (existingLease.checkoutRootId !== undefined &&
+        input.checkoutRootId !== undefined &&
+        existingLease.checkoutRootId !== input.checkoutRootId) ||
+      (existingLease.checkoutRootId !== undefined && input.checkoutRootId === undefined) ||
       existingLease.mode !== input.mode ||
       existingLease.exclusive !== input.exclusive
     ) {
@@ -861,6 +948,9 @@ export async function admitCheckoutRequest(
         kind: "fatal",
         failure: { code: "invalid_run_state", message: "checkout lease does not match its admitted operation" },
       };
+    }
+    if (existingLease.checkoutRootId === undefined && input.checkoutRootId !== undefined) {
+      existingLease.checkoutRootId = input.checkoutRootId;
     }
     doc.queue = doc.queue.filter(
       (candidate) =>
@@ -886,6 +976,7 @@ export async function admitCheckoutRequest(
     queueEntry = {
       ticket,
       checkoutKey: input.checkoutKey,
+      ...(input.checkoutRootId === undefined ? {} : { checkoutRootId: input.checkoutRootId }),
       mode: input.mode,
       exclusive: input.exclusive,
       runId: input.runId,
@@ -917,6 +1008,10 @@ export async function admitCheckoutRequest(
   }
   if (
     queueEntry.checkoutKey !== input.checkoutKey ||
+    (queueEntry.checkoutRootId !== undefined &&
+      input.checkoutRootId !== undefined &&
+      queueEntry.checkoutRootId !== input.checkoutRootId) ||
+    (queueEntry.checkoutRootId !== undefined && input.checkoutRootId === undefined) ||
     queueEntry.mode !== input.mode ||
     (queueEntry.exclusive !== input.exclusive && input.mode !== "read-only")
   ) {
@@ -925,22 +1020,29 @@ export async function admitCheckoutRequest(
       failure: { code: "invalid_run_state", message: "checkout queue request diverged from its frozen operation" },
     };
   }
+  if (queueEntry.checkoutRootId === undefined && input.checkoutRootId !== undefined) {
+    queueEntry.checkoutRootId = input.checkoutRootId;
+  }
   if (queueEntry.exclusive !== input.exclusive) {
     // Legacy omitted-mode readers inherit the adapter's resolved exclusivity at admission.
     queueEntry.exclusive = input.exclusive;
   }
   const key = queueEntry.checkoutKey;
+  const scope = queueScope(queueEntry);
+  const ticket = (queueEntry as V2CheckoutQueueEntry).ticket;
   const earlierAny = doc.queue.some(
-    (candidate) => candidate.checkoutKey === key && candidate.ticket < (queueEntry as V2CheckoutQueueEntry).ticket,
+    (candidate) =>
+      candidate.ticket < ticket && checkoutScopesConflict(queueScope(candidate), scope),
   );
   const earlierExclusive = doc.queue.some(
     (candidate) =>
-      candidate.checkoutKey === key &&
-      candidate.ticket < (queueEntry as V2CheckoutQueueEntry).ticket &&
-      candidate.exclusive,
+      candidate.ticket < ticket &&
+      candidate.exclusive &&
+      checkoutScopesConflict(queueScope(candidate), scope),
   );
-  const workers = doc.checkoutWorkers[key] ?? 0;
-  const holder = doc.exclusiveCheckouts[key];
+  const conflictingLeases = activeLeasesConflictingWith(doc, scope);
+  const holder = conflictingLeases.find((lease) => lease.exclusive);
+  const workers = conflictingLeases.length;
   if (queueEntry.exclusive) {
     if (earlierAny || workers > 0 || holder !== undefined) {
       return { kind: "waiting", reason: "queue" };
@@ -987,8 +1089,10 @@ export async function admitCheckoutRequest(
     const value = input.labels[labelKey];
     if (value !== undefined) labels[labelKey] = value;
   }
+  const admittedRootId = queueEntry.checkoutRootId;
   doc.checkoutLeases[input.launchId] = {
     checkoutKey: key,
+    ...(admittedRootId === undefined ? {} : { checkoutRootId: admittedRootId }),
     runId: input.runId,
     operationKey: input.operationKey,
     branchPath: input.branchPath,
@@ -1070,13 +1174,15 @@ export async function acquireAttemptCheckout(
   // Shared-checkout writers must already hold their admitted durable lease; never acquire
   // writer ownership opportunistically at the launch crossing.
   if (attempt.workerWriteMode !== "read-only") return false;
-  const key = checkoutKeyOfAttempt(attempt);
+  const scope = attemptScope(attempt);
+  const key = scope.checkoutKey;
   const workers = doc.checkoutWorkers[key] ?? 0;
-  const holder = doc.exclusiveCheckouts[key];
+  const conflictingLeases = activeLeasesConflictingWith(doc, scope);
+  const holder = conflictingLeases.find((lease) => lease.exclusive);
   const existingOwner = doc.checkoutOwners[attempt.launchId];
   if (existingOwner !== undefined) return false;
   if (exclusive) {
-    if (workers > 0 || holder !== undefined) return false;
+    if (workers > 0 || conflictingLeases.length > 0 || holder !== undefined) return false;
     doc.exclusiveCheckouts[key] = attempt.launchId;
   } else if (holder !== undefined) {
     return false;
@@ -1096,6 +1202,7 @@ export async function acquireAttemptCheckout(
   doc.checkoutOwners[attempt.launchId] = key;
   doc.checkoutLeases[attempt.launchId] = {
     checkoutKey: key,
+    ...(scope.checkoutRootId === undefined ? {} : { checkoutRootId: scope.checkoutRootId }),
     runId: attempt.operationKey.split(":")[0] ?? attempt.operationKey,
     operationKey: attempt.operationKey,
     branchPath: attempt.branchPath,

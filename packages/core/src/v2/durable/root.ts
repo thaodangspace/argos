@@ -315,8 +315,8 @@ export interface V2RootTaskServices {
   ) => Promise<void> | void;
   readonly hooks?: V2WorkflowHooks;
   readonly notifyWorkChanged?: () => void;
-  /** Internal mapping from a canonical checkout key to its opaque public reference. */
-  readonly checkoutRef?: (checkoutKey: string) => string;
+  /** Internal mapping from a canonical checkout key and root identity to its opaque public reference. */
+  readonly checkoutRef?: (checkoutKey: string, checkoutRootId?: string) => string;
 }
 
 type RootRuntime = TaskRuntime<V2RootTaskInput, V2RootCheckpoint, V2RootTaskResult, object>;
@@ -356,7 +356,7 @@ function maybeAppendCheckoutHeldEvent(
       attemptId: attempt.launchId,
       mode: attempt.workerWriteMode,
       generation: attempt.generation,
-      checkout: services.checkoutRef(key),
+      checkout: services.checkoutRef(key, attempt.checkout?.rootId),
       reason: "inspection_hold",
     },
     at,
@@ -2211,6 +2211,7 @@ export function createWorkflowRootTaskDefinition(
               ? undefined
               : requireCheckoutIdentity(drafts.run.checkout, "run checkout identity");
           const checkoutKey = runCheckout?.key ?? drafts.run.projectRoot;
+          const checkoutRootId = runCheckout?.rootId;
           const queuedAgents: Array<{
             readonly command: Extract<CommandEnvelope, { readonly kind: "agent" }>;
             readonly authorization: V2DispatchAuthorizationEntry;
@@ -2243,6 +2244,7 @@ export function createWorkflowRootTaskDefinition(
               ordinal: entry.ordinal,
               attempt: entry.attempt,
               checkoutKey,
+              ...(checkoutRootId === undefined ? {} : { checkoutRootId }),
               mode: auth.workerWriteMode,
               exclusive: auth.exclusiveCheckout === true,
               maxActive: Math.max(1, item.maxActive ?? effectiveLimits.maxConcurrentWorkersPerRun),
@@ -2319,6 +2321,7 @@ export function createWorkflowRootTaskDefinition(
               attempt: entry.attempt,
               launchId,
               checkoutKey,
+              ...(checkoutRootId === undefined ? {} : { checkoutRootId }),
               mode: auth.workerWriteMode,
               exclusive: auth.exclusiveCheckout === true,
               maxActive: item.maxActive,
@@ -3061,6 +3064,7 @@ export function createWorkflowRootTaskDefinition(
                 ordinal: entry.ordinal,
                 attempt: newAttempt,
                 checkoutKey: retryCheckout?.key ?? drafts.run.projectRoot,
+                ...(retryCheckout === undefined ? {} : { checkoutRootId: retryCheckout.rootId }),
                 mode: retryMode,
                 exclusive: retryExclusive,
                 maxActive: retryExclusive ? 1 : limits.maxConcurrentWorkersPerRun,
