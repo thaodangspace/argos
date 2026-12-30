@@ -245,6 +245,7 @@
       configuredLimits.maxConcurrentWorkersPerRun >= 1
         ? Math.floor(configuredLimits.maxConcurrentWorkersPerRun)
         : 3;
+    var agentOptionsCwd = !(config && config.agentOptionsCwd === false);
     var consumedOrder = [];
     var consumedTrace = [];
     var consumedSet = Object.create(null);
@@ -562,7 +563,27 @@
       };
     }
 
-    function parseAgentOptions(options) {
+    function parseCwdOption(options) {
+      if (!Object.prototype.hasOwnProperty.call(options, "cwd")) return undefined;
+      var descriptor = Object.getOwnPropertyDescriptor(options, "cwd");
+      if (descriptor === undefined || !("value" in descriptor)) {
+        throw new Error("cwd must be an own data property");
+      }
+      var cwd = descriptor.value;
+      // Length is measured in UTF-16 code units to match contracts CALL_CWD_LIMIT.
+      if (
+        typeof cwd !== "string" ||
+        cwd.length === 0 ||
+        cwd.length > 1024 ||
+        cwd.charAt(0) !== "/" ||
+        cwd.indexOf("\0") !== -1
+      ) {
+        throw new Error("cwd must be a bounded absolute NUL-free path");
+      }
+      return cwd;
+    }
+
+    function parseAgentOptions(options, allowCwd) {
       if (!isPlainRecord(options)) throw new Error("options must be an object");
       var role = ownData(options, "role");
       var prompt = ownData(options, "prompt");
@@ -581,6 +602,10 @@
         }
         if (write !== "read-only") args.write = write;
       }
+      if (allowCwd) {
+        var cwd = parseCwdOption(options);
+        if (cwd !== undefined) args.cwd = cwd;
+      }
       return { args: args, schema: schema };
     }
 
@@ -595,7 +620,7 @@
       branch.ordinal = ordinal + 1;
       var parsed;
       try {
-        parsed = parseAgentOptions(options);
+        parsed = parseAgentOptions(options, agentOptionsCwd);
       } catch (error) {
         setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
         return neverCall(branch);
@@ -678,12 +703,25 @@
       return neverCall(branch);
     }
 
-    function parseExecOptions(options) {
+    function parseExecOptions(options, allowCwd) {
       if (!isPlainRecord(options)) throw new Error("exec options must be an object");
       var keys = ownKeys(options);
-      var hasArgs = keys.length === 2 && keys[0] === "args" && keys[1] === "command";
-      if (!(keys.length === 1 || hasArgs) || keys[keys.length - 1] !== "command") {
-        throw new Error("exec options must contain only command and optional args");
+      var hasArgs;
+      if (allowCwd) {
+        hasArgs = keys.indexOf("args") !== -1;
+        var hasCwd = keys.indexOf("cwd") !== -1;
+        var expected = ["command"];
+        if (hasArgs) expected.push("args");
+        if (hasCwd) expected.push("cwd");
+        expected.sort();
+        if (keys.length !== expected.length || keys.some(function (key, index) { return key !== expected[index]; })) {
+          throw new Error("exec options must contain only command, optional args and optional cwd");
+        }
+      } else {
+        hasArgs = keys.length === 2 && keys[0] === "args" && keys[1] === "command";
+        if (!(keys.length === 1 || hasArgs) || keys[keys.length - 1] !== "command") {
+          throw new Error("exec options must contain only command and optional args");
+        }
       }
       var command = ownData(options, "command");
       if (typeof command !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(command)) {
@@ -703,7 +741,12 @@
           args.push(entry);
         }
       }
-      return { args: { command: command, args: args }, schema: null };
+      var execArgs = { command: command, args: args };
+      if (allowCwd) {
+        var cwd = parseCwdOption(options);
+        if (cwd !== undefined) execArgs.cwd = cwd;
+      }
+      return { args: execArgs, schema: null };
     }
 
     function parseGateOptions(options) {
@@ -930,7 +973,7 @@
       branch.ordinal = ordinal + 1;
       var parsed;
       try {
-        parsed = parseExecOptions(options);
+        parsed = parseExecOptions(options, agentOptionsCwd);
       } catch (error) {
         setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
         return neverCall(branch);

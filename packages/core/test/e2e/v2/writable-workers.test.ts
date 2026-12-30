@@ -12,7 +12,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -919,6 +919,258 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         expect((await deniedHost.getHistory(admitted.runId))?.entries).toEqual([]);
       } finally {
         await deniedHost.close();
+      }
+    },
+    120_000,
+  );
+
+  it(
+    "resolves per-call cwd through the real isolated runtime and Git worktrees, overlapping distinct worktrees and serializing one worktree's aliases/subdirs",
+    async () => {
+      const base = makeTempRoot("argos-v2-cwd-e2e-");
+      const home = join(base, "v2home");
+      mkdirSync(home, { mode: 0o700 });
+      chmodSync(home, 0o700);
+      const gitHome = join(base, "git-home");
+      mkdirSync(gitHome, { mode: 0o700 });
+      chmodSync(gitHome, 0o700);
+      const git = (args: readonly string[], cwd: string): void => {
+        const result = spawnSync("/usr/bin/git", args, {
+          cwd,
+          env: {
+            PATH: "/usr/bin:/bin",
+            HOME: gitHome,
+            LANG: "C",
+            LC_ALL: "C",
+            TZ: "UTC",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_OPTIONAL_LOCKS: "0",
+            GIT_TERMINAL_PROMPT: "0",
+          },
+          encoding: "utf8",
+          timeout: 20_000,
+        });
+        if (result.status !== 0) {
+          throw new Error(`git ${args.join(" ")} failed: ${result.error?.message ?? result.stderr}`);
+        }
+      };
+      const repo = join(base, "repo");
+      mkdirSync(repo, { mode: 0o700 });
+      git(["init", "-q", "."], repo);
+      writeFileSync(join(repo, "original.txt"), "original\n", { mode: 0o600 });
+      git(["add", "original.txt"], repo);
+      git(
+        ["-c", "user.name=Argos Test", "-c", "user.email=argos-test@example.invalid", "commit", "-q", "-m", "init"],
+        repo,
+      );
+      const linked = join(base, "linked");
+      git(["worktree", "add", "-q", "-b", "linked-branch", linked], repo);
+      const sub = join(repo, "sub");
+      mkdirSync(sub, { mode: 0o700 });
+      const alias = join(base, "alias");
+      symlinkSync(repo, alias, "dir");
+      const outside = join(base, "outside");
+      mkdirSync(outside, { mode: 0o700 });
+      const policy = {
+        version: 1,
+        allowedProjectRoots: [repo, linked],
+        roles: { worker: { executor: "hc", target: "hc/worker" } },
+        workers: { trust: "trusted", write: "shared-checkout" },
+        approvals: { mode: "voluntary" },
+        limits: { ...V2_PROPOSED_LIMITS },
+      };
+      const policyPath = join(home, "policy.json");
+      writeFileSync(policyPath, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 });
+      chmodSync(policyPath, 0o600);
+      const source = [
+        "import { workflow, z } from '@thaodangspace/argos-sdk';",
+        "export default workflow({",
+        "  input: z.object({ targets: z.array(z.string()).max(4) }),",
+        "  async run(ctx, { targets }) {",
+        "    const rows = await ctx.parallel(targets, async (cwd) => {",
+        "      return ctx.agent({ role: 'worker', prompt: 'Write', write: 'shared-checkout', cwd, output: z.object({ ok: z.boolean() }) });",
+        "    }, { concurrency: 3 });",
+        "    return { rows };",
+        "  },",
+        "});",
+        "",
+      ].join("\n");
+      const artifact = await validateWorkflowSource(source);
+      const successText = encodeFramedStructuredResult(JSON.stringify({ ok: true }));
+      const fake = createFakeHcPort({
+        templates: ["worker"],
+        outcomes: ["running"],
+        successText,
+      });
+      const adapter = createHcWorkerAdapter({
+        port: fake,
+        templates: [{ name: "worker", description: "worker", command: "worker", error: null }],
+      });
+      const host = await V2Host.open({
+        home,
+        clock: { now: () => NOW },
+        authenticate: () => undefined,
+        adapters: { hc: adapter },
+        artifactProvider: async () => cloneFixtureArtifact(artifact),
+        workerPollMs: 1,
+      });
+      try {
+        const releaseAll = (): void => {
+          for (const terminal of fake.terminals()) {
+            if (terminal.state === "live") {
+              fake.releaseTerminal(terminal.address, { text: successText });
+            }
+          }
+        };
+        const distinct = await host.admit({
+          requestId: "req-cwd-e2e-distinct",
+          source,
+          cwd: repo,
+          input: { targets: [repo, linked] },
+        });
+        await flushUntil(() => fake.launches.length === 2, "two distinct worktree launches");
+        expect(new Set(fake.launches.map((launch) => launch.cwd))).toEqual(
+          new Set([repo, realpathSync(linked)]),
+        );
+        releaseAll();
+        const distinctState = await waitTerminal(host, distinct.runId);
+        expect(distinctState.status).toBe("completed");
+        const distinctHistory = await host.getHistory(distinct.runId);
+        expect(
+          new Set(
+            distinctHistory?.workerAttempts.map((attempt) => attempt.checkout?.key),
+          ),
+        ).toEqual(new Set([repo, realpathSync(linked)]));
+        expect(fake.launches).toHaveLength(2);
+
+        const serialized = await host.admit({
+          requestId: "req-cwd-e2e-serialized",
+          source,
+          cwd: repo,
+          input: { targets: [repo, sub, alias] },
+        });
+        await flushUntil(() => fake.launches.length === 3, "first alias worktree launch");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(fake.launches).toHaveLength(3);
+        expect(fake.launches[2]?.cwd).toBe(repo);
+        releaseAll();
+        await flushUntil(() => fake.launches.length === 4, "second alias worktree launch");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(fake.launches).toHaveLength(4);
+        expect(fake.launches[3]?.cwd).toBe(sub);
+        releaseAll();
+        await flushUntil(() => fake.launches.length === 5, "third alias worktree launch");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(fake.launches).toHaveLength(5);
+        expect(fake.launches[4]?.cwd).toBe(realpathSync(alias));
+        releaseAll();
+        const serializedState = await waitTerminal(host, serialized.runId);
+        expect(serializedState.status).toBe("completed");
+        const serializedHistory = await host.getHistory(serialized.runId);
+        expect(
+          serializedHistory?.workerAttempts.every(
+            (attempt) => attempt.checkout?.key === repo,
+          ),
+        ).toBe(true);
+
+        const denied = await host.admit({
+          requestId: "req-cwd-e2e-denied",
+          source,
+          cwd: repo,
+          input: { targets: [outside] },
+        });
+        const deniedState = await waitTerminal(host, denied.runId);
+        expect(deniedState.status).toBe("failed");
+        expect(deniedState.failure?.code).toBe("policy_denied");
+        expect(fake.launches).toHaveLength(5);
+      } finally {
+        await host.close();
+      }
+    },
+    120_000,
+  );
+
+  it(
+    "keeps legacy agent options cwd ignored through the real isolated runtime for pre-#52 artifacts",
+    async () => {
+      const base = makeTempRoot("argos-v2-cwd-legacy-e2e-");
+      const home = join(base, "v2home");
+      const projectA = join(base, "project-a");
+      const projectB = join(base, "project-b");
+      for (const dir of [home, projectA, projectB]) {
+        mkdirSync(dir, { mode: 0o700 });
+        chmodSync(dir, 0o700);
+      }
+      const policy = {
+        version: 1,
+        allowedProjectRoots: [projectA, projectB],
+        roles: { worker: { executor: "hc", target: "hc/worker" } },
+        workers: { trust: "trusted", write: "read-only" },
+        approvals: { mode: "voluntary" },
+        limits: { ...V2_PROPOSED_LIMITS },
+      };
+      const policyPath = join(home, "policy.json");
+      writeFileSync(policyPath, `${JSON.stringify(policy, null, 2)}\n`, { mode: 0o600 });
+      chmodSync(policyPath, 0o600);
+      const source = [
+        "import { workflow, z } from '@thaodangspace/argos-sdk';",
+        "export default workflow({",
+        "  input: z.object({ target: z.string() }),",
+        "  async run(ctx, { target }) {",
+        "    const options = { role: 'worker', prompt: 'First', output: z.object({ ok: z.boolean() }), cwd: target };",
+        "    const first = await ctx.agent(options);",
+        "    const second = await ctx.agent({ ...options, prompt: 'Second' });",
+        "    return { first, second };",
+        "  },",
+        "});",
+        "",
+      ].join("\n");
+      const current = await validateWorkflowSource(source);
+      expect(current.features).toEqual({ agentOptionsCwd: 1 });
+      const legacyArtifact = createArtifactEnvelope({
+        source: current.source.content,
+        compiled: current.compiled.content,
+        inputSchema: current.inputSchema,
+        versions: current.versions,
+      });
+      expect(legacyArtifact.features).toBeUndefined();
+      const fake = createFakeHcPort({
+        templates: ["worker"],
+        successText: encodeFramedStructuredResult(JSON.stringify({ ok: true })),
+      });
+      const adapter = createHcWorkerAdapter({
+        port: fake,
+        templates: [{ name: "worker", description: "worker", command: "worker", error: null }],
+      });
+      const host = await V2Host.open({
+        home,
+        clock: { now: () => NOW },
+        authenticate: () => undefined,
+        adapters: { hc: adapter },
+        artifactProvider: async () => cloneFixtureArtifact(legacyArtifact),
+        workerPollMs: 1,
+      });
+      try {
+        const admitted = await host.admit({
+          requestId: "req-cwd-legacy-e2e",
+          source,
+          cwd: projectA,
+          input: { target: projectB },
+        });
+        const state = await waitTerminal(host, admitted.runId);
+        expect(state.status).toBe("completed");
+        expect(state.result?.value).toEqual({ first: { ok: true }, second: { ok: true } });
+        expect(fake.launches).toHaveLength(2);
+        expect(fake.launches.map((launch) => launch.cwd)).toEqual([projectA, projectA]);
+        const history = await host.getHistory(admitted.runId);
+        expect(history?.entries.map((entry) => entry.args)).toEqual([
+          { role: "worker", prompt: "First" },
+          { role: "worker", prompt: "Second" },
+        ]);
+        expect(history?.entries.every((entry) => entry.projectRoot === undefined)).toBe(true);
+      } finally {
+        await host.close();
       }
     },
     120_000,

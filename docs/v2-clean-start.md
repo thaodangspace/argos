@@ -104,7 +104,9 @@ chmod 0600 "$V2_HOME/policy.json"
 
 Policy semantics (`docs/v2-policy.md`):
 - `allowedProjectRoots` are real canonical directories; the caller's real `cwd` must be equal/inside
-  one. Missing/invalid policy denies everything.
+  one. Calls may also pass an optional per-call `cwd` to `ctx.agent`/`ctx.exec`; the daemon resolves
+  its real path against frozen and current roots before launch (`policy_denied` when outside or an
+  escaping symlink). Missing/invalid policy denies everything.
 - `roles` are hc-only `{ "executor": "hc", "target": "hc/<template>" }`; role lookup is own-key;
   missing/unknown roles are `policy_denied`. Paseo/Rex/unknown executors and malformed templates are
   `policy_invalid`.
@@ -162,6 +164,7 @@ Complete policy fragment (replace roots/targets with trusted local examples):
 ```ts
 const implementation = await ctx.agent({
   role: 'implementer', write: 'shared-checkout',
+  // Optional: cwd: '/abs/real/project-b' (resolved and authorized per call)
   prompt: 'Implement phase 1 in the current checkout. Leave changes for review.',
   output: z.object({ files: z.array(z.string()) }),
 });

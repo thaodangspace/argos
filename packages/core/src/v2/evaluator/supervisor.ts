@@ -107,6 +107,7 @@ export async function validateWorkflowSource(
       compiler: assets.compiler.version,
       runtime: schema.runtimeVersion,
     },
+    features: { agentOptionsCwd: 1 },
   });
 }
 

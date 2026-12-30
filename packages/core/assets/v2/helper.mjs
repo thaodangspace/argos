@@ -2439,6 +2439,9 @@ async function replayMode(request) {
   ) {
     throw new HelperError("invalid_request", "maxConcurrentWorkersPerRun must be an integer within the worker bound");
   }
+  if (request.agentOptionsCwd !== undefined && typeof request.agentOptionsCwd !== "boolean") {
+    throw new HelperError("invalid_request", "agentOptionsCwd must be a boolean");
+  }
   const timeoutMs = request.wallMs;
   const context = vm.createContext(Object.create(null), {
     name: "argos-v2-replay",
@@ -2456,7 +2459,7 @@ async function replayMode(request) {
     `  const __branchContext = Object.freeze({ run: function (branch, fn) { return ${branchBinding}.run(branch, fn); }, get: function () { return ${branchBinding}.get(); } });`,
     "  try {",
     `    const __base = (${request.sdkRuntime});`,
-    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)}, limits: ${JSON.stringify({ maxFanout: request.maxFanout, maxConcurrentWorkersPerRun: request.maxConcurrentWorkersPerRun })}, branchContext: __branchContext });`,
+    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)}, limits: ${JSON.stringify({ maxFanout: request.maxFanout, maxConcurrentWorkersPerRun: request.maxConcurrentWorkersPerRun })}, agentOptionsCwd: ${request.agentOptionsCwd === false ? "false" : "true"}, branchContext: __branchContext });`,
     "    const __sdk = __runtime.sdk;",
     "    const __module = { exports: {} };",
     "    const __require = function (id) {",
@@ -2575,12 +2578,18 @@ function validateRequestShape(request, args) {
     ) {
       throw new HelperError("invalid_frame", "helper request envelope has unexpected fields");
     }
-  } else {
-    const expectedKeys =
-      args.mode === "schema"
-        ? ["channelId", "compiled", "mode", "protocol", "sdkRuntime", "type", "version"]
-        : ["channelId", "compiled", "history", "input", "invocationId", "maxConcurrentWorkersPerRun", "maxFanout", "mode", "protocol", "runId", "sdkRuntime", "type", "version", "wallMs"];
+  } else if (args.mode === "schema") {
+    const expectedKeys = ["channelId", "compiled", "mode", "protocol", "sdkRuntime", "type", "version"];
     if (actualKeys.length !== expectedKeys.length || actualKeys.some((key, index) => key !== expectedKeys[index])) {
+      throw new HelperError("invalid_frame", "helper request envelope has unexpected fields");
+    }
+  } else {
+    const requiredKeys = ["channelId", "compiled", "history", "input", "invocationId", "maxConcurrentWorkersPerRun", "maxFanout", "mode", "protocol", "runId", "sdkRuntime", "type", "version", "wallMs"];
+    const optionalKeys = new Set(["agentOptionsCwd"]);
+    if (
+      requiredKeys.some((key) => !Object.prototype.hasOwnProperty.call(request, key)) ||
+      actualKeys.some((key) => !requiredKeys.includes(key) && !optionalKeys.has(key))
+    ) {
       throw new HelperError("invalid_frame", "helper request envelope has unexpected fields");
     }
   }

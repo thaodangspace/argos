@@ -62,6 +62,7 @@ export interface AgentOptions<O> {
   readonly prompt: string;
   readonly output: Schema<O>;
   readonly write?: AgentWriteMode;
+  readonly cwd?: string;
 }
 export interface ParallelOptions {
   readonly concurrency?: number;
@@ -69,6 +70,7 @@ export interface ParallelOptions {
 export interface ExecOptions {
   readonly command: string;
   readonly args?: readonly string[];
+  readonly cwd?: string;
 }
 export type ExecResult = {
   readonly exitCode: number;

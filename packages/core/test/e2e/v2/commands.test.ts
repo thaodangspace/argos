@@ -807,6 +807,60 @@ describe("ctx.exec with operator-approved commands", () => {
     await runCli(fixture, ["cancel", runId, "--json"]);
     await runCli(fixture, ["daemon", "stop", "--json"]);
   });
+
+  it("runs ctx.exec in an authorized per-call cwd and denies an outside cwd before launch", async () => {
+    const fixture = makeFixture({
+      commands: ({ marker }) => ({
+        where: {
+          argv: nodeScript(
+            `require('fs').appendFileSync(${JSON.stringify(marker)}, process.cwd() + '\\n')`,
+          ),
+          timeoutMs: 5_000,
+        },
+      }),
+    });
+    const subdir = join(fixture.project, "sub");
+    mkdirSync(subdir, { mode: 0o700 });
+    const workflow = writeWorkflow(
+      fixture,
+      "exec-cwd.ts",
+      [
+        "import { workflow, z } from '@thaodangspace/argos-sdk';",
+        "export default workflow({ input: z.object({}), async run(ctx) {",
+        "  const result = await ctx.exec({ command: 'where', cwd: " + JSON.stringify(subdir) + " });",
+        "  return { result };",
+        "} });",
+        "",
+      ].join("\n"),
+    );
+    const runId = await submit(fixture, workflow, "exec-cwd-subdir");
+    const waited = await waitRun(fixture, runId);
+    expect(waited["status"]).toBe("completed");
+    expect(readFileSync(fixture.marker, "utf8").trimEnd()).toBe(realpathSync(subdir));
+    const history = await statusOf(fixture, runId);
+    expect(history["status"]).toBe("completed");
+
+    const denied = writeWorkflow(
+      fixture,
+      "exec-cwd-denied.ts",
+      [
+        "import { workflow, z } from '@thaodangspace/argos-sdk';",
+        "export default workflow({ input: z.object({}), async run(ctx) {",
+        "  await ctx.exec({ command: 'where', cwd: " + JSON.stringify(fixture.base) + " });",
+        "  return {};",
+        "} });",
+        "",
+      ].join("\n"),
+    );
+    const deniedId = await submit(fixture, denied, "exec-cwd-outside");
+    const deniedWait = await waitRun(fixture, deniedId);
+    expect(deniedWait).toMatchObject({
+      status: "failed",
+      failure: { code: "policy_denied" },
+    });
+    expect(readFileSync(fixture.marker, "utf8").trimEnd()).toBe(realpathSync(subdir));
+    await runCli(fixture, ["daemon", "stop", "--json"]);
+  });
 });
 
 describe("local command process lifecycle", () => {

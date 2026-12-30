@@ -13,6 +13,7 @@ import {
   validateArtifactEnvelope,
   validateSchemaDescriptor,
   type ArtifactEnvelope,
+  type ArtifactFeatures,
   type ArtifactVersions,
   type SchemaDescriptor,
 } from "../contracts.js";
@@ -24,6 +25,7 @@ export interface CreateArtifactInput {
   readonly compiled: string;
   readonly inputSchema: unknown;
   readonly versions: ArtifactVersions;
+  readonly features?: ArtifactFeatures;
 }
 
 export interface ArtifactSummary {
@@ -59,6 +61,7 @@ export function createArtifactEnvelope(input: CreateArtifactInput): ArtifactEnve
     inputSchema: schema,
     inputSchemaDigest: schemaDigest(schema),
     versions: input.versions,
+    ...(input.features === undefined ? {} : { features: { ...input.features } }),
   };
   const validated = validateArtifactEnvelope(envelope);
   return Object.freeze({
@@ -66,6 +69,9 @@ export function createArtifactEnvelope(input: CreateArtifactInput): ArtifactEnve
     source: Object.freeze({ ...validated.source }),
     compiled: Object.freeze({ ...validated.compiled }),
     versions: Object.freeze({ ...validated.versions }),
+    ...(validated.features === undefined
+      ? {}
+      : { features: Object.freeze({ ...validated.features }) }),
   }) as ArtifactEnvelope;
 }
 

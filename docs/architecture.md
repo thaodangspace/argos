@@ -160,15 +160,19 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    handover to another executor.
 7. **Operator-approved commands:** `ctx.exec` duplicates the operation/attempt lifecycle and
    checkout queue for a built-in local command adapter: frozen/current command definitions must
-   match, argv is spawned without a shell or workflow-supplied program, nonzero exits settle a
+   match, the optional per-call `cwd` is resolved/authorized and used as the spawn/checkout scope,
+   argv is spawned without a shell or workflow-supplied program, nonzero exits settle a
    bounded `{exitCode, outputTail, outputTruncated}` result, timeouts/failed starts are typed
    operation failures with no implicit retry, and restart after a possible launch suspends
    `launch_uncertain` instead of re-running. Status/watch project command name, timing and exit code
    only.
 8. **Writable checkout coordination:** each agent call normalizes optional `write` intent
    (omitted/`read-only` = reader; `shared-checkout` or `isolated-worktree` carried explicitly) and
-   resolves it at every dispatch boundary against frozen + current operator grants and adapter
-   capabilities. Shared writers require both grants `shared-checkout`, a verified canonical Git
+   optional `cwd`, resolves the real path against frozen + current `allowedProjectRoots` at every
+   dispatch boundary, freezes the call project/checkout, and resolves write intent against frozen
+   + current operator grants and adapter capabilities. The queue/lease, attempt labels/adoption,
+   cleanup and inspection hold/acknowledgement use the call's resolved worktree rather than the
+   run root; `cwd` is part of canonical replay arguments with legacy histories unchanged. Shared writers require both grants `shared-checkout`, a verified canonical Git
    worktree key plus exact `dev:ino` root filesystem identity (aliases/subdirectories collapse;
    distinct linked worktrees differ; non-Git writers refuse; equal path or equal exact root identity
    conflicts, so bind-mount aliases and an active worktree renamed while a worker holds cwd cannot

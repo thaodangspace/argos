@@ -114,8 +114,15 @@ retained. There is no optional sandbox mode or silent fallback.
   missing identity fails closed for unverified legacy live attempts. Confirmed cleanup clears
   only that attempt's current unresolved record atomically while retaining the attempt history.
   Cancellation never claims remote rollback; operator cleanup of the named worker is explicit.
+- **Per-call `cwd` (issue #52).** `ctx.agent` and `ctx.exec` may carry an optional bounded absolute
+  NUL-free `cwd`. Before dispatch and before each launch the daemon resolves `realpath` and checks
+  it against both the frozen allowed roots and current `allowedProjectRoots`; an outside path or a
+  symlink resolving outside is refused `policy_denied` without echoing the path. Omitted `cwd`
+  keeps the run project root. `cwd` is part of replay arguments (old histories replay unchanged),
+  and the frozen resolved call project/checkout binds attempts, queue entries, adoption, cleanup
+  and inspection holds/acknowledgement to the call's worktree instead of the run root.
 - **Checkout ownership, holds and recovery (writable workers candidate).** Coordination uses both
-  the canonical Git worktree path key (symlinks/subdirectories collapse; distinct linked worktrees
+  the canonical Git worktree path key of the call's resolved `cwd` (symlinks/subdirectories collapse; distinct linked worktrees
   differ; non-Git writers refuse) and the exact root filesystem identity (`dev:ino`, captured as
   bigint decimal text without Number coercion). Two requests conflict when their path keys are
   equal or their exact root identities are equal, so bind-mounted aliases of one directory and an
@@ -361,7 +368,7 @@ packages/core/test/e2e/v2/recovery.test.ts`; plus existing v2 suites (`policy`, 
   C compiler and Node-API headers in an unprivileged temp path and unlinked after load; missing
   assets, compiler/headers or accounting fail closed.
 - **Approved commands have operator authority.** `ctx.exec` runs operator-approved programs
-  directly without a shell and outside any sandbox; the workflow cannot choose the program yet the
+  directly without a shell in the authorized call cwd (or run project root) and outside any sandbox; the workflow cannot choose the program yet the
   approved program can modify the checkout or host accessible to the daemon user. `read-only` is a
   scheduling declaration only, never enforcement. Only list trusted `argv` entries in `commands`.
 - **`hc` workers have operator authority.** `read-only` and candidate `shared-checkout` are

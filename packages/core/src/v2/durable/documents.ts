@@ -278,6 +278,11 @@ export type V2HistoryEntryValue = {
   target: string | null;
   /** Frozen resolved write mode for a new agent operation; omitted for legacy or non-agent entries. */
   workerWriteMode?: WorkerWriteMode;
+  /** Frozen resolved per-call project root for a new worker operation; absent on legacy entries. */
+  projectRoot?: string;
+  projectMatchedRoot?: string;
+  /** Frozen per-call checkout identity snapshot; absent on legacy entries. */
+  checkout?: CheckoutIdentitySnapshot;
   /** True when the operation must hold the home-wide canonical checkout exclusively. */
   exclusiveCheckout: boolean;
   /** True once this operation's active-worker reservation has been durably released. */
@@ -435,6 +440,11 @@ function cloneHistoryEntry(entry: V2HistoryEntryValue): V2HistoryEntryValue {
     executor: entry.executor,
     target: entry.target,
     ...(entry.workerWriteMode === undefined ? {} : { workerWriteMode: entry.workerWriteMode }),
+    ...(entry.projectRoot === undefined ? {} : { projectRoot: entry.projectRoot }),
+    ...(entry.projectMatchedRoot === undefined
+      ? {}
+      : { projectMatchedRoot: entry.projectMatchedRoot }),
+    ...(entry.checkout === undefined ? {} : { checkout: { ...entry.checkout } }),
     exclusiveCheckout: entry.exclusiveCheckout,
     reservationReleased: entry.reservationReleased,
     ...(entry.workerReserved === undefined ? {} : { workerReserved: entry.workerReserved }),
