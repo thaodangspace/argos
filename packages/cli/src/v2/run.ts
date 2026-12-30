@@ -20,6 +20,7 @@ import {
   parseCliString,
   parseInputJson,
   validateRequestIdText,
+  validateRunIdText,
   V2_EXIT_OK,
   writeCommandFailure,
   writeJson,
@@ -31,7 +32,7 @@ import type { V2CliIo } from "./validate.js";
 
 const RUN_USAGE = [
   "usage:",
-  "  argos run <file|-> [--input-json <json>] [--request-id <id>] [--home <dir>] [--json]",
+  "  argos run <file|-> [--input-json <json>] [--request-id <id>] [--continue-from <runId>] [--home <dir>] [--json]",
   "",
 ].join("\n");
 
@@ -55,7 +56,7 @@ export async function runRunCommand(
   options: V2CommandOptions = {},
 ): Promise<number> {
   const parsed = parseCliArgs(argv, {
-    valueFlags: ["--input-json", "--request-id", "--home"],
+    valueFlags: ["--input-json", "--request-id", "--continue-from", "--home"],
     booleanFlags: ["--json"],
   });
   const json = parseCliBool(parsed, "--json") || argv.includes("--json");
@@ -82,6 +83,9 @@ export async function runRunCommand(
       explicitRequestId === undefined
         ? `run-${randomBytes(12).toString("hex")}`
         : validateRequestIdText(explicitRequestId);
+    const continueFromRaw = parseCliString(parsed, "--continue-from");
+    const continueFrom =
+      continueFromRaw === undefined ? undefined : validateRunIdText(continueFromRaw);
     const cwd = resolveClientCwd(options.cwd);
     const source = await readWorkflowSource({
       input: inputPath,
@@ -93,6 +97,7 @@ export async function runRunCommand(
       source,
       cwd,
       ...(input === undefined ? {} : { input }),
+      ...(continueFrom === undefined ? {} : { continueFrom }),
     };
     const home = parseCliString(parsed, "--home");
     const call: CallDaemonOptions = {

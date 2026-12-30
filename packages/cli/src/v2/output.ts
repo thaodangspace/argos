@@ -256,6 +256,7 @@ export function exitCodeForV2Error(code: string): number {
     case "policy_denied":
     case "policy_violation":
     case "project_not_allowed":
+    case "run_active":
     case "request_conflict":
     case "limit_broadening":
     case "limit_exceeds_ceiling":

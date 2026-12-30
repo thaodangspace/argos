@@ -137,6 +137,7 @@ import {
   workerAttemptRequestFromHistory,
 } from "./attempts.js";
 import { checkReplayCapacity } from "./budgets.js";
+import { validateContinuationSource } from "./continuation.js";
 import { reconcileCancelledRun, RunLaunchFence } from "./cancel.js";
 import {
   admitCheckoutRequest,
@@ -1609,6 +1610,7 @@ export class V2Host {
           projectRoot: run.projectRoot,
           input: run.input,
           submittedOptions: run.submittedOptions,
+          ...(run.continueFrom === undefined ? {} : { continueFrom: run.continueFrom }),
         },
         sourceSha256: artifact.source.sha256,
       });
@@ -1754,6 +1756,27 @@ export class V2Host {
       assertReceiptPayload(existing, homeIdentity, prepared.requestDigest);
       return this.#priorResult(existing);
     }
+    if (prepared.continueFrom !== undefined) {
+      const oldRunRaw = await this.#harness.snapshot(
+        RunDocumentFamily,
+        prepared.continueFrom,
+        this.#context,
+      );
+      const oldHistoryRaw = await this.#harness.snapshot(
+        HistoryDocumentFamily,
+        prepared.continueFrom,
+        this.#context,
+      );
+      const capacityRaw = await this.#harness.snapshot(CapacityDoc, this.#context);
+      validateContinuationSource({
+        oldRunId: prepared.continueFrom,
+        oldRunRaw,
+        oldHistoryRaw,
+        capacityRaw,
+        newProjectRoot: initialProject.projectRoot,
+        newCheckout: initialCheckout,
+      });
+    }
     const initialLimits = resolveNewAdmissionLimits(prepared, initialPolicy);
     const rawArtifact = await this.#obtainArtifact(prepared.source);
     const artifact = validateArtifactForAdmission(rawArtifact, initialLimits);
@@ -1817,6 +1840,27 @@ export class V2Host {
           return { runId: validatedReceipt.runId, status: existingRun.status };
         }
 
+        if (prepared.continueFrom !== undefined) {
+          const oldRunRaw = (await tx.doc(
+            RunDocumentFamily,
+            prepared.continueFrom,
+            emptyRunDocSeed(),
+          )) as unknown as RunDocumentValue;
+          const oldHistoryRaw = (await tx.doc(
+            HistoryDocumentFamily,
+            prepared.continueFrom,
+            emptyHistoryDocSeed(""),
+          )) as unknown as V2HistoryDocumentValue;
+          const capacityRaw = (await tx.doc(CapacityDoc)) as unknown;
+          validateContinuationSource({
+            oldRunId: prepared.continueFrom,
+            oldRunRaw,
+            oldHistoryRaw,
+            capacityRaw,
+            newProjectRoot: currentProject.projectRoot,
+            newCheckout: currentCheckout,
+          });
+        }
         const currentLimits = resolveNewAdmissionLimits(prepared, currentPolicy);
         const currentArtifact = validateArtifactForAdmission(artifact, currentLimits);
         verifyArtifactSource(currentArtifact, prepared.source);
@@ -1879,6 +1923,7 @@ export class V2Host {
         runDoc.homeIdentity = homeIdentity;
         runDoc.projectRoot = currentProject.projectRoot;
         runDoc.projectMatchedRoot = currentProject.matchedRoot;
+        if (prepared.continueFrom !== undefined) runDoc.continueFrom = prepared.continueFrom;
         runDoc.checkout = copyCheckoutIdentity(currentCheckout);
         runDoc.input = currentInput as unknown as RunDocumentValue["input"];
         runDoc.submittedOptions = prepared.submittedOptions as unknown as RunDocumentValue["submittedOptions"];

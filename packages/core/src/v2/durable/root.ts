@@ -64,7 +64,13 @@ import {
   validateJsonValue,
 } from "../json.js";
 import { validatePolicyLimits, type V2PolicyLimits } from "../limits.js";
-import type { PolicySnapshotValue, WorkerWriteMode } from "../policy.js";
+import {
+  requireFrozenCommandGrant,
+  samePolicyCommand,
+  type PolicyCommandValue,
+  type PolicySnapshotValue,
+  type WorkerWriteMode,
+} from "../policy.js";
 import {
   decodeHelperResponseFrame,
   encodeHelperRequestFrame,
@@ -107,7 +113,12 @@ import {
   recordUnresolvedWorker,
   recordWorkerAttemptIntent,
 } from "./attempts.js";
-import { requireCheckoutIdentity, copyCheckoutIdentity, type CheckoutIdentitySnapshot } from "./checkout.js";
+import {
+  requireCheckoutIdentity,
+  copyCheckoutIdentity,
+  sameCheckoutIdentity,
+  type CheckoutIdentitySnapshot,
+} from "./checkout.js";
 import {
   EventsDocumentFamily,
   GateDocumentFamily,
@@ -152,6 +163,7 @@ import {
   gateIdForOperation,
   pendingGateDocument,
   validateGateDocument,
+  validateGateHistoryConsistency,
 } from "./gates.js";
 import {
   sleepEffectiveUntil,
@@ -462,6 +474,15 @@ function validateRunDoc(run: unknown, runId: string): RunDocumentValue {
   }
   if (typeof record.status !== "string" || typeof record.cursor !== "number") {
     throw new ArgosV2Error("invalid_run_state", "stored run document shape is invalid");
+  }
+  if (
+    record.continueFrom !== undefined &&
+    (typeof record.continueFrom !== "string" ||
+      record.continueFrom.length === 0 ||
+      record.continueFrom.length > 128 ||
+      record.continueFrom.includes("\0"))
+  ) {
+    throw new ArgosV2Error("invalid_run_state", "stored run continueFrom is invalid");
   }
   return record as RunDocumentValue;
 }
@@ -1419,6 +1440,285 @@ function execCommandNameOfArgs(args: JsonValue): string | undefined {
   return typeof command === "string" ? command : undefined;
 }
 
+interface ContinuationCopyCandidate {
+  readonly command: CommandEnvelope;
+  readonly oldEntry: V2HistoryEntryValue;
+  readonly oldGateDoc?: GateDocumentValue;
+}
+
+function branchPrefixCopied(history: V2HistoryDocumentValue, branchPath: string): boolean {
+  if (
+    history.entries.some(
+      (entry) => entry.branchPath === branchPath && entry.copiedFromRunId === undefined,
+    )
+  ) {
+    return false;
+  }
+  if (branchPath === "") return true;
+  let parentPath = "";
+  for (const segment of branchPath.split("/")) {
+    const match = /^(\d+)\.(\d+)$/u.exec(segment);
+    if (match === null) return false;
+    const parentOrdinal = Number(match[1]);
+    const container = history.entries.find(
+      (entry) => entry.branchPath === parentPath && entry.ordinal === parentOrdinal,
+    );
+    if (
+      container === undefined ||
+      container.kind !== "parallel" ||
+      container.copiedFromRunId === undefined
+    ) {
+      return false;
+    }
+    parentPath = parentPath === "" ? segment : `${parentPath}/${segment}`;
+  }
+  return true;
+}
+
+function continuationExecDefinitionMatches(
+  command: Extract<CommandEnvelope, { readonly kind: "exec" }>,
+  oldRunPolicy: PolicySnapshotValue | undefined,
+  newRunPolicy: PolicySnapshotValue,
+): boolean {
+  const commandName = execCommandNameOfArgs(command.args as unknown as JsonValue);
+  if (commandName === undefined || oldRunPolicy === undefined) return false;
+  let oldDefinition: PolicyCommandValue;
+  let newDefinition: PolicyCommandValue;
+  try {
+    oldDefinition = requireFrozenCommandGrant(oldRunPolicy, commandName);
+    newDefinition = requireFrozenCommandGrant(newRunPolicy, commandName);
+  } catch {
+    return false;
+  }
+  if (!samePolicyCommand(oldDefinition, newDefinition)) return false;
+  let normalizedArgs: ReturnType<typeof normalizeExecCommandArgs>;
+  try {
+    normalizedArgs = normalizeExecCommandArgs(command.args as unknown as JsonValue);
+  } catch {
+    return false;
+  }
+  const oldArgv = [...oldDefinition.argv, ...(oldDefinition.allowArgs ? normalizedArgs.args : [])];
+  const newArgv = [...newDefinition.argv, ...(newDefinition.allowArgs ? normalizedArgs.args : [])];
+  return (
+    oldArgv.length === newArgv.length &&
+    oldArgv.every((value, index) => value === newArgv[index])
+  );
+}
+
+function copyResultMatchesLimits(
+  candidate: ContinuationCopyCandidate,
+  maxResultBytes: number,
+): boolean {
+  const result = candidate.oldEntry.result;
+  if (candidate.command.kind === "agent") {
+    if (result === null) return false;
+    try {
+      validateJsonValue(result, {
+        maxDepth: JSON_MAX_DEPTH,
+        maxBytes: Math.min(maxResultBytes, 65_536),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (candidate.command.kind === "exec") {
+    if (result === null) return false;
+    try {
+      validateExecResultValue(result, maxResultBytes);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function selectContinuationCopies(
+  commands: readonly CommandEnvelope[],
+  newHistory: V2HistoryDocumentValue,
+  oldHistory: V2HistoryDocumentValue,
+  oldRunPolicy: PolicySnapshotValue | undefined,
+  newRunPolicy: PolicySnapshotValue,
+  oldRunId: string,
+  runtime: RootRuntime,
+  context: Context,
+): Promise<ContinuationCopyCandidate[]> {
+  const oldEntriesByKey = new Map(oldHistory.entries.map((entry) => [entry.key, entry]));
+  const candidates: ContinuationCopyCandidate[] = [];
+  for (const command of commands) {
+    if (!branchPrefixCopied(newHistory, command.branchPath)) continue;
+    if (newHistory.entries.some((entry) => entry.key === operationKey(command))) continue;
+    const oldKey = `${oldRunId}:${command.branchPath}:${String(command.ordinal)}`;
+    const oldEntry = oldEntriesByKey.get(oldKey);
+    if (
+      oldEntry === undefined ||
+      oldEntry.status !== "settled" ||
+      oldEntry.kind !== command.kind ||
+      oldEntry.branchPath !== command.branchPath ||
+      oldEntry.ordinal !== command.ordinal ||
+      oldEntry.argDigest !== command.argDigest ||
+      oldEntry.schemaDigest !== command.schemaDigest
+    ) {
+      continue;
+    }
+    if (command.kind === "agent") {
+      if (isSessionAgentEntry(oldEntry) || command.args.session === true) continue;
+    } else if (command.kind === "exec") {
+      if (!continuationExecDefinitionMatches(command, oldRunPolicy, newRunPolicy)) continue;
+    } else if (command.kind === "parallel") {
+      if (
+        oldEntry.branchCount !== command.branchCount ||
+        oldEntry.concurrency !== command.concurrency
+      ) {
+        continue;
+      }
+    } else if (command.kind === "sleep" && oldEntry.wakeAt === null) {
+      continue;
+    }
+    if (command.kind === "gate") {
+      if (oldEntry.gateId === null) continue;
+      const gateRaw = await runtime.snapshot(
+        GateDocumentFamily,
+        gateDocumentKey(oldRunId, oldEntry.gateId),
+        context,
+      );
+      if (gateRaw === undefined || (gateRaw as unknown as GateDocumentValue).runId === "") continue;
+      let oldGateDoc: GateDocumentValue;
+      try {
+        oldGateDoc = validateGateDocument(gateRaw, {
+          runId: oldRunId,
+          gateId: oldEntry.gateId,
+        });
+        validateGateHistoryConsistency(oldGateDoc, oldEntry);
+      } catch {
+        continue;
+      }
+      if (oldGateDoc.status !== "decided") continue;
+      candidates.push({ command, oldEntry, oldGateDoc });
+      continue;
+    }
+    candidates.push({ command, oldEntry });
+  }
+  return candidates;
+}
+
+function copyAuthorizationMatches(
+  candidate: ContinuationCopyCandidate,
+  authorization: V2DispatchAuthorizationEntry,
+): boolean {
+  if (candidate.command.kind !== "agent" && candidate.command.kind !== "exec") return true;
+  if (candidate.oldEntry.executor !== null && candidate.oldEntry.executor !== authorization.executor) {
+    return false;
+  }
+  if (candidate.oldEntry.target !== null && candidate.oldEntry.target !== authorization.target) {
+    return false;
+  }
+  if (
+    candidate.oldEntry.workerWriteMode !== undefined &&
+    candidate.oldEntry.workerWriteMode !== authorization.workerWriteMode
+  ) {
+    return false;
+  }
+  let explicitCwd = false;
+  try {
+    explicitCwd =
+      candidate.command.kind === "agent"
+        ? normalizeAgentCommandArgs(candidate.command.args).cwd !== undefined
+        : normalizeExecCommandArgs(candidate.command.args).cwd !== undefined;
+  } catch {
+    return false;
+  }
+  const oldEntry = candidate.oldEntry;
+  const oldHasCallTarget =
+    oldEntry.projectRoot !== undefined ||
+    oldEntry.projectMatchedRoot !== undefined ||
+    oldEntry.checkout !== undefined;
+  if (explicitCwd || oldHasCallTarget) {
+    if (
+      oldEntry.projectRoot === undefined ||
+      oldEntry.projectMatchedRoot === undefined ||
+      oldEntry.checkout === undefined ||
+      authorization.projectRoot !== oldEntry.projectRoot ||
+      authorization.projectMatchedRoot !== oldEntry.projectMatchedRoot ||
+      authorization.checkout === undefined ||
+      !sameCheckoutIdentity(oldEntry.checkout, authorization.checkout)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildCopiedHistoryEntry(input: {
+  readonly runId: string;
+  readonly invocationId: string;
+  readonly oldRunId: string;
+  readonly command: CommandEnvelope;
+  readonly oldEntry: V2HistoryEntryValue;
+  readonly authorization: V2DispatchAuthorizationEntry;
+}): V2HistoryEntryValue {
+  const { command, oldEntry, authorization } = input;
+  const key = operationKey(command);
+  const isWorker = command.kind === "agent" || command.kind === "exec";
+  let workerWriteMode: WorkerWriteMode | undefined;
+  if (isWorker) {
+    if (!isAgentWriteMode(authorization.workerWriteMode)) {
+      throw new ArgosV2Error(
+        "invalid_run_state",
+        "copied worker authorization is missing its resolved write mode",
+      );
+    }
+    workerWriteMode = authorization.workerWriteMode;
+  }
+  const explicitCwd = Object.prototype.hasOwnProperty.call(
+    command.args as unknown as Record<string, unknown>,
+    "cwd",
+  );
+  return {
+    key,
+    invocationId: input.invocationId,
+    branchPath: command.branchPath,
+    ordinal: command.ordinal,
+    kind: command.kind,
+    args: command.args as unknown as JsonValue,
+    schema: command.kind === "agent" ? (command.schema as unknown as JsonValue) : null,
+    argDigest: command.argDigest,
+    schemaDigest: command.kind === "agent" ? command.schemaDigest : null,
+    executor: isWorker ? authorization.executor : null,
+    target: isWorker ? authorization.target : null,
+    ...(workerWriteMode === undefined ? {} : { workerWriteMode }),
+    ...(explicitCwd &&
+    authorization.projectRoot !== undefined &&
+    authorization.projectMatchedRoot !== undefined &&
+    authorization.checkout !== undefined
+      ? {
+          projectRoot: authorization.projectRoot,
+          projectMatchedRoot: authorization.projectMatchedRoot,
+          checkout: copyCheckoutIdentity(authorization.checkout),
+        }
+      : {}),
+    exclusiveCheckout: isWorker ? authorization.exclusiveCheckout === true : false,
+    reservationReleased: true,
+    branchCount: command.kind === "parallel" ? command.branchCount : null,
+    concurrency: command.kind === "parallel" ? command.concurrency : null,
+    gateId: command.kind === "gate" ? gateIdForOperation(key) : null,
+    wakeAt: command.kind === "sleep" ? (oldEntry.wakeAt as number) : null,
+    status: "settled",
+    attempt: isWorker ? 1 : 0,
+    attempts: isWorker ? 1 : 0,
+    childTaskId: null,
+    launchIds: isWorker ? [`${key}#1`] : [],
+    result:
+      oldEntry.result === null
+        ? null
+        : (JSON.parse(JSON.stringify(oldEntry.result)) as JsonValue),
+    failure: null,
+    copiedFromRunId: input.oldRunId,
+    attemptFailures: [],
+  };
+}
+
 function newOperationEntry(
   runId: string,
   command: Extract<CommandEnvelope, { readonly kind: "agent" | "exec" }>,
@@ -1857,6 +2157,437 @@ export function createWorkflowRootTaskDefinition(
         }
         const commands = validated.commands ?? [];
         const pendingKeys = validated.pendingKeys ?? [];
+        if (commands.length > 0 && typeof docs.run.continueFrom === "string") {
+          const oldRunId = docs.run.continueFrom;
+          const oldHistoryRaw = await rootRuntime.snapshot(HistoryDocumentFamily, oldRunId, context);
+          const oldRunRaw = await rootRuntime.snapshot(RunDocumentFamily, oldRunId, context);
+          let oldHistory: V2HistoryDocumentValue | undefined;
+          let oldRun: RunDocumentValue | undefined;
+          try {
+            if (
+              oldHistoryRaw !== undefined &&
+              (oldHistoryRaw as unknown as V2HistoryDocumentValue).runId === oldRunId
+            ) {
+              oldHistory = validateHistoryDocument(
+                JSON.parse(JSON.stringify(oldHistoryRaw)) as unknown,
+                oldRunId,
+              );
+            }
+            if (oldRunRaw !== undefined) {
+              oldRun = validateRunDoc(
+                JSON.parse(JSON.stringify(oldRunRaw)) as unknown,
+                oldRunId,
+              );
+            }
+          } catch {
+            oldHistory = undefined;
+            oldRun = undefined;
+          }
+          if (oldHistory === undefined || oldRun === undefined) {
+            await commitTerminalFailure(
+              rootRuntime,
+              context,
+              services,
+              runId,
+              failure("invalid_run_state", "the continued-from source history is missing or invalid"),
+            );
+            return;
+          }
+          const copyCandidates = await selectContinuationCopies(
+            commands,
+            docs.history,
+            oldHistory,
+            oldRun.policy as PolicySnapshotValue,
+            docs.run.policy as PolicySnapshotValue,
+            oldRunId,
+            rootRuntime,
+            context,
+          );
+          if (copyCandidates.length > 0) {
+            const preAuthorization = await services.dispatchAuthorization(
+              docs.run,
+              docs.history,
+              copyCandidates.map((candidate) => candidate.command),
+            );
+            if (preAuthorization.ok) {
+              const preFiltered = copyCandidates.filter((candidate, index) => {
+                const authorization = preAuthorization.authorizations[index];
+                return (
+                  authorization !== undefined &&
+                  copyAuthorizationMatches(candidate, authorization) &&
+                  copyResultMatchesLimits(candidate, authorization.limits.maxResultBytes)
+                );
+              });
+              if (preFiltered.length > 0) {
+                await rootRuntime.commit(async (tx: Tx) => {
+                  const drafts = await loadDraftDocs(tx, runId);
+                  validateDraftDocs(drafts, runId);
+                  if (isTerminalStatus(drafts.history.status) || drafts.history.fence.cancelled) {
+                    return responselessAbort();
+                  }
+                  const commitNow = services.now();
+                  const baseLimits = limitsForRun(drafts.run);
+                  const failTerminalDispatch = async (
+                    fail: Failure,
+                    limits: V2PolicyLimits,
+                  ): Promise<NextTaskState<V2RootCheckpoint, V2RootTaskResult>> => {
+                    appendStartedEvent(drafts.history, drafts.events, commitNow, limits);
+                    markRunFailed(drafts.history, drafts.run, drafts.events, fail, commitNow, limits);
+                    await signalPendingWaitStop(tx, drafts.history);
+                    await releaseTerminalActiveWorkers(tx, drafts.history);
+                    return terminalOutcomeFromHistory(drafts.history);
+                  };
+                  if (deadlineElapsed(drafts.history, commitNow)) {
+                    return await failTerminalDispatch(
+                      { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+                      baseLimits,
+                    );
+                  }
+                  if (evaluationHistorySignature(drafts.history) !== evaluatedHistorySignature) {
+                    return {
+                      status: "running",
+                      checkpoint: { version: 1, phase: "evaluate", step: step + 1 },
+                    };
+                  }
+                  const existingFrontier = await inspectWaitFrontier(tx, drafts.history);
+                  if (existingFrontier.pendingTerminal) {
+                    return {
+                      status: "running",
+                      checkpoint: { version: 1, phase: "settle", step },
+                    };
+                  }
+                  const freshHistory = validateHistoryDocument(
+                    JSON.parse(JSON.stringify(drafts.history)) as unknown,
+                    runId,
+                  );
+                  const stillValid: ContinuationCopyCandidate[] = [];
+                  const plannedOrdinals = new Map<string, number>();
+                  for (const candidate of preFiltered) {
+                    const command = candidate.command;
+                    const key = operationKey(command);
+                    const branchCount = freshHistory.entries.filter(
+                      (entry) => entry.branchPath === command.branchPath,
+                    ).length;
+                    const nextOrdinal = plannedOrdinals.get(command.branchPath) ?? branchCount;
+                    const branchError = checkBranchInHistory(freshHistory, command.branchPath);
+                    const digestMatches =
+                      canonicalJsonDigest(command.args, { maxDepth: JSON_MAX_DEPTH }) ===
+                        command.argDigest &&
+                      (command.kind === "agent"
+                        ? schemaDigest(command.schema) === command.schemaDigest
+                        : command.schemaDigest === null);
+                    if (
+                      command.runId !== runId ||
+                      command.invocationId !== invocationId ||
+                      command.ordinal !== nextOrdinal ||
+                      !digestMatches ||
+                      branchError !== null ||
+                      freshHistory.entries.some((entry) => entry.key === key)
+                    ) {
+                      return await failTerminalDispatch(
+                        {
+                          code: "nondeterministic_workflow",
+                          message:
+                            branchError ??
+                            "copied command frontier or digest does not match its committed history",
+                        },
+                        baseLimits,
+                      );
+                    }
+                    if (!branchPrefixCopied(freshHistory, command.branchPath)) continue;
+                    plannedOrdinals.set(command.branchPath, nextOrdinal + 1);
+                    stillValid.push(candidate);
+                  }
+                  if (stillValid.length === 0) {
+                    return {
+                      status: "running",
+                      checkpoint: { version: 1, phase: "evaluate", step: step + 1 },
+                    };
+                  }
+                  const authorizationResult = await services.dispatchAuthorization(
+                    drafts.run,
+                    freshHistory,
+                    stillValid.map((candidate) => candidate.command),
+                  );
+                  if (!authorizationResult.ok) {
+                    if ("suspend" in authorizationResult) {
+                      appendStartedEvent(drafts.history, drafts.events, commitNow, baseLimits);
+                      markRunSuspended(
+                        drafts.history,
+                        drafts.run,
+                        drafts.events,
+                        authorizationResult.suspend,
+                        commitNow,
+                        baseLimits,
+                      );
+                      return {
+                        status: "sleeping",
+                        signals: [V2_ROOT_RESUME_SIGNAL.key(runId)],
+                        checkpoint: { version: 1, phase: "evaluate", step },
+                      };
+                    }
+                    return await failTerminalDispatch(
+                      validatedFailure(authorizationResult.fatal, "dispatch authorization failed"),
+                      baseLimits,
+                    );
+                  }
+                  if (authorizationResult.authorizations.length !== stillValid.length) {
+                    return await failTerminalDispatch(
+                      { code: "internal_error", message: "dispatch authorization count mismatch" },
+                      baseLimits,
+                    );
+                  }
+                  const authorized: Array<{
+                    readonly candidate: ContinuationCopyCandidate;
+                    readonly authorization: V2DispatchAuthorizationEntry;
+                  }> = [];
+                  for (let index = 0; index < stillValid.length; index += 1) {
+                    const candidate = stillValid[index] as ContinuationCopyCandidate;
+                    const authorization = authorizationResult.authorizations[index] as
+                      | V2DispatchAuthorizationEntry
+                      | undefined;
+                    if (authorization === undefined) continue;
+                    if (!copyAuthorizationMatches(candidate, authorization)) continue;
+                    if (
+                      !copyResultMatchesLimits(
+                        candidate,
+                        authorization.limits.maxResultBytes,
+                      )
+                    ) {
+                      continue;
+                    }
+                    authorized.push({ candidate, authorization });
+                  }
+                  if (authorized.length === 0) {
+                    return {
+                      status: "running",
+                      checkpoint: { version: 1, phase: "evaluate", step: step + 1 },
+                    };
+                  }
+                  const newGateDrafts = new Map<
+                    string,
+                    { readonly draft: GateDocumentValue; readonly value: GateDocumentValue }
+                  >();
+                  for (const { candidate } of authorized) {
+                    if (candidate.command.kind !== "gate") continue;
+                    const key = operationKey(candidate.command);
+                    const gateId = gateIdForOperation(key);
+                    const gateDraft = (await tx.doc(
+                      GateDocumentFamily,
+                      gateDocumentKey(runId, gateId),
+                      emptyGateDocSeed(),
+                    )) as unknown as GateDocumentValue;
+                    if (gateDraft.runId !== "" || gateDraft.gateId !== "") {
+                      return await failTerminalDispatch(
+                        { code: "invalid_run_state", message: "copied gate document already exists" },
+                        baseLimits,
+                      );
+                    }
+                    const oldGateDoc = candidate.oldGateDoc;
+                    if (oldGateDoc === undefined) {
+                      return await failTerminalDispatch(
+                        { code: "invalid_run_state", message: "copied gate document is missing" },
+                        baseLimits,
+                      );
+                    }
+                    let value: GateDocumentValue;
+                    try {
+                      value = validateGateDocument(
+                        {
+                          version: 1,
+                          runId,
+                          gateId,
+                          operationKey: key,
+                          invocationId,
+                          branchPath: candidate.command.branchPath,
+                          ordinal: candidate.command.ordinal,
+                          question: candidate.command.args.question,
+                          choices: [...candidate.command.args.choices],
+                          status: "decided",
+                          decision: oldGateDoc.decision,
+                          comment: oldGateDoc.comment,
+                          clientRequestId: null,
+                          decidedAt: oldGateDoc.decidedAt,
+                          decidedBy: oldGateDoc.decidedBy,
+                          decidedVia: oldGateDoc.decidedVia,
+                          createdAt: commitNow,
+                        },
+                        { runId, gateId },
+                      );
+                    } catch {
+                      return await failTerminalDispatch(
+                        { code: "invalid_run_state", message: "copied gate document is invalid" },
+                        baseLimits,
+                      );
+                    }
+                    newGateDrafts.set(key, { draft: gateDraft, value });
+                  }
+                  let reservations = { ...drafts.history.reservations };
+                  const copiedEntries: V2HistoryEntryValue[] = [];
+                  for (const { candidate, authorization } of authorized) {
+                    const commandLimits = authorization.limits;
+                    if (reservations.operations + 1 > commandLimits.maxOperations) {
+                      return await failTerminalDispatch(
+                        {
+                          code: "operation_limit",
+                          message: `run operation limit ${String(commandLimits.maxOperations)} reached`,
+                        },
+                        commandLimits,
+                      );
+                    }
+                    const isWorker =
+                      candidate.command.kind === "agent" || candidate.command.kind === "exec";
+                    if (isWorker) {
+                      const attemptCap =
+                        commandLimits.maxAttemptsPerCall *
+                        Math.max(1, commandLimits.maxOperations);
+                      if (reservations.attempts + 1 > attemptCap) {
+                        return await failTerminalDispatch(
+                          { code: "attempt_limit", message: "run attempt budget is exhausted" },
+                          commandLimits,
+                        );
+                      }
+                    }
+                    reservations = {
+                      ...reservations,
+                      operations: reservations.operations + 1,
+                      ...(isWorker
+                        ? {
+                            workers: reservations.workers + 1,
+                            attempts: reservations.attempts + 1,
+                          }
+                        : {}),
+                    };
+                    let entry: V2HistoryEntryValue;
+                    try {
+                      entry = buildCopiedHistoryEntry({
+                        runId,
+                        invocationId,
+                        oldRunId,
+                        command: candidate.command,
+                        oldEntry: candidate.oldEntry,
+                        authorization,
+                      });
+                    } catch {
+                      return await failTerminalDispatch(
+                        {
+                          code: "invalid_run_state",
+                          message: "copied operation authorization is invalid",
+                        },
+                        baseLimits,
+                      );
+                    }
+                    copiedEntries.push(entry);
+                  }
+                  const tentativeEntries = [...drafts.history.entries, ...copiedEntries];
+                  const plannedDeadline = plannedDeadlineState(
+                    drafts.history,
+                    tentativeEntries,
+                    commitNow,
+                  );
+                  const pendingEntries = drafts.history.entries.filter(
+                    (entry) => entry.status === "pending",
+                  );
+                  const tentativeHistory: V2HistoryDocumentValue = {
+                    ...(JSON.parse(JSON.stringify(drafts.history)) as V2HistoryDocumentValue),
+                    status:
+                      drafts.history.status === "suspended"
+                        ? "suspended"
+                        : pendingEntries.length > 0
+                          ? deriveActiveRunStatus({
+                              ...(JSON.parse(
+                                JSON.stringify(drafts.history),
+                              ) as V2HistoryDocumentValue),
+                              entries: tentativeEntries,
+                            })
+                          : "running",
+                    cursor: drafts.history.cursor + (drafts.history.started ? 0 : 1),
+                    updatedAt: commitNow,
+                    deadlineAt: plannedDeadline.deadlineAt,
+                    ...(plannedDeadline.deadlinePausedAt === undefined
+                      ? {}
+                      : { deadlinePausedAt: plannedDeadline.deadlinePausedAt }),
+                    entries: tentativeEntries,
+                    reservations,
+                  };
+                  if (plannedDeadline.deadlinePausedAt === undefined) {
+                    delete (tentativeHistory as { deadlinePausedAt?: number }).deadlinePausedAt;
+                  }
+                  try {
+                    validateHistoryDocument(
+                      JSON.parse(JSON.stringify(tentativeHistory)) as unknown,
+                      runId,
+                    );
+                  } catch {
+                    return await failTerminalDispatch(
+                      { code: "invalid_run_state", message: "copied operation history is invalid" },
+                      baseLimits,
+                    );
+                  }
+                  const effectiveLimits =
+                    authorized[0]?.authorization.limits ?? baseLimits;
+                  let tentativeBytes: number;
+                  try {
+                    tentativeBytes = historyDocumentBytes(tentativeHistory);
+                  } catch {
+                    return await failTerminalDispatch(
+                      { code: "invalid_run_state", message: "copied operation history is not finite JSON" },
+                      effectiveLimits,
+                    );
+                  }
+                  const replayFailure = checkReplayCapacity(tentativeBytes, effectiveLimits, false);
+                  if (replayFailure !== null) {
+                    return await failTerminalDispatch(replayFailure, effectiveLimits);
+                  }
+                  const wasDeadlinePaused = drafts.history.deadlinePausedAt !== undefined;
+                  applyDeadlineState(drafts.history, drafts.run, plannedDeadline);
+                  if (!wasDeadlinePaused && plannedDeadline.deadlinePausedAt !== undefined) {
+                    await signalPendingGatePause(tx, drafts.history);
+                  }
+                  appendStartedEvent(drafts.history, drafts.events, commitNow, effectiveLimits);
+                  for (const entry of copiedEntries) drafts.history.entries.push(entry);
+                  drafts.history.reservations = reservations;
+                  for (const entry of newGateDrafts.values()) {
+                    Object.assign(entry.draft, entry.value, { choices: [...entry.value.choices] });
+                  }
+                  if (drafts.history.status !== "suspended") {
+                    drafts.history.status =
+                      pendingEntries.length > 0
+                        ? deriveActiveRunStatus(drafts.history)
+                        : "running";
+                  }
+                  drafts.history.updatedAt = commitNow;
+                  drafts.run.status = drafts.history.status;
+                  drafts.run.updatedAt = commitNow;
+                  projectHistoryOntoRun(drafts.history, drafts.run);
+                  drafts.run.cursor = drafts.history.cursor;
+                  if (pendingEntries.length > 0 && drafts.history.status === "suspended") {
+                    const pendingIds = drafts.history.entries
+                      .filter(
+                        (entry) => entry.status === "pending" && entry.childTaskId !== null,
+                      )
+                      .map((entry) => Number(entry.childTaskId))
+                      .filter(
+                        (id): id is number => Number.isInteger(id) && id > 0,
+                      ) as TaskId<V2OperationTaskResult>[];
+                    return {
+                      status: "waiting",
+                      on: unionWaitIds(pendingIds, existingFrontier.settledWaitLiveIds),
+                      policy: "any",
+                      checkpoint: { version: 1, phase: "settle", step: step + 1 },
+                    };
+                  }
+                  return {
+                    status: "running",
+                    checkpoint: { version: 1, phase: "evaluate", step: step + 1 },
+                  };
+                }, context);
+                services.notifyWorkChanged?.();
+                return;
+              }
+            }
+          }
+        }
         if (commands.length === 0) {
           const pendingEntries = docs.history.entries.filter(
             (entry) =>

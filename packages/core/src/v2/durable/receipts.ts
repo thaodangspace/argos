@@ -46,6 +46,7 @@ export function requestDigestFor(input: {
   readonly projectRoot: string;
   readonly input: JsonValue;
   readonly options: JsonValue;
+  readonly continueFrom?: string;
 }): string {
   return canonicalJsonDigest(
     {
@@ -54,6 +55,8 @@ export function requestDigestFor(input: {
       source: input.sourceSha256,
       input: input.input,
       options: input.options,
+      // Omitted for legacy payloads so their persisted receipt digests verify unchanged.
+      ...(input.continueFrom === undefined ? {} : { continueFrom: input.continueFrom }),
     },
     { maxDepth: JSON_MAX_DEPTH },
   );
@@ -150,6 +153,7 @@ export function verifyReceiptTrustedRecord(input: {
     readonly projectRoot: string;
     readonly input: JsonValue;
     readonly submittedOptions: JsonValue;
+    readonly continueFrom?: string;
   };
   readonly sourceSha256: string;
 }): void {
@@ -178,6 +182,7 @@ export function verifyReceiptTrustedRecord(input: {
       projectRoot: run.projectRoot,
       input: run.input,
       options: run.submittedOptions,
+      ...(run.continueFrom === undefined ? {} : { continueFrom: run.continueFrom }),
     });
   } catch {
     invalidReceipt("trusted run record payload cannot be digest-checked");

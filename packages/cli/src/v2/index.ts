@@ -27,7 +27,7 @@ const USAGE = [
   "argos — durable TypeScript workflows for agents",
   "usage:",
   "  argos validate <file|-> [--json]",
-  "  argos run <file|-> [--input-json <json>] [--request-id <id>] [--home <dir>] [--json]",
+  "  argos run <file|-> [--input-json <json>] [--request-id <id>] [--continue-from <runId>] [--home <dir>] [--json]",
   "  argos ls [--home <dir>] [--json]",
   "  argos status <runId> [--home <dir>] [--json]",
   "  argos cancel <runId> [--home <dir>] [--json]",

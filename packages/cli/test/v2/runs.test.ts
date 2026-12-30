@@ -125,6 +125,18 @@ describe("v2 Phase 11 CLI run validation and submission", () => {
     const unknownIo = captureIo();
     expect(await runRunCommand(["--bogus", "--json"], unknownIo.io, options)).toBe(2);
 
+    const badContinueIo = captureIo();
+    expect(
+      await runRunCommand(
+        ["workflow.ts", "--continue-from", "x".repeat(129), "--json"],
+        badContinueIo.io,
+        options,
+      ),
+    ).toBe(2);
+    expect((JSON.parse(badContinueIo.stdout) as Record<string, unknown>)["code"]).toBe(
+      "invalid_request",
+    );
+
     expect(daemon.calls).toHaveLength(0);
     expect(existsSync(join(dir, "v2home"))).toBe(false);
   });
@@ -197,6 +209,24 @@ describe("v2 Phase 11 CLI run validation and submission", () => {
     const autoParams = autonDaemon.calls[0]?.params as Record<string, unknown>;
     expect(autoParams["requestId"]).toMatch(/^run-[0-9a-f]{24}$/u);
     expect(autoParams["input"]).toBeUndefined();
+
+    const continueDaemon = fakeDaemon(() => ({ runId: "run-next", status: "queued" }));
+    const continueIo = captureIo();
+    expect(
+      await runRunCommand(
+        ["workflow.ts", "--continue-from", "run-prev", "--request-id", "req-next", "--json"],
+        continueIo.io,
+        { cwd: project, callDaemon: continueDaemon.callDaemon as never },
+      ),
+    ).toBe(0);
+    expect(continueDaemon.calls[0]?.params).toMatchObject({
+      requestId: "req-next",
+      cwd: realProject,
+      continueFrom: "run-prev",
+    });
+    const helpIo = captureIo();
+    expect(await runRunCommand(["--help"], helpIo.io, { cwd: project })).toBe(0);
+    expect(helpIo.stdout).toContain("--continue-from <runId>");
   });
 });
 

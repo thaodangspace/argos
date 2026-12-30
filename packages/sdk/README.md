@@ -191,6 +191,41 @@ lost reply, argos adopts the unique labelled terminal or suspends `launch_uncert
 sends the message twice. See
 [`docs/v2-policy.md`](docs/v2-policy.md) and [`docs/argos-v2.md`](docs/argos-v2.md).
 
+## Continuing a new run from an earlier run (issue #57)
+
+A new run can reuse the settled results of an earlier immutable run in the same project:
+
+```sh
+argos run plan.ts --input-json '{"goal":"Review the login flow"}' \
+  --continue-from <runId> --request-id review-43 --json
+```
+
+The new run has its own ID, frozen source/artifact, input, limits, policy snapshot and request
+receipt, and records the source run ID; the old run is never modified. Argos compares new
+operations with the old history in order per workflow branch (including `ctx.parallel` branches).
+While kind and canonical arguments (including role, prompt, schema, write intent, `cwd`,
+`timeoutMs`, input-derived arguments and exec/gate/sleep arguments) are equal and the old result is
+settled, the new run copies the stored result and starts no worker. At the first difference, and
+for every later operation in that branch, the operation runs again; other parallel branches keep
+their own copied prefixes. Only successful settled results are copied: failed, pending or uncertain
+operations are never reused, and session sends (`ctx.session`) are not copied so private resume IDs
+are never transferred between runs.
+
+Copied operations still consume the new run's own operation/attempt budgets, replay-byte limits
+and current operator policy/project/checkout checks; removed roles or revoked projects fail rather
+than reusing stale results. `argos run --continue-from` is refused `run_active` while the source run
+is non-terminal or has an unresolved worker, active worker or held checkout, `run_unknown` for a
+missing source run, and `project_not_allowed` when the source belongs to another project/checkout.
+The same `--request-id` and identical payload replay idempotently; a changed payload or different
+`--continue-from` is `request_conflict`.
+
+**Argos copies results, not files.** The checkout is not rolled back or rewritten: before relying
+on continued work, the operator must ensure the project checkout still agrees with the copied
+results (for example, it has not been reset, switched or edited incompatibly after the source run).
+`status --json` reports `run.continueFromRunId` and each copied operation's `copiedFromRunId`
+(human `status` prints `continuedFrom=`/`copiedFrom=`); prompts, results, comments and source stay
+private.
+
 ## Writable workers on a shared checkout (candidate)
 
 The operator policy field `workers.write` is the maximum access granted to **every authorized role

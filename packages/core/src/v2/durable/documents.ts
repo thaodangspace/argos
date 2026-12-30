@@ -46,6 +46,8 @@ export type RunDocumentValue = {
   homeIdentity: string;
   projectRoot: string;
   projectMatchedRoot: string;
+  /** Earlier immutable run whose settled operation prefix may be reused (issue #57). */
+  continueFrom?: string;
   /** Versioned private checkout identity snapshot; absent only on legacy pre-Phase-3 runs. */
   checkout?: CheckoutIdentitySnapshot;
   input: JsonValue;
@@ -155,6 +157,7 @@ export const RunDocumentFamily = defineDocFamily<RunDocumentValue, RunDocumentVa
     homeIdentity: seed.homeIdentity,
     projectRoot: seed.projectRoot,
     projectMatchedRoot: seed.projectMatchedRoot,
+    ...(seed.continueFrom === undefined ? {} : { continueFrom: seed.continueFrom }),
     ...(seed.checkout === undefined ? {} : { checkout: { ...seed.checkout } }),
     input: seed.input,
     submittedOptions: seed.submittedOptions,
@@ -316,6 +319,8 @@ export type V2HistoryEntryValue = {
   failure: Failure | null;
   /** Private worker-returned resume ID for a settled session send; never projected publicly. */
   sessionResumeId?: string;
+  /** Source run id when this settled result was copied by `--continue-from`; absent otherwise. */
+  copiedFromRunId?: string;
   attemptFailures: Array<{ attempt: number; launchId: string; failure: Failure }>;
 };
 
@@ -480,6 +485,7 @@ function cloneHistoryEntry(entry: V2HistoryEntryValue): V2HistoryEntryValue {
     result: entry.result === null ? null : (JSON.parse(JSON.stringify(entry.result)) as JsonValue),
     failure: cloneFailure(entry.failure),
     ...(entry.sessionResumeId === undefined ? {} : { sessionResumeId: entry.sessionResumeId }),
+    ...(entry.copiedFromRunId === undefined ? {} : { copiedFromRunId: entry.copiedFromRunId }),
     attemptFailures: entry.attemptFailures.map((attempt) => ({
       attempt: attempt.attempt,
       launchId: attempt.launchId,

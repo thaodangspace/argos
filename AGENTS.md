@@ -96,6 +96,20 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
   (after leading whitespace) with the reserved `ARGOS_V2_SESSION_V1 ` prefix, and session sends
   never silently retry or duplicate after a lost reply/crash (adopt by labels or suspend
   `launch_uncertain`). Pre-#56 artifacts lack `features.agentSessions` and keep legacy replay.
+- **Continue-from (`argos run --continue-from <runId>`, issue #57):** a new run keeps its own ID,
+  frozen source/artifact, input, limits, policy snapshot and receipt, records the source run ID
+  (part of the request digest/idempotency), and never mutates the source run. Admission refuses
+  non-terminal sources or sources with active/unresolved workers or held checkouts
+  (`run_active`), missing sources (`run_unknown`) and different project/checkout
+  (`project_not_allowed`), rechecked inside the creation commit. Root replay lazily copies only
+  settled successful old operations whose branch path/ordinal/kind/argument/schema digests match,
+  committing them as settled history marked `copiedFromRunId` with no child task/worker; the first
+  difference and later operations in that branch rerun, while independent `ctx.parallel` branches
+  keep their own prefixes. Failed/pending/uncertain operations and `ctx.session` sends
+  (private resume IDs) are never copied. Copy reuse reauthorizes against the new run's
+  frozen/current policy and project/checkout, counts against the new run's operation/attempt
+  budgets and replay cap, and copies results only (never files; operator must ensure the
+  checkout agrees). `status` projects `continueFromRunId`/`copiedFromRunId` only.
 - **Voluntary gates only:** mandatory human approval is refused (shared local account/token cannot
   prove human identity). A voluntary SDK gate is not a security control.
 - **Gate comments:** `ctx.gate` accepts optional `withComment: true` and then resolves with the
@@ -136,8 +150,9 @@ Key core modules:
 - `src/v2/evaluator/{supervisor,compiler,bridge,artifact,captures}.ts`,
   `src/v2/platform/{supervised,native,helper,lock,socket}.ts`, `assets/v2/helper.mjs` + runtime
   assets: supervised compile/schema extraction and deterministic replay; no user code in CLI/daemon.
-- `src/v2/durable/{host,documents,admission,artifacts,receipts,root,history,transitions,budgets,
-  events,worker,attempts,cancel,parallel,checkout,gates,sleep}.ts`: one pi-durable store/history,
+- `src/v2/durable/{host,documents,admission,artifacts,receipts,continuation,root,history,
+  transitions,budgets,events,worker,attempts,cancel,parallel,checkout,gates,sleep}.ts`: one
+  pi-durable store/history,
   admission, fenced attempts, parallel branches, durable checkout keys/queue/leases/ownership,
   recovery/inspection holds, gates/timers, bounded events. `src/v2/platform/checkout.ts` is the
   bounded Git worktree resolver and private identity snapshot.

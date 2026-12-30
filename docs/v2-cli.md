@@ -9,7 +9,7 @@ offline command and never opens a home, SQLite or a worker. `argos run` never op
 | Command | Output (`--json` unless noted) | Exit |
 |---|---|---|
 | `validate <file\|-> [--json]` | artifact summary; offline isolated compiler | 0 valid, 2 invalid/usage |
-| `run <file\|-> [--input-json <json>] [--request-id <id>] [--json]` | `{runId, status}` after durable admission; `-` reads the same source bytes from stdin with the same validation, snapshot and receipt semantics | 0, 2 validation/refusal, 3 daemon/auth |
+| `run <file\|-> [--input-json <json>] [--request-id <id>] [--continue-from <runId>] [--json]` | `{runId, status}` after durable admission; `-` reads the same source bytes from stdin; `--continue-from` reuses the settled prefix of an immutable earlier run in the same project | 0, 2 validation/refusal, 3 daemon/auth |
 | `ls [--json]` | `{runs: RunSummary[]}` | 0 |
 | `status <runId> [--json]` | bounded `RunDetail`: realized operations, parent branch paths, attempts, targets, timing, pending gates, budgets, unresolved workers and failure; `exec` operations add `command`, `exitCode` and timing but never output; **exit 0 for a readable failed run** | 0, 2 usage, 3 daemon/auth |
 | `cancel <runId> [--json]` / `resume <runId> [--json]` | `{runId, status}` | 0, 2, 3 |
@@ -43,6 +43,35 @@ three areas launch three reviewers with `concurrency: 3`; a reviewer failure is 
 failure and fails the run (`parallel_failed`), never a clean result. A blocker opens one voluntary
 gate; `accept` and `reject` both settle it once, and an identical decision request replay returns
 the same receipt.
+
+## Continuing a new run (`--continue-from`, issue #57)
+
+```sh
+argos run plan.ts --input-json '{"goal":"Review the login flow"}' \
+  --continue-from <runId> --request-id plan-43 --json
+```
+
+The new run has its own run ID, source/artifact, input, limits, policy check and receipt, and
+records the source run ID. It compares operations against the source history in order per branch
+(including `ctx.parallel` branches): while position, kind and canonical arguments/schema digest
+match and the old result is settled, the result is copied and no worker/command/gate/sleep starts.
+At the first difference, that operation and all later operations in that branch run again; other
+branches keep matching prefixes. Changed prompt, role, schema, write mode, `cwd`, `timeoutMs` or
+input that changes an operation's arguments makes it run again. Failed or pending/uncertain
+operations are not copied; `ctx.session` sends are not copied (private resume IDs never transfer).
+Copied operations count against the new run's operation/attempt budgets and replay cap and are
+rechecked against current policy/project/checkout before reuse.
+
+Refusals: `run_active` while the source run is active or has an active worker, unresolved worker
+or held checkout; `run_unknown` for a missing source run; `project_not_allowed` for another project
+or checkout. Same `--request-id` with identical source/input/options/continue-from replays the same
+new run; changed payload returns `request_conflict`.
+
+**Argos copies results, not files.** The checkout is never restored or rewritten by continued runs;
+the operator must ensure the working tree agrees with any copied results before relying on them.
+`status --json` includes `run.continueFromRunId` and each operation's `copiedFromRunId`; human
+`status` prints `continuedFrom=<runId>` and `copiedFrom=<runId>`. Results, prompts and gate comments
+stay private.
 
 ## Writable workers, status/acknowledge and rollback
 
