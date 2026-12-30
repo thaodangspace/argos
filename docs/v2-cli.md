@@ -15,7 +15,7 @@ offline command and never opens a home, SQLite or a worker. `argos run` never op
 | `cancel <runId> [--json]` / `resume <runId> [--json]` | `{runId, status}` | 0, 2, 3 |
 | `wait <runId> --timeout <dur> [--until terminal\|gate-or-terminal] [--json]` | result envelope; only a completed terminal result carries `result.value`; `gates` lists pending gates for `gate-or-terminal` | 0 completed/gate/suspended, 1 failed/cancelled/**runtime**, 2 usage, 3 daemon/auth, 4 client timeout |
 | `watch <runId> [--after <cursor>] [--snapshot] [--jsonl]` | JSONL frames (`--jsonl`) or concise lines | 0 clean stream end, 1 runtime/stream error, 2 usage, 3 daemon/auth |
-| `gates [--json]` / `decide <runId> <gateId> <decision> [--comment] [--request-id] [--json]` | pending gates / decision receipt | 0, 1 conflict/runtime, 2 usage, 3 daemon/auth |
+| `gates [--json]` / `decide <runId> <gateId> <decision> [--comment] [--request-id] [--json]` | pending gates / decision receipt; comments are capped at 4,000 characters and refused above it, never truncated | 0, 1 conflict/runtime, 2 usage, 3 daemon/auth |
 | `checkout acknowledge --run <id> --attempt <id> --generation <n> --checkout <opaque-id> [--json]` | authenticated acknowledgement of one matching held writer after verified termination; leaves the attempt failed and releases only that hold | 0, 2 usage/refusal (`request_conflict`), 3 daemon/auth |
 | `daemon start\|status\|stop [--json]` | lifecycle status | 0 ok, 1 runtime, 2 usage, 3 daemon/auth |
 
@@ -102,7 +102,7 @@ authoritative. A terminal failure event always has a retained slot.
 - **event**: the `EventEnvelope` contract object `{protocol, version, type:"event", runId, cursor,
   at, event, detail?}`. It contains only realized operation ids/keys, branch paths, attempts,
   targets, gate identities/choices, timing and terminal status/code — never prompts, source bytes,
-  schemas, replay results or reviewer summaries. For `exec` operations the intent/settled/failed
+  schemas, replay results, reviewer summaries or gate comment text. For `exec` operations the intent/settled/failed
   events carry the command name, and settled events carry `exitCode`, `startedAt` and `durationMs`;
   human `watch` prints these with `at`, while command output tails stay private.
 - **snapshot**: `{protocol, version, type:"snapshot", run: RunDetail}` — a bounded public status

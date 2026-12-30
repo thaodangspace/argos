@@ -145,7 +145,10 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    bounded per run/home; results return in input order; failures settle all branches then raise one
    index-ordered aggregate. Gates commit stable ID/question/choices/pending state with the
    transition; first authorized decision wins atomically and identical replay is idempotent
-   (`gate_already_decided` on a conflicting winner). Sleep records one absolute wake instant;
+   (`gate_already_decided` on a conflicting winner). Opted-in `withComment` gates commit the
+   bounded 4,000-character comment in the gate result object (`{choice, comment}`; `null` when
+   omitted) and replay it unchanged; legacy gates keep the choice string. Comments are never
+   projected by status/watch/events. Sleep records one absolute wake instant;
    overdue waits settle on recovery; the 24 h run deadline clock stops only while every pending
    operation is a gate (workers, commands and sleeps keep it running) and resumes with the same
    remaining budget after the decision, durably across restart. States are `queued`,
@@ -256,9 +259,9 @@ mode or silent fallback. Retained import checks, `Math.random` rejection and `Da
 `performance` VM restrictions remain deterministic-replay controls, not an isolation claim.
 
 Private data (source, compiled artifact, input schema/input/options, prompts, results, history,
-failed-attempt details, receipts, gate records) remains in the private SQLite store; public
-`status`/`ls`/watch/errors project only bounded realized operations, attempts, targets, timing,
-gate ids/choices, counters and stable failure codes. The explicit terminal `run.wait` result is the
+failed-attempt details, receipts, gate records and comments) remains in the private SQLite store;
+public `status`/`ls`/watch/errors project only bounded realized operations, attempts, targets,
+timing, gate ids/choices/decisions metadata, counters and stable failure codes, never comment text. The explicit terminal `run.wait` result is the
 one authorized value response. Sentinels placed in source/input/prompt/result/transport unset do
 not appear in default diagnostics, metadata, token, policy or fake ledgers. `hc` workers have
 operator authority; read-only and shared-checkout are trusted-worker intent, not an enforced

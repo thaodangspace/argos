@@ -181,7 +181,6 @@ export function gateSummaryFromDocument(doc: GateDocumentValue): GateSummary {
   if (doc.status === "decided" && doc.decision !== null && doc.decidedAt !== null) {
     summary.decision = doc.decision;
     summary.decidedAt = doc.decidedAt;
-    if (doc.comment !== null) summary.comment = doc.comment;
     if (doc.decidedBy !== null) summary.decidedBy = doc.decidedBy;
     if (doc.decidedVia !== null) summary.decidedVia = doc.decidedVia;
   }

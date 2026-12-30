@@ -66,6 +66,7 @@ export const BRANCH_PATH_LIMIT = 1_024;
 export const OPERATION_KEY_LIMIT = 2_048;
 export const GATE_ID_LIMIT = 256;
 export const GATE_QUESTION_LIMIT = 500;
+export const GATE_COMMENT_LIMIT = 4_000;
 export const GATE_CHOICE_LIMIT = 64;
 export const GATE_CHOICES_LIMIT = 16;
 export const VERSION_LABEL_LIMIT = 64;
@@ -506,7 +507,90 @@ const GateArgsSchema = z.strictObject({
     .refine((choices) => new Set(choices).size === choices.length, {
       message: "choices must be unique",
     }),
+  withComment: z.literal(true).optional(),
 });
+
+/** Result of one settled gate; legacy gates return the decision string, opted-in gates an object. */
+export type GateDecisionResultValue =
+  | string
+  | { readonly choice: string; readonly comment: string | null };
+
+/** Whether stored/validated gate arguments opted in to receiving the operator comment. */
+export function gateArgsWithComment(args: unknown): boolean {
+  if (!isPlainRecord(args)) return false;
+  const descriptor = Object.getOwnPropertyDescriptor(args, "withComment");
+  return descriptor !== undefined && "value" in descriptor && descriptor.value === true;
+}
+
+/** Build the gate result value committed to history for one decision. */
+export function gateDecisionResultValue(
+  args: unknown,
+  decision: string,
+  comment: string | null,
+): GateDecisionResultValue {
+  return gateArgsWithComment(args) ? { choice: decision, comment } : decision;
+}
+
+/** Validate one settled gate result against its committed arguments; rejects any truncation. */
+export function parseGateResultValue(value: unknown, args: unknown): GateDecisionResultValue {
+  if (!isPlainRecord(args) || !Array.isArray(args["choices"])) {
+    throw new ArgosV2Error("invalid_result", "gate arguments are invalid");
+  }
+  const choices = args["choices"] as unknown[];
+  if (!gateArgsWithComment(args)) {
+    if (
+      typeof value !== "string" ||
+      value.length === 0 ||
+      value.length > GATE_CHOICE_LIMIT ||
+      !noNul(value) ||
+      !choices.includes(value)
+    ) {
+      throw new ArgosV2Error("invalid_result", "gate result must be a valid choice string");
+    }
+    return value;
+  }
+  if (!isPlainRecord(value) || Object.getOwnPropertySymbols(value).length > 0) {
+    throw new ArgosV2Error("invalid_result", "gate result must be a {choice, comment} object");
+  }
+  const keys = Object.getOwnPropertyNames(value).sort();
+  if (keys.length !== 2 || keys[0] !== "choice" || keys[1] !== "comment") {
+    throw new ArgosV2Error("invalid_result", "gate result must contain exactly choice and comment");
+  }
+  const choiceDescriptor = Object.getOwnPropertyDescriptor(value, "choice");
+  const commentDescriptor = Object.getOwnPropertyDescriptor(value, "comment");
+  if (
+    choiceDescriptor === undefined ||
+    !("value" in choiceDescriptor) ||
+    commentDescriptor === undefined ||
+    !("value" in commentDescriptor)
+  ) {
+    throw new ArgosV2Error("invalid_result", "gate result fields must be data properties");
+  }
+  const choice = choiceDescriptor.value;
+  const comment = commentDescriptor.value;
+  if (
+    typeof choice !== "string" ||
+    choice.length === 0 ||
+    choice.length > GATE_CHOICE_LIMIT ||
+    !noNul(choice) ||
+    !choices.includes(choice)
+  ) {
+    throw new ArgosV2Error("invalid_result", "gate result choice is invalid");
+  }
+  if (
+    comment !== null &&
+    (typeof comment !== "string" ||
+      comment.length === 0 ||
+      comment.length > GATE_COMMENT_LIMIT ||
+      !noNul(comment))
+  ) {
+    throw new ArgosV2Error(
+      "invalid_result",
+      `gate result comment must be null or 1..${String(GATE_COMMENT_LIMIT)} NUL-free characters`,
+    );
+  }
+  return { choice, comment };
+}
 
 const SleepArgsSchema = z.strictObject({
   ms: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
@@ -777,6 +861,7 @@ export interface AgentCommandArgs {
 export interface GateCommandArgs {
   readonly question: string;
   readonly choices: readonly string[];
+  readonly withComment?: true;
 }
 export type { ExecCommandArgs as ExecArgs };
 export interface SleepCommandArgs {
@@ -1019,6 +1104,7 @@ const ArtifactVersionsSchema = z.strictObject({
 const ArtifactFeaturesSchema = z.strictObject({
   agentOptionsCwd: z.literal(1),
   agentOptionsTimeoutMs: z.literal(1).optional(),
+  gateOptionsWithComment: z.literal(1).optional(),
 });
 
 export const ArtifactEnvelopeSchema = z.strictObject({
@@ -1050,6 +1136,8 @@ export interface ArtifactFeatures {
   readonly agentOptionsCwd: 1;
   /** Legacy artifacts without this marker keep pre-issue-#53 `timeoutMs` parsing. */
   readonly agentOptionsTimeoutMs?: 1;
+  /** Legacy artifacts without this marker keep pre-issue-#55 `ctx.gate` option/result parsing. */
+  readonly gateOptionsWithComment?: 1;
 }
 
 export interface ArtifactEnvelope {

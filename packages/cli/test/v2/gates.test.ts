@@ -188,6 +188,7 @@ describe("v2 Phase 13 CLI gates and decide", () => {
       ["run-1", "g".repeat(257), "accept"],
       ["run-1", GATE.gateId, "d".repeat(65)],
       ["run-1", GATE.gateId, "accept", "--request-id", "r".repeat(129)],
+      ["run-1", GATE.gateId, "accept", "--comment", "c".repeat(4001)],
       ["run-1", GATE.gateId, "accept", "--bogus"],
     ]) {
       const io = captureIo();

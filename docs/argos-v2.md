@@ -44,6 +44,15 @@ Terminal runs freeze their deadline projection at the immutable terminal transit
 later cleanup or checkout acknowledgement does not move it. Optional per-gate timeouts are out of
 scope for this change.
 
+**Gate comments (issue #55).** `ctx.gate` accepts optional `withComment: true` and then resolves
+with `{ choice, comment }` where `comment` is `null` when the operator gave none; without it
+`ctx.gate` still returns the choice string and existing runs/histories replay unchanged. The
+comment is committed with the gate result and replayed identically. Comments are bounded at 4,000
+characters: a longer comment is refused with a clear error and is never truncated. Comment text is
+private and never appears in `status`, `watch`, events or `gates`; only the workflow result (and
+the explicit `decide` receipt) can carry it. Artifacts admitted before #55 lack
+`features.gateOptionsWithComment` and keep legacy gate option/result parsing.
+
 **Operator-approved commands (`ctx.exec`, issue #51).** The operator may declare
 `commands` in `policy.json` (`argv`, `timeoutMs`, `write`, optional `allowArgs` default false).
 The daemon spawns the frozen `argv` directly without a shell from the run's project root (or the
@@ -168,7 +177,7 @@ Use pi-durable for task ownership, atomic commits, child waits, checkpoints and 
 4. Give each remote attempt a stable launch ID derived from operation identity and attempt number. Reconcile by executor identity/labels after a lost reply. If uniqueness cannot be established, suspend with `launch_uncertain`; never blindly relaunch. A deliberate retry after a confirmed failure gets a fresh attempt ID and consumes budget. No implicit retry of uncertain side effects.
 5. `parallel` freezes its input order and assigns each index a separate branch path. Branches share no mutable state: reject unsupported captures or evaluate with isolated immutable captures. Admit in index order under runtime limits; persist scheduling decisions that affect replay. Return results in input order regardless of completion order. Settle all branches before raising an aggregate error ordered by index. Empty input returns `[]`. Writable branches on one checkout coordinate through the durable checkout queue: a queued writer waits for active readers and late readers wait behind an earlier writer; `isolated-worktree` remains refused until a verified per-branch checkout exists. Declared-intent readers (omitted or explicit `read-only`) may overlap under either ordinary operator grant even though `hc` does not enforce read-only; readers never overlap an active exclusive writer or inspection hold.
 6. Checkout ownership is keyed by the canonical Git worktree of the call's resolved `cwd` (aliases/subdirectories collapse; distinct linked worktrees differ; non-Git writers are refused). A home-wide queue admits the leading reader batch or oldest writer only when it is allocated a slot/attempt and exact lease/generation; waiting consumes neither. Ownership lasts through verified stop/cleanup and restart, and every release/acknowledgement is fenced by checkout, run, operation, attempt and generation. A possible writer launch that stopped without a valid outcome holds for inspection and suppresses automatic retry; only an authenticated operator acknowledgement of the current checkout releases it, leaving failure intact. No automatic Git reset/clean/stash/commit is performed.
-6. `ctx.exec` operations freeze the command name/arguments, policy definition digest, resolved argv and authorized `cwd` before launch; nonzero exits settle a bounded result, timeouts/failed starts are typed failures with no implicit retry, and restart after a possible launch suspends `launch_uncertain` instead of running the command again. `sleep` records an absolute wake instant once; overdue waits settle on recovery. Gates persist ID, question, choices and decision. First authorized decision wins atomically; an identical request replay is idempotent. A second conflicting decision returns `gate_already_decided`. Never re-open a decided gate on replay.
+6. `ctx.exec` operations freeze the command name/arguments, policy definition digest, resolved argv and authorized `cwd` before launch; nonzero exits settle a bounded result, timeouts/failed starts are typed failures with no implicit retry, and restart after a possible launch suspends `launch_uncertain` instead of running the command again. `sleep` records an absolute wake instant once; overdue waits settle on recovery. Gates persist ID, question, choices and decision; opted-in `withComment` gates also commit the bounded operator comment in the result object. First authorized decision wins atomically; an identical request replay is idempotent. A second conflicting decision returns `gate_already_decided`. Never re-open a decided gate on replay.
 
 ### Lifecycle
 

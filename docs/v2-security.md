@@ -92,7 +92,7 @@ retained. There is no optional sandbox mode or silent fallback.
 |---|---|---|---|
 | Workflow source, compiled artifact, input schema, parsed input/options, prompts, agent results, command output tails, failed attempt details, gate decision records | **Private** | `argos.sqlite` (`0600`) inside `0700` home; artifact/run/history documents | Never in `run.status`, `run.list`, watch events, `daemon.json`, policy/identity marker, logs or error text. Only the explicit authorized `run.wait` result returns the terminal value |
 | Complete replay history, budget counters, attempt identities/handles, resolution mode, checkout identity/lease/generation/acknowledgement, unresolved workers | **Private** | History and capacity documents in `argos.sqlite` | Projected to bounded operations/attempts/targets/timing/counters/unresolved list plus resolved mode, waiting/held reason, blocking run/attempt when assigned, generation, opaque checkout reference and both enforcement flags; absolute paths, prompts/diffs/results, arguments/schemas omitted |
-| Receipts (request digest, ids), run index, gate documents, bounded event window | Mixed | `argos.sqlite` (`0600`) | Events carry only cursors, operation keys/kinds, attempts, targets, gate ids/choices, timings and terminal status/code. Gate questions/choices are public through `gates`/`status` |
+| Receipts (request digest, ids), run index, gate documents (including decision comments), bounded event window | Mixed | `argos.sqlite` (`0600`) | Events carry only cursors, operation keys/kinds, attempts, targets, gate ids/choices/decision, timings and terminal status/code. Gate questions/choices/decision metadata are public through `gates`/`status`; gate comment text is private and never appears in `status`, `watch`, events or `gates` |
 | Operator policy, home identity marker, token, daemon metadata | Operator/config | `0600` files in `0700` home | Policy/marker contain no workflow data or credentials; metadata has no token; token file is `0600` |
 | Transient helper work/tool directories, native addon build dir, token/metadata staging files | Transient | OS temp dir (`0700`) or private home staging name | Owners remove their own transient files in `finally`/on failure; a failed native-directory removal retains the path for exit retry. Stale/crashed staging files are preserved for explicit offline deletion (section 4) |
 
@@ -217,12 +217,15 @@ retained. There is no optional sandbox mode or silent fallback.
   attempts per call, 16 pending gates, 8 h per attempt ceiling (30 min documented example), 24 h
   run work deadline (the clock stops only during a gate-only wait and resumes with the same
   remaining budget after the decision, durable across restart; workers, commands and sleeps keep
-  it running), 2 s OS eval CPU, 5 s eval wall, 30 s compile, sampled
+  it running), 4,000-character gate comments (longer values are refused before commit, never
+  truncated), 2 s OS eval CPU, 5 s eval wall, 30 s compile, sampled
   256 MiB aggregate workload-tree RSS threshold. Per-call `timeoutMs` can only narrow the policy
   `attemptMs` (`limit_broadening` above policy, before launch); the run deadline still wins when it
   comes first, and a durable attempt retains its original start time and frozen limit across
   restart. Pre-#53 artifacts lack `features.agentOptionsTimeoutMs` and ignore an extra `timeoutMs`
-  agent option property (legacy histories replay unchanged). `TERMINAL_FAILURE_RESERVE_BYTES` = 4,096 and `TERMINAL_FAILURE_RESERVE_EVENTS` = 1
+  agent option property (legacy histories replay unchanged). Pre-#55 artifacts lack
+  `features.gateOptionsWithComment` and keep legacy gate option/result parsing (choice strings).
+  `TERMINAL_FAILURE_RESERVE_BYTES` = 4,096 and `TERMINAL_FAILURE_RESERVE_EVENTS` = 1
   are reserved before dispatch so the terminal failure can always be recorded. Event retention
   is bounded independently of complete history; a long-lived run replays and completes after
   old events expire (`cursor_expired` requires an explicit fresh snapshot).

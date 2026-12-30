@@ -12,8 +12,10 @@ import { defineSignal } from "@earendil-works/pi-durable";
 import {
   GATE_CHOICE_LIMIT,
   GATE_CHOICES_LIMIT,
+  GATE_COMMENT_LIMIT,
   GATE_ID_LIMIT,
   GATE_QUESTION_LIMIT,
+  parseGateResultValue,
   type CommandEnvelope,
 } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
@@ -155,7 +157,7 @@ export function validateGateDocument(
   const status = raw["status"];
   if (status !== "pending" && status !== "decided") invalidGate("status is invalid");
   const decision = requireNullableString(raw["decision"], "decision", GATE_CHOICE_LIMIT);
-  const comment = requireNullableString(raw["comment"], "comment", 500);
+  const comment = requireNullableString(raw["comment"], "comment", GATE_COMMENT_LIMIT);
   const clientRequestId = requireNullableString(raw["clientRequestId"], "clientRequestId", 128);
   const decidedAtRaw = raw["decidedAt"] ?? null;
   const decidedAt =
@@ -241,7 +243,7 @@ export function validateGateReceiptDocument(
     fail("operationKey does not match its canonical gate identity");
   }
   const decision = reqString(raw["decision"], "decision", GATE_CHOICE_LIMIT);
-  const comment = reqNullable(raw["comment"], "comment", 500);
+  const comment = reqNullable(raw["comment"], "comment", GATE_COMMENT_LIMIT);
   const decidedBy = reqNullable(raw["decidedBy"], "decidedBy", 128);
   const decidedVia = reqNullable(raw["decidedVia"], "decidedVia", 128);
   const decidedAt = reqInt(raw["decidedAt"], "decidedAt");
@@ -370,8 +372,21 @@ export function validateGateHistoryConsistency(
     }
     return;
   }
-  if (entry.status !== "settled" || entry.failure !== null || entry.result !== doc.decision) {
+  if (entry.status !== "settled" || entry.failure !== null) {
+    invalidGate("decided gate document does not match its history status");
+  }
+  let resultValue;
+  try {
+    resultValue = parseGateResultValue(entry.result, args);
+  } catch {
+    invalidGate("decided gate document does not match its history decision result");
+  }
+  const resultDecision = typeof resultValue === "string" ? resultValue : resultValue.choice;
+  if (resultDecision !== doc.decision) {
     invalidGate("decided gate document does not match its history decision");
+  }
+  if (typeof resultValue !== "string" && resultValue.comment !== doc.comment) {
+    invalidGate("decided gate document comment does not match its committed result");
   }
 }
 
@@ -398,8 +413,18 @@ export function validateGateReceiptAgainstGate(
   ) {
     throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt does not match the gate document");
   }
-  if (entry.result !== receipt.decision) {
+  let resultValue;
+  try {
+    resultValue = parseGateResultValue(entry.result, entry.args);
+  } catch {
     throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt does not match the committed history outcome");
+  }
+  const resultDecision = typeof resultValue === "string" ? resultValue : resultValue.choice;
+  if (resultDecision !== receipt.decision) {
+    throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt does not match the committed history outcome");
+  }
+  if (typeof resultValue !== "string" && resultValue.comment !== receipt.comment) {
+    throw new ArgosV2Error("invalid_run_state", "stored gate decision receipt comment does not match the committed history outcome");
   }
   const recomputed = gateDecisionDigest({
     homeIdentity: receipt.homeIdentity,

@@ -12,7 +12,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
-import type { ArtifactVersions, SchemaDescriptor } from "../../src/v2/contracts.js";
+import {
+  TERMINAL_FAILURE_RESERVE_BYTES,
+  type ArtifactVersions,
+  type SchemaDescriptor,
+} from "../../src/v2/contracts.js";
+import { canonicalJsonByteLength } from "../../src/v2/json.js";
 import { ArgosV2Error } from "../../src/v2/errors.js";
 import { PINNED_COMPILER_VERSION, PINNED_SDK_VERSION } from "../../src/v2/evaluator/compiler.js";
 import { createArtifactEnvelope } from "../../src/v2/evaluator/artifact.js";
@@ -39,7 +44,10 @@ import {
   receiptKey,
   validateReceiptDocument,
 } from "../../src/v2/durable/receipts.js";
-import { validateHistoryDocument } from "../../src/v2/durable/history.js";
+import {
+  historyDocumentBytes,
+  validateHistoryDocument,
+} from "../../src/v2/durable/history.js";
 import { handleRunsRpc } from "../../src/v2/rpc/runs.js";
 import type { RunDetail, RunSummary } from "../../src/v2/rpc/protocol.js";
 import type {
@@ -196,6 +204,7 @@ function resultFor(request: V2EvaluateRequest, outcome: ReplayOutcome): V2Evalua
 
 function gateEvaluator(input: {
   readonly afterGate?: "agent-denied";
+  readonly withComment?: boolean;
 } = {}): V2WorkflowEvaluator {
   return async (request) => {
     const gate = request.history.find((entry) => entry.branchPath === "" && entry.ordinal === 0);
@@ -209,7 +218,11 @@ function gateEvaluator(input: {
             kind: "gate",
             branchPath: "",
             ordinal: 0,
-            args: { question: "Accept the reported risks?", choices: ["accept", "reject"] },
+            args: {
+              question: "Accept the reported risks?",
+              choices: ["accept", "reject"],
+              ...(input.withComment === true ? { withComment: true } : {}),
+            },
             schema: null,
           },
         ],
@@ -989,6 +1002,224 @@ describe("v2 Phase 13 gates", () => {
     expect(await host.listGates()).toHaveLength(0);
     expect((await host.inspectCounts()).tasks).toMatchObject({ total: 1, root: 1 });
     await closeHost(host);
+  });
+
+  it("commits opted-in gate comments into the durable result, bounds them without truncation and keeps status and events free of comment text", async () => {
+    const fixture = makeFixture();
+    const commentEvaluator: V2WorkflowEvaluator = async (request) => {
+      const gate = request.history.find((entry) => entry.kind === "gate");
+      if (gate === undefined) {
+        return resultFor(request, {
+          kind: "blocked",
+          consumed: [],
+          pendingKeys: [],
+          commands: [
+            {
+              kind: "gate",
+              branchPath: "",
+              ordinal: 0,
+              args: { question: "Is this plan correct?", choices: ["accept", "revise"], withComment: true },
+              schema: null,
+            },
+          ],
+        });
+      }
+      const trace = traceOf(gate);
+      if (gate.status === "pending") {
+        return resultFor(request, {
+          kind: "blocked",
+          consumed: [trace],
+          pendingKeys: [gate.key],
+          commands: [],
+        });
+      }
+      if (gate.status === "failed") {
+        return resultFor(request, {
+          kind: "operation_failure",
+          consumed: [trace],
+          failure: gate.failure ?? { code: "operation_failed", message: "gate failed" },
+        });
+      }
+      return resultFor(request, {
+        kind: "complete",
+        consumed: [trace],
+        result: { answer: gate.result },
+      });
+    };
+    const host = await openHost(fixture, { evaluator: commentEvaluator });
+
+    const commented = await host.admit(request(fixture, "req-gate-comment"));
+    const firstHistory = await waitForHistory(
+      host,
+      commented.runId,
+      (value) => value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "commented gate pending",
+    );
+    const firstGateId = firstHistory.entries[0]?.gateId as string;
+    expect(firstHistory.entries[0]?.args).toEqual({
+      question: "Is this plan correct?",
+      choices: ["accept", "revise"],
+      withComment: true,
+    });
+    const comment = "Split phase 2.";
+    const receipt = await host.decideGate(commented.runId, firstGateId, "revise", {
+      comment,
+      clientRequestId: "gate-comment-1",
+    });
+    expect(receipt.comment).toBe(comment);
+    const completed = await waitForStatus(host, commented.runId, ["completed"]);
+    expect(completed.result?.value).toEqual({ answer: { choice: "revise", comment } });
+    const finalHistory = await host.getHistory(commented.runId);
+    expect(finalHistory?.entries[0]).toMatchObject({
+      kind: "gate",
+      status: "settled",
+      result: { choice: "revise", comment },
+    });
+    expect((await host.listRunGates(commented.runId))[0]).toMatchObject({
+      status: "decided",
+      decision: "revise",
+      comment,
+    });
+    expect(await host.decideGate(commented.runId, firstGateId, "revise", {
+      comment,
+      clientRequestId: "gate-comment-1",
+    })).toEqual(receipt);
+
+    const detailText = JSON.stringify(await statusDetail(host, commented.runId));
+    expect(detailText).not.toContain(comment);
+    expect(JSON.stringify(await host.getEvents(commented.runId))).not.toContain(comment);
+    const detail = await statusDetail(host, commented.runId);
+    expect(detail.gates?.[0]).not.toHaveProperty("comment");
+
+    const silent = await host.admit(request(fixture, "req-gate-no-comment"));
+    const silentHistory = await waitForHistory(
+      host,
+      silent.runId,
+      (value) => value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "silent gate pending",
+    );
+    await host.decideGate(silent.runId, silentHistory.entries[0]?.gateId as string, "accept");
+    const silentCompleted = await waitForStatus(host, silent.runId, ["completed"]);
+    expect(silentCompleted.result?.value).toEqual({ answer: { choice: "accept", comment: null } });
+
+    const limitRun = await host.admit(request(fixture, "req-gate-comment-limit"));
+    const limitHistory = await waitForHistory(
+      host,
+      limitRun.runId,
+      (value) => value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "limit gate pending",
+    );
+    const limitGateId = limitHistory.entries[0]?.gateId as string;
+    await expectReject(
+      host.decideGate(limitRun.runId, limitGateId, "revise", { comment: "c".repeat(4_001) }),
+      "invalid_request",
+    );
+    expect((await host.getGate(limitRun.runId, limitGateId))?.status).toBe("pending");
+    const atLimit = "c".repeat(4_000);
+    await host.decideGate(limitRun.runId, limitGateId, "revise", { comment: atLimit });
+    const limitCompleted = await waitForStatus(host, limitRun.runId, ["completed"]);
+    expect(limitCompleted.result?.value).toEqual({
+      answer: { choice: "revise", comment: atLimit },
+    });
+    expect(JSON.stringify(await statusDetail(host, limitRun.runId))).not.toContain(atLimit);
+    await closeHost(host);
+  });
+
+  it("refuses an oversized canonical escaped/multibyte gate result before decision/signal/receipt and keeps the refusal durable across reopen", async () => {
+    const comment = `${"\u0001\"\\\n".repeat(50)}${"😀界".repeat(50)}`;
+    expect(comment.length).toBeLessThan(512);
+    expect(canonicalJsonByteLength(comment)).toBeGreaterThan(512);
+
+    const probeFixture = makeFixture();
+    const probeHost = await openHost(probeFixture, {
+      evaluator: gateEvaluator({ withComment: true }),
+    });
+    const probeAdmitted = await probeHost.admit(request(probeFixture, "req-gate-replay-probe"));
+    const probeHistory = await waitForHistory(
+      probeHost,
+      probeAdmitted.runId,
+      (value) =>
+        value.status === "waiting" &&
+        value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "probe pending gate",
+    );
+    const pendingBytes = historyDocumentBytes(probeHistory);
+    await closeHost(probeHost);
+
+    const maxReplayBytesPerRun = pendingBytes + 512 + TERMINAL_FAILURE_RESERVE_BYTES;
+    const fixture = makeFixture({ limits: { maxReplayBytesPerRun } });
+    const host = await openHost(fixture, {
+      evaluator: gateEvaluator({ withComment: true }),
+    });
+    const admitted = await host.admit(request(fixture, "req-gate-replay-limit"));
+    const pending = await waitForHistory(
+      host,
+      admitted.runId,
+      (value) =>
+        value.status === "waiting" &&
+        value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "pending gate before tight replay decision",
+    );
+    expect(historyDocumentBytes(pending)).toBeLessThanOrEqual(
+      maxReplayBytesPerRun - TERMINAL_FAILURE_RESERVE_BYTES,
+    );
+    const gateId = pending.entries[0]?.gateId as string;
+    const historyBefore = JSON.stringify(pending);
+    const eventsBefore = JSON.stringify(await host.getEvents(admitted.runId));
+
+    await expectReject(
+      host.decideGate(admitted.runId, gateId, "accept", {
+        comment,
+        clientRequestId: "gate-replay-refused",
+      }),
+      "replay_limit",
+    );
+
+    expect(await host.getGate(admitted.runId, gateId)).toMatchObject({
+      status: "pending",
+      decision: null,
+      comment: null,
+    });
+    expect(await host.getGateReceipt("gate-replay-refused")).toBeUndefined();
+    expect(JSON.stringify(await host.getHistory(admitted.runId))).toBe(historyBefore);
+    expect(JSON.stringify(await host.getEvents(admitted.runId))).toBe(eventsBefore);
+    expect((await host.listRunGates(admitted.runId))[0]).toMatchObject({ status: "pending" });
+    expect((await host.getRunState(admitted.runId))?.status).toBe("waiting");
+    await closeHost(host);
+
+    const reopened = await openHost(fixture, {
+      evaluator: gateEvaluator({ withComment: true }),
+    });
+    const restored = await waitForHistory(
+      reopened,
+      admitted.runId,
+      (value) =>
+        value.status === "waiting" &&
+        value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "pending gate after reopen",
+    );
+    expect(JSON.stringify(restored)).toBe(historyBefore);
+    expect(await reopened.getGateReceipt("gate-replay-refused")).toBeUndefined();
+    expect(await reopened.getGate(admitted.runId, gateId)).toMatchObject({
+      status: "pending",
+      decision: null,
+      comment: null,
+    });
+    expect(JSON.stringify(await reopened.getEvents(admitted.runId))).toBe(eventsBefore);
+    await expectReject(
+      reopened.decideGate(admitted.runId, gateId, "accept", {
+        comment,
+        clientRequestId: "gate-replay-refused",
+      }),
+      "replay_limit",
+    );
+    await reopened.decideGate(admitted.runId, gateId, "accept", {
+      comment: "ok",
+      clientRequestId: "gate-replay-allowed",
+    });
+    const completed = await waitForStatus(reopened, admitted.runId, ["completed"]);
+    expect(completed.result?.value).toEqual({ decision: { choice: "accept", comment: "ok" } });
+    await closeHost(reopened);
   });
 });
 

@@ -14,6 +14,7 @@ import {
   GATE_CHOICES_LIMIT,
   GATE_ID_LIMIT,
   GATE_QUESTION_LIMIT,
+  parseGateResultValue,
   OPERATION_KEY_LIMIT,
   BRANCH_PATH_LIMIT,
   FAILURE_MESSAGE_LIMIT,
@@ -206,7 +207,15 @@ export function validateHistoryEntry(
     if (!isRecord(args)) invalid(`entries[${String(index)}].args is not a gate argument object`);
     const gateArgs = args as Record<string, unknown>;
     const argKeys = Object.keys(gateArgs).sort();
-    if (argKeys.length !== 2 || argKeys[0] !== "choices" || argKeys[1] !== "question") {
+    const hasCommentFlag =
+      argKeys.length === 3 &&
+      argKeys[0] === "choices" &&
+      argKeys[1] === "question" &&
+      argKeys[2] === "withComment";
+    if (
+      (!hasCommentFlag && !(argKeys.length === 2 && argKeys[0] === "choices" && argKeys[1] === "question")) ||
+      (hasCommentFlag && gateArgs["withComment"] !== true)
+    ) {
       invalid(`entries[${String(index)}].args is not a gate argument object`);
     }
     const question = gateArgs["question"];
@@ -473,11 +482,10 @@ export function validateHistoryEntry(
   } else if (status === "settled") {
     if (failure !== null) invalid(`entries[${String(index)}] settled entry shape is inconsistent`);
     if (isGate) {
-      if (typeof result !== "string" || result.length === 0) {
-        invalid(`entries[${String(index)}] settled gate entry needs a string decision`);
-      }
-      if (isRecord(args) && Array.isArray(args["choices"]) && !(args["choices"] as unknown[]).includes(result)) {
-        invalid(`entries[${String(index)}] settled gate decision is outside its choices`);
+      try {
+        parseGateResultValue(result, args);
+      } catch {
+        invalid(`entries[${String(index)}] settled gate entry needs a valid decision result`);
       }
     } else if (isSleep) {
       if (result !== null) invalid(`entries[${String(index)}] settled sleep entry result must be null`);

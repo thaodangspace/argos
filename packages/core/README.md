@@ -274,7 +274,8 @@ read-only enforcement. See [`docs/v2-clean-start.md`](docs/v2-clean-start.md),
 3. The root task evaluates the frozen artifact deterministically against one authoritative
    effect history. Agent operations become durable worker attempts with stable launch identities;
    parallel branches have stable paths and input order; gates and sleeps persist absolute wake/decision
-   state. A crash or restart resumes from committed history, replays settled results without
+   state (opted-in gate comments commit with the result, bounded at 4,000 characters and never
+   projected by status/watch). A crash or restart resumes from committed history, replays settled results without
    relaunch, adopts a uniquely labelled hc terminal after a lost reply, or suspends explicitly
    (`launch_uncertain`, `adapter_missing`, `version_incompatible`, `policy_denied`, …).
 4. Operator event streams are bounded separately from complete replay history; a slow watcher is
@@ -296,7 +297,9 @@ read-only enforcement. See [`docs/v2-clean-start.md`](docs/v2-clean-start.md),
   checkouts; it is not a sandbox. `hc` workers run with the operator's local authority, so only run
   trusted workflows.
 - **Voluntary gates only:** mandatory human approval is refused because a shared local account
-  and token cannot prove human identity.
+  and token cannot prove human identity. `ctx.gate({... withComment: true})` returns
+  `{choice, comment}` (`comment: null` if omitted); comments are capped at 4,000 characters,
+  refused over the limit, and never shown by status/watch/events.
 - **Finite limits:** every limit is a positive integer at or below the approved ceiling; request
   options may only narrow them. Oversized replay/result/event values are rejected, never truncated.
 - **Private data:** source, compiled artifact, inputs, prompts, results and history live in the

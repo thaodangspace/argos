@@ -371,6 +371,18 @@ const GATE_TWO_SOURCE = [
   "",
 ].join("\n");
 
+const GATE_COMMENT_SOURCE = [
+  "import { workflow, z } from '@thaodangspace/argos-sdk';",
+  "export default workflow({",
+  "  input: z.object({}),",
+  "  async run(ctx) {",
+  "    const answer = await ctx.gate({ question: 'Is this plan correct?', choices: ['accept', 'revise'], withComment: true });",
+  "    return { answer };",
+  "  },",
+  "});",
+  "",
+].join("\n");
+
 function sleepSource(ms: number): string {
   return [
     "import { workflow, z } from '@thaodangspace/argos-sdk';",
@@ -777,6 +789,96 @@ describe("v2 Phase 13 E2E waits", () => {
       } finally {
         await host.close();
       }
+    },
+    120_000,
+  );
+
+  it(
+    "commits opted-in gate comments into the result, refuses over-limit comments without truncation and hides comments from status/watch",
+    async () => {
+      const fixture = makeFixture();
+      const workflow = writeWorkflow(fixture, "gate-comment.ts", GATE_COMMENT_SOURCE);
+      const admitted = await submit(fixture, workflow, "p13-gate-comment");
+      await waitUntil(async () => (await gateList(fixture)).length === 1, "pending comment gate");
+      const gate = (await gateList(fixture))[0] as { gateId: string; status: string };
+      expect(gate.status).toBe("pending");
+      const comment = "Split phase 2. PRIVATE_COMMENT_SENTINEL_55";
+      const decided = await cliJson<Record<string, unknown>>(fixture, [
+        "decide",
+        admitted.runId,
+        gate.gateId,
+        "revise",
+        "--comment",
+        comment,
+        "--request-id",
+        "p13-gate-comment-decide",
+        "--json",
+      ]);
+      expect(decided).toMatchObject({ decision: "revise", comment });
+      const replay = await cliJson<Record<string, unknown>>(fixture, [
+        "decide",
+        admitted.runId,
+        gate.gateId,
+        "revise",
+        "--comment",
+        comment,
+        "--request-id",
+        "p13-gate-comment-decide",
+        "--json",
+      ]);
+      expect(replay).toEqual(decided);
+      const waited = await cliJson<Record<string, unknown>>(
+        fixture,
+        ["wait", admitted.runId, "--timeout", "10s", "--json"],
+        { timeoutMs: 20_000 },
+      );
+      expect(waited).toMatchObject({
+        status: "completed",
+        terminal: true,
+        result: { answer: { choice: "revise", comment } },
+      });
+      const finalStatus = await statusOf(fixture, admitted.runId);
+      expect(finalStatus.gates?.[0]).toMatchObject({ status: "decided", decision: "revise" });
+      expect(finalStatus.gates?.[0]).not.toHaveProperty("comment");
+      expect(JSON.stringify(finalStatus)).not.toContain(comment);
+      const watched = await runCli(fixture, ["watch", admitted.runId, "--jsonl"]);
+      expect(watched.code, watched.stderr).toBe(0);
+      expect(watched.stdout).toContain('"kind":"gate_decided"');
+      expect(watched.stdout).not.toContain(comment);
+
+      const limitRun = await submit(fixture, workflow, "p13-gate-comment-limit");
+      await waitUntil(async () => (await gateList(fixture)).length === 1, "pending limit gate");
+      const limitGate = (await gateList(fixture))[0] as { gateId: string };
+      const tooLong = "c".repeat(4_001);
+      const refused = await cliJson<Record<string, unknown>>(
+        fixture,
+        ["decide", limitRun.runId, limitGate.gateId, "revise", "--comment", tooLong, "--json"],
+        { expectedCode: 2 },
+      );
+      expect(refused["code"]).toBe("invalid_request");
+      expect(String(refused["message"])).toContain("4000");
+      expect((await gateList(fixture))[0]?.gateId).toBe(limitGate.gateId);
+      const atLimit = "c".repeat(4_000);
+      await cliJson<Record<string, unknown>>(fixture, [
+        "decide",
+        limitRun.runId,
+        limitGate.gateId,
+        "revise",
+        "--comment",
+        atLimit,
+        "--json",
+      ]);
+      const limitWaited = await cliJson<Record<string, unknown>>(
+        fixture,
+        ["wait", limitRun.runId, "--timeout", "10s", "--json"],
+        { timeoutMs: 20_000 },
+      );
+      expect(limitWaited).toMatchObject({
+        status: "completed",
+        terminal: true,
+        result: { answer: { choice: "revise", comment: atLimit } },
+      });
+      expect(JSON.stringify(await statusOf(fixture, limitRun.runId))).not.toContain(atLimit);
     },
     120_000,
   );

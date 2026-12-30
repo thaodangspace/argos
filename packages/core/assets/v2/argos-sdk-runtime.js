@@ -247,6 +247,7 @@
         : 3;
     var agentOptionsCwd = !(config && config.agentOptionsCwd === false);
     var agentOptionsTimeoutMs = !(config && config.agentOptionsTimeoutMs === false);
+    var gateOptionsWithComment = !(config && config.gateOptionsWithComment === false);
     var consumedOrder = [];
     var consumedTrace = [];
     var consumedSet = Object.create(null);
@@ -772,11 +773,32 @@
       return { args: execArgs, schema: null };
     }
 
-    function parseGateOptions(options) {
+    function parseGateOptions(options, allowWithComment) {
       if (!isPlainRecord(options)) throw new Error("gate options must be an object");
       var keys = ownKeys(options);
-      if (keys.length !== 2 || keys[0] !== "choices" || keys[1] !== "question") {
+      var hasWithComment = allowWithComment && keys.indexOf("withComment") !== -1;
+      if (hasWithComment) {
+        if (
+          keys.length !== 3 ||
+          keys[0] !== "choices" ||
+          keys[1] !== "question" ||
+          keys[2] !== "withComment"
+        ) {
+          throw new Error("gate options must contain only question, choices and optional withComment");
+        }
+      } else if (keys.length !== 2 || keys[0] !== "choices" || keys[1] !== "question") {
+        if (allowWithComment) {
+          throw new Error("gate options must contain only question, choices and optional withComment");
+        }
         throw new Error("gate options must contain exactly question and choices");
+      }
+      var withComment = false;
+      if (hasWithComment) {
+        var rawWithComment = ownData(options, "withComment");
+        if (typeof rawWithComment !== "boolean") {
+          throw new Error("withComment must be a boolean");
+        }
+        withComment = rawWithComment;
       }
       var question = ownData(options, "question");
       var choices = ownData(options, "choices");
@@ -805,7 +827,62 @@
         if (normalized.indexOf(choice) !== -1) throw new Error("choices must be unique");
         normalized.push(choice);
       }
-      return { args: { question: question, choices: normalized }, schema: null };
+      var args = { question: question, choices: normalized };
+      if (withComment) args.withComment = true;
+      return { args: args, schema: null };
+    }
+
+    function storedGateResult(result, wantsComment, choices) {
+      if (!wantsComment) {
+        if (
+          typeof result !== "string" ||
+          result.length === 0 ||
+          result.length > 64 ||
+          result.indexOf("\0") !== -1 ||
+          choices.indexOf(result) === -1
+        ) {
+          return undefined;
+        }
+        return result;
+      }
+      if (!isPlainRecord(result) || Object.getOwnPropertySymbols(result).length > 0) {
+        return undefined;
+      }
+      var storedKeys = Object.getOwnPropertyNames(result).sort();
+      if (storedKeys.length !== 2 || storedKeys[0] !== "choice" || storedKeys[1] !== "comment") {
+        return undefined;
+      }
+      var choiceDescriptor = Object.getOwnPropertyDescriptor(result, "choice");
+      var commentDescriptor = Object.getOwnPropertyDescriptor(result, "comment");
+      if (
+        choiceDescriptor === undefined ||
+        !("value" in choiceDescriptor) ||
+        commentDescriptor === undefined ||
+        !("value" in commentDescriptor)
+      ) {
+        return undefined;
+      }
+      var storedChoice = choiceDescriptor.value;
+      var storedComment = commentDescriptor.value;
+      if (
+        typeof storedChoice !== "string" ||
+        storedChoice.length === 0 ||
+        storedChoice.length > 64 ||
+        storedChoice.indexOf("\0") !== -1 ||
+        choices.indexOf(storedChoice) === -1
+      ) {
+        return undefined;
+      }
+      if (
+        storedComment !== null &&
+        (typeof storedComment !== "string" ||
+          storedComment.length === 0 ||
+          storedComment.length > 4000 ||
+          storedComment.indexOf("\0") !== -1)
+      ) {
+        return undefined;
+      }
+      return { choice: storedChoice, comment: storedComment };
     }
 
     function parseSleepArguments(ms, argumentCount) {
@@ -1104,11 +1181,12 @@
       branch.ordinal = ordinal + 1;
       var parsed;
       try {
-        parsed = parseGateOptions(options);
+        parsed = parseGateOptions(options, gateOptionsWithComment);
       } catch (error) {
         setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
         return neverCall(branch);
       }
+      var wantsComment = parsed.args.withComment === true;
       var argCanonical;
       try {
         argCanonical = canon(parsed.args);
@@ -1152,11 +1230,25 @@
         });
         if (fatal !== null) return neverCall(branch);
         if (historical.status === "settled") {
-          if (typeof historical.result !== "string") {
-            setFatal("policy_violation", "invalid_result", "stored gate decision is not a string");
+          var storedResult = storedGateResult(historical.result, wantsComment, parsed.args.choices);
+          if (storedResult === undefined) {
+            setFatal(
+              "policy_violation",
+              "invalid_result",
+              wantsComment
+                ? "stored gate result is not a valid choice/comment object"
+                : "stored gate decision is not a string",
+            );
             return neverCall(branch);
           }
-          return resolvedCall(historical.result, branch);
+          var resultValue;
+          try {
+            resultValue = deepFreeze(cloneJson(storedResult));
+          } catch (error) {
+            setFatal("policy_violation", "non_json_result", "stored gate result is not finite JSON");
+            return neverCall(branch);
+          }
+          return resolvedCall(resultValue, branch);
         }
         if (historical.status === "failed") {
           return rejectedCall(operationError(historical.failure), branch);
