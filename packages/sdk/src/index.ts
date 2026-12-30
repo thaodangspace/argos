@@ -29,6 +29,8 @@ export {
 export type {
   AgentOptions,
   AgentWriteMode,
+  ExecOptions,
+  ExecResult,
   GateOptions,
   JsonPrimitive,
   JsonValue,

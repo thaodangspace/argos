@@ -37,7 +37,7 @@ export function isTerminalStatus(status: string): boolean {
  */
 export function deriveActiveRunStatus(history: V2HistoryDocumentValue): "running" | "waiting" {
   const hasRunnableAgent = history.entries.some(
-    (entry) => entry.status === "pending" && entry.kind === "agent",
+    (entry) => entry.status === "pending" && (entry.kind === "agent" || entry.kind === "exec"),
   );
   if (hasRunnableAgent) return "running";
   const hasPendingWait = history.entries.some(

@@ -1,6 +1,6 @@
 # Argos v2 operator policy contract (`<v2-home>/policy.json`)
 
-2026-12-24 · Phase 4 feasibility contract plus Phase 7 production home/policy/admission and Phase 17 hc-only/retention hardening; 2026-12-25 writable-workers candidate (`shared-checkout`) contract · **proposed apart from the approved defaults and operator decision B: approved execution uses the sampled 256 MiB workload-tree RSS monitor (not a hard cap; transient overshoot possible, no guaranteed polling latency); explicit hard-only requirements are refused**. **Scope change 2026-12-24:** `hc` is the only v2 backend; public operator policy accepts only `hc` and `hc/<template>` targets, while Paseo/Rex ports are deferred. The generic internal adapter registry and an explicit test-only executor seam remain for deterministic test doubles and mixed-access safety coverage only; they cannot be activated through `policy.json`, the CLI or the daemon.
+2026-12-24 · Phase 4 feasibility contract plus Phase 7 production home/policy/admission and Phase 17 hc-only/retention hardening; 2026-12-25 writable-workers candidate (`shared-checkout`) contract; 2026-12-30 operator-approved `commands` (`ctx.exec`) contract · **proposed apart from the approved defaults and operator decision B: approved execution uses the sampled 256 MiB workload-tree RSS monitor (not a hard cap; transient overshoot possible, no guaranteed polling latency); explicit hard-only requirements are refused**. **Scope change 2026-12-24:** `hc` is the only v2 backend; public operator policy accepts only `hc` and `hc/<template>` targets, while Paseo/Rex ports are deferred. The generic internal adapter registry and an explicit test-only executor seam remain for deterministic test doubles and mixed-access safety coverage only; they cannot be activated through `policy.json`, the CLI or the daemon.
 
 **Trusted workflow source (#50, 2026-12-30).** Workflow source is trusted like `hc` workers and can
 exercise the operator's authority; never run untrusted workflows. `node:vm` is used for
@@ -76,8 +76,10 @@ approved defaults and the operator-approved decision-B sampled monitoring policy
   approvals or limits. A missing home policy denies everything (`policy_missing`), even when a
   project-local file contains broad grants. Unknown top-level policy keys (including any
   project-authority field) are `policy_invalid`.
-- **Strict versioned JSON:** the top-level object has exactly the six keys below; unknown or missing
-  keys fail `policy_invalid`. `version` is the integer `1`.
+- **Strict versioned JSON:** the top-level object requires the six keys below plus an optional
+  `commands` map; unknown keys or missing required keys fail `policy_invalid`. `version` is the
+  integer `1`. Legacy six-key policies without `commands` remain valid and freeze an empty command
+  map.
 
 ```json
 {
@@ -88,6 +90,9 @@ approved defaults and the operator-approved decision-B sampled monitoring policy
     "reviewer": { "executor": "hc", "target": "hc/claude-sonnet-medium" }
   },
   "workers": { "trust": "trusted", "write": "read-only" },
+  "commands": {
+    "test": { "argv": ["npm", "test"], "timeoutMs": 1200000, "write": "shared-checkout" }
+  },
   "approvals": { "mode": "voluntary" },
   "limits": {
     "maxOperations": 100,
@@ -245,6 +250,44 @@ const review = await ctx.agent({
   intervene between calls, external terminals/other homes/shared refs/detached children are outside
   coordination.
 
+### `commands`: operator-approved local commands (`ctx.exec`)
+
+- Optional `commands` object (at most 64 entries). Command names match `^[a-z][a-z0-9_-]{0,63}$`
+  and are looked up as own keys (inherited `Object.prototype` names are never commands). Each
+  definition is a strict object with these fields:
+  - `argv` (required): 1–65 bounded NUL-free strings (total at most 16 KiB). The first entry is
+    the executable; the daemon spawns it directly with `shell: false`, never through a shell or
+    command string. The workflow can only name a policy command and cannot supply or replace the
+    program.
+  - `timeoutMs` (required): finite positive integer up to `runDeadlineMs` (86,400,000 ms). The
+    effective timeout is also clipped by the policy `attemptMs` and the run deadline.
+  - `write` (optional, default `read-only`): `read-only`, `shared-checkout` or
+    `isolated-worktree`. It is a per-command maximum intersected with frozen/current
+    `workers.write` exactly like worker call intent; `shared-checkout` commands require a verified
+    Git worktree and share the durable checkout queue/lease/generation with `shared-checkout`
+    workers; `isolated-worktree` is refused before launch (`write_mode_unsupported`).
+  - `allowArgs` (optional, default `false`): only when `true` may a workflow append up to 64
+    bounded arguments to the frozen `argv`. Supplying arguments to a command without `allowArgs`
+    is denied `policy_denied` before launch.
+- `ctx.exec({ command })` executes in the frozen project root with no shell and with the daemon's
+  sanitized environment minus any `ARGOS_*` variable. A nonzero exit is an ordinary settled result
+  `{ exitCode, outputTail, outputTruncated }`; a timeout (`attempt_timeout`) or failed start
+  (`operation_failed`) is a typed, catchable operation failure, never an automatic retry. The
+  retained `outputTail` is the bounded end of combined output (at most 8 KiB, trimmed further to
+  fit the frozen result cap) and is stored only in private replay history; `status`, `ls`,
+  `watch` and events omit it (only `wait` returns the terminal value).
+- **Frozen/current grant:** admission freezes the command map in the policy snapshot. An unknown
+  frozen command or frozen policy violation is `policy_denied` before any task/attempt/launch; a
+  later current-policy removal or changed `argv`/`timeoutMs`/`write`/`allowArgs` denies further
+  dispatch `policy_denied` rather than widening the frozen run. Restoring the original definition
+  permits a suspended run to continue without recompiling source.
+- **Durability and limits:** each `ctx.exec` is one durable operation with a stable launch ID and
+  attempt record; it counts against `maxOperations`, `maxAttemptsPerCall`, per-run/home active
+  worker limits and `runDeadlineMs`, works inside `ctx.parallel`, and replays its stored result
+  without running the command again. If the daemon stops or crashes while a command may have
+  started, restart never silently relaunches it: the run suspends `launch_uncertain` (a writer
+  attempt keeps its checkout ownership) and an operator resume cannot bypass the uncertainty.
+
 ### `approvals`: voluntary gates only
 
 - `mode` is **`voluntary` only**. `mandatory`/`required` is rejected
@@ -339,12 +382,12 @@ const review = await ctx.agent({
 | Code | When |
 |---|---|
 | `policy_missing` | no `<v2-home>/policy.json` |
-| `policy_invalid` | malformed JSON, wrong version, unknown/missing key, bad roots/role/target/limits, symlink file |
+| `policy_invalid` | malformed JSON, wrong version, unknown/missing key, bad roots/role/target/commands/limits, symlink file |
 | `policy_not_owned` / `policy_permissions` | wrong file owner / group-other access on policy file |
 | `policy_too_large` | policy file exceeds `64 KiB` |
 | `home_invalid` / `home_not_owned` / `home_permissions` | bad v2 home path/owner/mode, canonical resolved v1 exclusion, missing/malformed/mismatched v2 storage identity marker, symlinked or hardlinked storage |
 | `project_not_allowed` | real cwd not equal to/inside any allowed real root |
-| `policy_denied` | missing role grant, revoked/changed frozen grant, or call intent not permitted by frozen/current write grant |
+| `policy_denied` | missing role/command grant, revoked/changed frozen grant, call intent not permitted by frozen/current write grant, or workflow arguments refused by `allowArgs` |
 | `mandatory_approval_unsupported` | policy requires mandatory human approval |
 | `worker_isolation_unsupported` | policy requests untrusted/isolated workers without enforced isolation |
 | `write_mode_unsupported` | policy requests a write mode outside read-only/shared-checkout/isolated-worktree, or an adapter capability refuses the resolved mode (for example `hc` isolation) |
@@ -413,7 +456,7 @@ and `packages/core/test/e2e/v2/admission.test.ts` (real supervised compiler, tem
 
 ### Production policy and limits
 
-- `loadV2Policy`/`validateV2Policy` enforce the strict six-key version-1 object, stable refusal
+- `loadV2Policy`/`validateV2Policy` enforce the strict version-1 object (six required keys plus optional `commands`), stable refusal
   codes, 64 KiB policy cap, `0600` (or stricter, no group/other bits) regular non-symlink
   file owned by the operator, canonicalized real roots, 1–64 own-key role grants, executor-prefixed
   targets, trusted-only workers, `read-only`/`shared-checkout`/`isolated-worktree` writes, voluntary
@@ -656,3 +699,15 @@ settlement (stored result replayed with no relaunch, exactly 2 total). Edited so
 runtime, restored runtime, revoked role and unavailable executor across reopen keep the original
 frozen artifact and refuse resume until prerequisites are restored; suspension never bypasses a
 mismatch.
+
+
+## Operator-approved commands (`ctx.exec`) verification
+
+`packages/core/test/v2/commands.test.ts` covers strict command policy parsing/defaults/freezing
+and exec envelope/result/event bounds without spawning processes. `packages/core/test/e2e/v2/commands.test.ts`
+runs real isolated compilation/replay with operator-approved commands: unknown commands and
+disallowed arguments fail `policy_denied` with zero launches, nonzero exits return settled results,
+stdout/stderr tails are bounded/redacted from `status`/`watch`, `allowArgs` appends only allowed
+arguments, timeout/failed-start failures are typed, `ctx.exec` works in `ctx.parallel` under
+operation limits, writer commands serialize through the checkout queue, and daemon kill/graceful
+stop restarts suspend `launch_uncertain` with exactly one command launch.

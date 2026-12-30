@@ -200,29 +200,52 @@ export function buildRunDetail(
       ? source.homeIdentity
       : undefined;
 
-  detail.operations = history.entries.map((entry) => ({
-    operationKey: entry.key,
-    branchPath: entry.branchPath,
-    ordinal: entry.ordinal,
-    kind: entry.kind,
-    status: entry.status,
-    attempt: entry.attempt,
-    attempts: entry.attempts,
-    executor: entry.executor,
-    target: entry.target,
-    launchIds: entry.launchIds.slice(-16),
-    failureCode: entry.failure === null ? null : entry.failure.code,
-    timing: operationTiming(history, entry.key),
-    ...(entry.workerWriteMode === undefined ? {} : { workerWriteMode: entry.workerWriteMode }),
-    ...(entry.kind === "parallel"
-      ? {
-          branchCount: entry.branchCount ?? 0,
-          concurrency: entry.concurrency ?? 0,
-        }
-      : {}),
-    ...(entry.kind === "gate" && entry.gateId !== null ? { gateId: entry.gateId } : {}),
-    ...(entry.kind === "sleep" && entry.wakeAt !== null ? { wakeAt: entry.wakeAt } : {}),
-  }));
+  detail.operations = history.entries.map((entry) => {
+    const execCommand =
+      entry.kind === "exec" &&
+      typeof entry.args === "object" &&
+      entry.args !== null &&
+      !Array.isArray(entry.args) &&
+      typeof (entry.args as Record<string, unknown>)["command"] === "string"
+        ? ((entry.args as Record<string, unknown>)["command"] as string)
+        : undefined;
+    const execExitCode =
+      entry.kind === "exec" &&
+      entry.status === "settled" &&
+      typeof entry.result === "object" &&
+      entry.result !== null &&
+      !Array.isArray(entry.result) &&
+      typeof (entry.result as Record<string, unknown>)["exitCode"] === "number"
+        ? ((entry.result as Record<string, unknown>)["exitCode"] as number)
+        : entry.kind === "exec"
+          ? null
+          : undefined;
+    return {
+      operationKey: entry.key,
+      branchPath: entry.branchPath,
+      ordinal: entry.ordinal,
+      kind: entry.kind,
+      status: entry.status,
+      attempt: entry.attempt,
+      attempts: entry.attempts,
+      executor: entry.executor,
+      target: entry.target,
+      launchIds: entry.launchIds.slice(-16),
+      failureCode: entry.failure === null ? null : entry.failure.code,
+      timing: operationTiming(history, entry.key),
+      ...(entry.workerWriteMode === undefined ? {} : { workerWriteMode: entry.workerWriteMode }),
+      ...(entry.kind === "parallel"
+        ? {
+            branchCount: entry.branchCount ?? 0,
+            concurrency: entry.concurrency ?? 0,
+          }
+        : {}),
+      ...(entry.kind === "gate" && entry.gateId !== null ? { gateId: entry.gateId } : {}),
+      ...(entry.kind === "sleep" && entry.wakeAt !== null ? { wakeAt: entry.wakeAt } : {}),
+      ...(execCommand === undefined ? {} : { command: execCommand }),
+      ...(execExitCode === undefined ? {} : { exitCode: execExitCode }),
+    };
+  });
 
   detail.attempts = history.workerAttempts.map(
     (attempt): RunAttemptSummary => ({

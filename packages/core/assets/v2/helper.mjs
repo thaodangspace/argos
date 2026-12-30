@@ -1629,7 +1629,7 @@ function scanFunctionDefinitions(tokens, starts, declarations, contextName, runS
       if (!tokenIs(bodyTokens[index + 1], "punct", ".")) continue;
       const method = bodyTokens[index + 2];
       if (method === undefined || method.kind !== "id") continue;
-      if (!["agent", "parallel", "gate", "sleep"].includes(method.value)) continue;
+      if (!["agent", "parallel", "gate", "sleep", "exec"].includes(method.value)) continue;
       if (!tokenIs(bodyTokens[index + 3], "punct", "(")) continue;
       return true;
     }
@@ -1670,7 +1670,7 @@ function validateContextUsage(tokens, starts, runSig, callbacks, contextName, al
   for (const callback of callbacks) {
     if (callback.expressionBody && callback.arrowIndex >= 0) expressionArrowIndices.add(callback.arrowIndex);
   }
-  const knownMethods = new Set(["agent", "parallel", "gate", "sleep"]);
+  const knownMethods = new Set(["agent", "parallel", "gate", "sleep", "exec"]);
   const closureCode = restricted ? "policy_violation" : "unsupported_closure";
   const unsupported = (method, token) => {
     throw new HelperError(
@@ -1752,7 +1752,7 @@ function validateContextUsage(tokens, starts, runSig, callbacks, contextName, al
 }
 
 function validateSourcePolicy(source, supportedOperations) {
-  const allOperations = ["agent", "parallel", "gate", "sleep"];
+  const allOperations = ["agent", "parallel", "gate", "sleep", "exec"];
   const restricted = supportedOperations !== undefined && supportedOperations !== null;
   const allowedOperations = new Set(restricted ? supportedOperations : allOperations);
   const tokens = tokenizeSource(source);
@@ -2094,11 +2094,11 @@ function compileMode(request, args) {
   }
   let supportedOperations = null;
   if (request.supportedOperations !== undefined) {
-    const known = new Set(["agent", "parallel", "gate", "sleep"]);
+    const known = new Set(["agent", "parallel", "gate", "sleep", "exec"]);
     if (
       !Array.isArray(request.supportedOperations) ||
       request.supportedOperations.length === 0 ||
-      request.supportedOperations.length > 4 ||
+      request.supportedOperations.length > 5 ||
       request.supportedOperations.some((entry) => typeof entry !== "string" || !known.has(entry))
     ) {
       throw new HelperError("invalid_request", "supportedOperations must be a bounded list of SDK operations");

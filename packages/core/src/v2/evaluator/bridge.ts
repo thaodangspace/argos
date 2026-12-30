@@ -20,7 +20,12 @@ import {
   GATE_CHOICES_LIMIT,
   GATE_QUESTION_LIMIT,
   OPERATION_KEY_LIMIT,
+  EXEC_ARG_LENGTH_LIMIT,
+  EXEC_ARGS_LIMIT,
+  EXEC_COMMAND_NAME_PATTERN,
   normalizeAgentCommandArgs,
+  normalizeExecCommandArgs,
+  validateExecResultValue,
   V2_CONTRACT_VERSION,
   V2_LIMITS,
   V2_PROTOCOL_MAJOR,
@@ -82,7 +87,7 @@ export interface ReplayConsumedEntry {
   readonly key: string;
   readonly branchPath: string;
   readonly ordinal: number;
-  readonly kind: "agent" | "gate" | "parallel" | "sleep";
+  readonly kind: "agent" | "exec" | "gate" | "parallel" | "sleep";
   readonly args: JsonValue;
   readonly schema: JsonValue | null;
 }
@@ -90,7 +95,7 @@ const ReplayConsumedEntrySchema = z.strictObject({
   key: ReplayOperationKeySchema,
   branchPath: ReplayBranchPathSchema,
   ordinal: ReplayOrdinalSchema,
-  kind: z.enum(["agent", "gate", "parallel", "sleep"]),
+  kind: z.enum(["agent", "exec", "gate", "parallel", "sleep"]),
   args: ReplayConsumedJsonValueSchema,
   schema: ReplayConsumedJsonValueSchema,
 }) as unknown as z.ZodType<ReplayConsumedEntry>;
@@ -176,6 +181,12 @@ const ReplayGateArgsSchema = z.strictObject({
 const ReplaySleepArgsSchema = z.strictObject({
   ms: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
 });
+const ReplayExecArgsSchema = z.strictObject({
+  command: z.string().regex(EXEC_COMMAND_NAME_PATTERN),
+  args: z
+    .array(z.string().max(EXEC_ARG_LENGTH_LIMIT).refine((value) => !value.includes("\0"), { message: "must not contain NUL" }))
+    .max(EXEC_ARGS_LIMIT),
+});
 const ReplayParallelArgsSchema = z.strictObject({
   items: z.array(z.unknown()).max(V2_LIMITS.maxFanout),
   concurrency: z.number().int().min(0).max(V2_LIMITS.maxConcurrentWorkersPerRun),
@@ -202,6 +213,13 @@ export const ReplaySleepCommandDraftSchema = z.strictObject({
   args: ReplaySleepArgsSchema,
   schema: z.null(),
 });
+export const ReplayExecCommandDraftSchema = z.strictObject({
+  kind: z.literal("exec"),
+  branchPath: ReplayBranchPathSchema,
+  ordinal: ReplayOrdinalSchema,
+  args: ReplayExecArgsSchema,
+  schema: z.null(),
+});
 export const ReplayParallelCommandDraftSchema = z.strictObject({
   kind: z.literal("parallel"),
   branchPath: ReplayBranchPathSchema,
@@ -211,6 +229,7 @@ export const ReplayParallelCommandDraftSchema = z.strictObject({
 });
 export const ReplayCommandDraftSchema = z.discriminatedUnion("kind", [
   ReplayAgentCommandDraftSchema,
+  ReplayExecCommandDraftSchema,
   ReplayGateCommandDraftSchema,
   ReplaySleepCommandDraftSchema,
   ReplayParallelCommandDraftSchema,
@@ -221,7 +240,7 @@ export const ReplayHistoryEntrySchema = z.strictObject({
   key: ReplayOperationKeySchema,
   branchPath: ReplayBranchPathSchema,
   ordinal: ReplayOrdinalSchema,
-  kind: z.enum(["agent", "gate", "parallel", "sleep"]),
+  kind: z.enum(["agent", "exec", "gate", "parallel", "sleep"]),
   status: z.enum(["pending", "settled", "failed"]),
   argCanonical: z.string().max(V2_LIMITS.maxFrameBytes),
   schemaCanonical: z.string().max(V2_LIMITS.maxFrameBytes).nullable(),
@@ -317,7 +336,7 @@ export const HelperResponseSchema = z.union([
   HelperFailureSchema,
 ]);
 
-export const SupportedOperationSchema = z.enum(["agent", "parallel", "gate", "sleep"]);
+export const SupportedOperationSchema = z.enum(["agent", "parallel", "gate", "sleep", "exec"]);
 export type SupportedOperation = z.infer<typeof SupportedOperationSchema>;
 
 export const HelperCompileRequestSchema = z.strictObject({
@@ -331,7 +350,7 @@ export const HelperCompileRequestSchema = z.strictObject({
   sdkVersion: z.string().regex(/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u, {
     message: "sdkVersion must be an exact stable version",
   }),
-  supportedOperations: z.array(SupportedOperationSchema).min(1).max(4).optional(),
+  supportedOperations: z.array(SupportedOperationSchema).min(1).max(5).optional(),
 });
 
 export const HelperSchemaRequestSchema = z.strictObject({
@@ -467,6 +486,24 @@ function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
     ) {
       throw new ArgosV2Error("invalid_result", "parallel replay history entry shape is invalid");
     }
+  } else if (entry.kind === "exec") {
+    if (
+      entry.schemaCanonical !== null ||
+      entry.schemaDigest !== null ||
+      entry.branchCount !== null ||
+      entry.concurrency !== null
+    ) {
+      throw new ArgosV2Error("invalid_result", "exec replay history entry shape is invalid");
+    }
+    if (entry.status === "failed" && entry.failure === null) {
+      throw new ArgosV2Error("invalid_result", "failed replay history needs a failure");
+    }
+    if (entry.status === "settled") {
+      if (entry.result === null) {
+        throw new ArgosV2Error("invalid_result", "settled exec replay history needs a result");
+      }
+      validateExecResultValue(entry.result);
+    }
   } else if (entry.kind === "gate" || entry.kind === "sleep") {
     if (
       entry.schemaCanonical !== null ||
@@ -505,6 +542,22 @@ function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
     } catch (error) {
       if (error instanceof ArgosV2Error && error.code === "digest_mismatch") throw error;
       throw new ArgosV2Error("invalid_result", "agent replay history arguments are invalid");
+    }
+  }
+  if (entry.kind === "exec") {
+    let rawArgs: unknown;
+    try {
+      rawArgs = JSON.parse(entry.argCanonical) as unknown;
+      const normalized = normalizeExecCommandArgs(rawArgs);
+      if (canonicalJson(normalized, { maxDepth: JSON_MAX_DEPTH }) !== entry.argCanonical) {
+        throw new ArgosV2Error(
+          "digest_mismatch",
+          "history argument canonical text does not match normalized exec arguments",
+        );
+      }
+    } catch (error) {
+      if (error instanceof ArgosV2Error && error.code === "digest_mismatch") throw error;
+      throw new ArgosV2Error("invalid_result", "exec replay history arguments are invalid");
     }
   }
   if (entry.schemaCanonical === null || entry.schemaDigest === null) {
@@ -586,6 +639,11 @@ function validateReplayCommandDraft(command: ReplayCommandDraft): void {
     validateReplayValue(command.args, V2_LIMITS.maxJsonValueBytes, "command arguments");
     normalizeAgentCommandArgs(command.args);
     validateSchemaDescriptor(command.schema);
+    return;
+  }
+  if (command.kind === "exec") {
+    validateReplayValue(command.args, V2_LIMITS.maxJsonValueBytes, "command arguments");
+    normalizeExecCommandArgs(command.args);
     return;
   }
   if (command.kind === "gate" || command.kind === "sleep") {

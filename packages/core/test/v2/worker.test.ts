@@ -688,6 +688,103 @@ describe("v2 Phase 10 fenced worker attempts", () => {
     expect(clock.pendingTimers()).toBe(0);
   });
 
+  it("settles completion between the last poll and the deadline and enforces timeout for late completion", async () => {
+    // The command completes between the last poll and the deadline; the deadline poll is late.
+    {
+      const fixture = makeFixture();
+      writePolicy(fixture, { limits: { attemptMs: 1_000 } });
+      const clock = makeManualClock(NOW);
+      const fake = createFakeHcPort({ outcomes: ["running"] });
+      const base = hcAdapter(fake);
+      const completedAt = NOW + 950;
+      let statusPolls = 0;
+      let resultReads = 0;
+      let released = false;
+      const adapter: WorkerAttemptAdapter = {
+        ...base,
+        async status(_req, handle) {
+          statusPolls += 1;
+          if (clock.now() < completedAt) return { status: "running" };
+          if (!released) {
+            released = true;
+            fake.releaseTerminal(handle.address);
+          }
+          return {
+            status: "terminal",
+            exitCode: 0,
+            signal: null,
+            reason: "exited",
+            protocolState: "exited",
+            ok: true,
+            completedAt,
+          };
+        },
+        async result() {
+          resultReads += 1;
+          return { status: "settled", value: SUCCESS_JSON };
+        },
+      };
+      const host = await openHost(fixture, { adapter: { hc: adapter }, clock, workerPollMs: 100 });
+      const admitted = await host.admit(request(fixture, "req-completed-between-polls"));
+      await flushUntil(() => statusPolls >= 1, "first status poll");
+      await clock.advanceTo(NOW + 900);
+      await clock.advanceTo(NOW + 1_000);
+      const state = await waitForState(host, admitted.runId, (value) =>
+        value.status === "completed" || value.status === "failed",
+      );
+      expect(state.status).toBe("completed");
+      expect(state.result).toEqual({ value: { plan: SUCCESS_JSON } });
+      expect(resultReads).toBe(1);
+      expect(statusPolls).toBeGreaterThanOrEqual(3);
+      expect(fake.kills).toHaveLength(0);
+      expect(fake.removes).toHaveLength(1);
+      await closeHost(host);
+      expect(clock.pendingTimers()).toBe(0);
+    }
+    // A late poll reports terminal state, but the recorded completion is after the deadline.
+    {
+      const fixture = makeFixture();
+      writePolicy(fixture, { limits: { attemptMs: 1_000 } });
+      const clock = makeManualClock(NOW);
+      const fake = createFakeHcPort({ outcomes: ["running"] });
+      const base = hcAdapter(fake);
+      const completedAt = NOW + 1_050;
+      let resultReads = 0;
+      const adapter: WorkerAttemptAdapter = {
+        ...base,
+        async status() {
+          if (clock.now() < NOW + 1_100) return { status: "running" };
+          return {
+            status: "terminal",
+            exitCode: 0,
+            signal: null,
+            reason: "exited",
+            protocolState: "exited",
+            ok: true,
+            completedAt,
+          };
+        },
+        async result() {
+          resultReads += 1;
+          return { status: "settled", value: SUCCESS_JSON };
+        },
+      };
+      const host = await openHost(fixture, { adapter: { hc: adapter }, clock, workerPollMs: 100 });
+      const admitted = await host.admit(request(fixture, "req-late-completion"));
+      await flushUntil(() => fake.launches.length === 1, "launch");
+      await clock.advanceTo(NOW + 900);
+      await clock.advanceTo(NOW + 1_500);
+      const failed = await waitForState(host, admitted.runId, (value) =>
+        value.status === "completed" || value.status === "failed",
+      );
+      expect(failed.status).toBe("failed");
+      expect(failed.failure?.code).toBe("attempt_timeout");
+      expect(resultReads).toBe(0);
+      await closeHost(host);
+      expect(clock.pendingTimers()).toBe(0);
+    }
+  });
+
   it("suspends without retrying when worker status is uncertain", async () => {
     const fixture = makeFixture();
     const fake = createFakeHcPort({ outcomes: ["running"] });

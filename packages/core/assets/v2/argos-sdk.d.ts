@@ -66,6 +66,15 @@ export interface AgentOptions<O> {
 export interface ParallelOptions {
   readonly concurrency?: number;
 }
+export interface ExecOptions {
+  readonly command: string;
+  readonly args?: readonly string[];
+}
+export type ExecResult = {
+  readonly exitCode: number;
+  readonly outputTail: string;
+  readonly outputTruncated: boolean;
+};
 export interface GateOptions<C extends string> {
   readonly question: string;
   readonly choices: readonly C[];
@@ -79,6 +88,7 @@ export interface WorkflowContext {
   ): Promise<R[]>;
   gate<C extends string>(options: GateOptions<C>): Promise<C>;
   sleep(ms: SleepMilliseconds): Promise<void>;
+  exec(options: ExecOptions): Promise<ExecResult>;
 }
 export declare const AGGREGATE_FAILURE_CODE: "parallel_failed";
 export declare const FAILURE_MESSAGE_LIMIT = 500;

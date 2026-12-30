@@ -11,7 +11,7 @@ offline command and never opens a home, SQLite or a worker. `argos run` never op
 | `validate <file\|-> [--json]` | artifact summary; offline isolated compiler | 0 valid, 2 invalid/usage |
 | `run <file\|-> [--input-json <json>] [--request-id <id>] [--json]` | `{runId, status}` after durable admission; `-` reads the same source bytes from stdin with the same validation, snapshot and receipt semantics | 0, 2 validation/refusal, 3 daemon/auth |
 | `ls [--json]` | `{runs: RunSummary[]}` | 0 |
-| `status <runId> [--json]` | bounded `RunDetail`: realized operations, parent branch paths, attempts, targets, timing, pending gates, budgets, unresolved workers and failure; **exit 0 for a readable failed run** | 0, 2 usage, 3 daemon/auth |
+| `status <runId> [--json]` | bounded `RunDetail`: realized operations, parent branch paths, attempts, targets, timing, pending gates, budgets, unresolved workers and failure; `exec` operations add `command`, `exitCode` and timing but never output; **exit 0 for a readable failed run** | 0, 2 usage, 3 daemon/auth |
 | `cancel <runId> [--json]` / `resume <runId> [--json]` | `{runId, status}` | 0, 2, 3 |
 | `wait <runId> --timeout <dur> [--until terminal\|gate-or-terminal] [--json]` | result envelope; only a completed terminal result carries `result.value`; `gates` lists pending gates for `gate-or-terminal` | 0 completed/gate/suspended, 1 failed/cancelled/**runtime**, 2 usage, 3 daemon/auth, 4 client timeout |
 | `watch <runId> [--after <cursor>] [--snapshot] [--jsonl]` | JSONL frames (`--jsonl`) or concise lines | 0 clean stream end, 1 runtime/stream error, 2 usage, 3 daemon/auth |
@@ -102,7 +102,9 @@ authoritative. A terminal failure event always has a retained slot.
 - **event**: the `EventEnvelope` contract object `{protocol, version, type:"event", runId, cursor,
   at, event, detail?}`. It contains only realized operation ids/keys, branch paths, attempts,
   targets, gate identities/choices, timing and terminal status/code — never prompts, source bytes,
-  schemas, replay results or reviewer summaries.
+  schemas, replay results or reviewer summaries. For `exec` operations the intent/settled/failed
+  events carry the command name, and settled events carry `exitCode`, `startedAt` and `durationMs`;
+  human `watch` prints these with `at`, while command output tails stay private.
 - **snapshot**: `{protocol, version, type:"snapshot", run: RunDetail}` — a bounded public status
   projection (same privacy rules as `status`), emitted only when `--snapshot` is requested.
 - **watch_end**: `{protocol, version, type:"watch_end", runId, status, cursor, terminal}` — clean

@@ -63,6 +63,7 @@ function emptyPolicySnapshot(): PolicySnapshotValue {
     version: 1,
     allowedProjectRoots: [],
     roles: {},
+    commands: {},
     workers: { trust: "trusted", write: "read-only" },
     approvals: { mode: "voluntary" },
     limits: {},
@@ -80,10 +81,25 @@ function clonePolicySnapshot(snapshot: PolicySnapshotValue): PolicySnapshotValue
     const value = snapshot.limits[key];
     if (value !== undefined) limits[key] = value;
   }
+  let commands: Record<string, { argv: string[]; timeoutMs: number; write: string; allowArgs: boolean }> | undefined;
+  if (snapshot.commands !== undefined) {
+    commands = {};
+    for (const name of Object.keys(snapshot.commands).sort()) {
+      const command = snapshot.commands[name];
+      if (command === undefined) continue;
+      commands[name] = {
+        argv: [...command.argv],
+        timeoutMs: command.timeoutMs,
+        write: command.write,
+        allowArgs: command.allowArgs,
+      };
+    }
+  }
   return {
     version: snapshot.version,
     allowedProjectRoots: [...snapshot.allowedProjectRoots],
     roles,
+    ...(commands === undefined ? {} : { commands }),
     workers: { ...snapshot.workers },
     approvals: { ...snapshot.approvals },
     limits,

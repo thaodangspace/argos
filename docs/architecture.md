@@ -49,8 +49,8 @@ daemon is down.
 
 | Workspace | Package | Contents |
 |---|---|---|
-| `packages/sdk` | `@thaodangspace/argos-sdk` | `workflow`, restricted serializable `z` subset, `ctx.agent`/`ctx.parallel`/`ctx.gate`/`ctx.sleep`, typed errors; zero runtime dependencies and no Node/daemon imports |
-| `packages/core` | `@thaodangspace/argos-core` | `src/v2/**` (contracts, home/policy/limits, durable admission/history/worker/parallel/gates/sleep, evaluator bridge/compiler/supervisor/captures, platform supervision/native/helper/lock/socket, daemon owner/server/auth/lifecycle, RPC protocol/client/summary/stream/wait, hc adapter) plus reviewed shared `src/hc/{port,client,catalog}.ts`; stripped v1 trees are absent |
+| `packages/sdk` | `@thaodangspace/argos-sdk` | `workflow`, restricted serializable `z` subset, `ctx.agent`/`ctx.parallel`/`ctx.gate`/`ctx.sleep`/`ctx.exec`, typed errors; zero runtime dependencies and no Node/daemon imports |
+| `packages/core` | `@thaodangspace/argos-core` | `src/v2/**` (contracts, home/policy/limits, durable admission/history/worker/parallel/gates/sleep, evaluator bridge/compiler/supervisor/captures, platform supervision/native/helper/lock/socket, daemon owner/server/auth/lifecycle, RPC protocol/client/summary/stream/wait, hc and local-command adapters) plus reviewed shared `src/hc/{port,client,catalog}.ts`; stripped v1 trees are absent |
 | `packages/cli` | `@thaodangspace/argos` | `src/index.ts` public entry, `src/v2/**` dispatcher/connect/run/inspect/control/wait/watch/gates/validate/output/source/spawn; no v1 commands, templates or UI |
 
 Core publishes only the package identity (`PACKAGE_NAME`) and five explicit v2 subpaths:
@@ -100,10 +100,12 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
 ## Admission, policy and replay
 
 1. **Authorize and freeze:** `POST`/RPC `run.submit` carries source bytes, canonical input, request
-   ID and the caller's resolved real cwd. The daemon re-reads `<v2-home>/policy.json` (strict six-key
-   version 1, `0600`, <=64 KiB); `hc` is the only accepted executor and `hc/<template>` the only
-   target. Role lookup is own-key on a null-prototype map. It validates input JSON locally and
-   against the validated input schema, checks source/input/schema/event limits and `requireCostCap`
+   ID and the caller's resolved real cwd. The daemon re-reads `<v2-home>/policy.json` (version 1;
+   six required keys plus optional `commands`, `0600`, <=64 KiB); `hc` is the only accepted executor
+   and `hc/<template>` the only target; approved commands freeze their `argv`/`timeoutMs`/`write`/
+   `allowArgs` definitions. Role and command lookup are own-key on a null-prototype map. It validates
+   input JSON locally and against the validated input schema, checks source/input/schema/event limits
+   and `requireCostCap`
    refusal, computes a home-scoped request digest over source digest + real project + canonical
    input + normalized options (never compiler output or policy revision), and returns an existing
    receipt only after authenticating and reauthorizing the project. Same request ID + changed payload
@@ -156,7 +158,14 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    ambiguous scan rather than blind-relaunching. A confirmed failure may consume the remaining
    attempt budget (two total attempts by default) on the same frozen target; there is no implicit
    handover to another executor.
-7. **Writable checkout coordination:** each agent call normalizes optional `write` intent
+7. **Operator-approved commands:** `ctx.exec` duplicates the operation/attempt lifecycle and
+   checkout queue for a built-in local command adapter: frozen/current command definitions must
+   match, argv is spawned without a shell or workflow-supplied program, nonzero exits settle a
+   bounded `{exitCode, outputTail, outputTruncated}` result, timeouts/failed starts are typed
+   operation failures with no implicit retry, and restart after a possible launch suspends
+   `launch_uncertain` instead of re-running. Status/watch project command name, timing and exit code
+   only.
+8. **Writable checkout coordination:** each agent call normalizes optional `write` intent
    (omitted/`read-only` = reader; `shared-checkout` or `isolated-worktree` carried explicitly) and
    resolves it at every dispatch boundary against frozen + current operator grants and adapter
    capabilities. Shared writers require both grants `shared-checkout`, a verified canonical Git

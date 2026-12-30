@@ -20,6 +20,8 @@ import {
   V2_LIMITS,
   isAgentWriteMode,
   normalizeAgentCommandArgs,
+  normalizeExecCommandArgs,
+  validateExecResultValue,
   validateSchemaDescriptor,
   type Failure,
   type OperationKind,
@@ -58,7 +60,7 @@ import type { WorkerHandle } from "../adapters/port.js";
 
 const BRANCH_PATH_PATTERN = /^(?:\d+\.\d+)(?:\/\d+\.\d+)*$/u;
 const IDENTIFIER_PATTERN = /^[^\0]{1,128}$/u;
-const OPERATION_KINDS: readonly OperationKind[] = ["agent", "gate", "parallel", "sleep"];
+const OPERATION_KINDS: readonly OperationKind[] = ["agent", "exec", "gate", "parallel", "sleep"];
 const STATUSES: readonly RunStatus[] = [
   "queued",
   "running",
@@ -165,6 +167,7 @@ export function validateHistoryEntry(
   const isParallel = kind === "parallel";
   const isGate = kind === "gate";
   const isSleep = kind === "sleep";
+  const isExec = kind === "exec";
   const isWait = isGate || isSleep;
   let args: JsonValue;
   try {
@@ -181,7 +184,7 @@ export function validateHistoryEntry(
     }
     storedSchemaDescriptor(schemaRaw as JsonValue);
   }
-  if (isParallel || isWait) {
+  if (isParallel || isWait || isExec) {
     if (schemaRaw !== null) invalid(`entries[${String(index)}] ${kind} entry must not carry a schema`);
   }
   if (kind === "agent") {
@@ -191,6 +194,13 @@ export function validateHistoryEntry(
       invalid(`entries[${String(index)}].args is not an agent argument object`);
     }
     if (schemaRaw === null) invalid(`entries[${String(index)}] agent entry needs a schema`);
+  }
+  if (isExec) {
+    try {
+      args = normalizeExecCommandArgs(args) as unknown as JsonValue;
+    } catch {
+      invalid(`entries[${String(index)}].args is not an exec argument object`);
+    }
   }
   if (isGate) {
     if (!isRecord(args)) invalid(`entries[${String(index)}].args is not a gate argument object`);
@@ -274,13 +284,19 @@ export function validateHistoryEntry(
   if (target !== null && (typeof target !== "string" || target.length === 0 || target.length > 200)) {
     invalid(`entries[${String(index)}].target is invalid`);
   }
+  if (isExec) {
+    const execArgs = args as unknown as { readonly command: string };
+    if (executor !== "command" || target !== `command/${execArgs.command}`) {
+      invalid(`entries[${String(index)}] exec entry must bind its command target`);
+    }
+  }
   const workerWriteModeRaw = entry["workerWriteMode"];
   let workerWriteMode: WorkerWriteMode | undefined;
   if (workerWriteModeRaw !== undefined) {
     if (!isAgentWriteMode(workerWriteModeRaw)) {
       invalid(`entries[${String(index)}].workerWriteMode is invalid`);
     }
-    if (kind !== "agent") {
+    if (kind !== "agent" && kind !== "exec") {
       invalid(`entries[${String(index)}] non-agent entry must not carry a workerWriteMode`);
     }
     workerWriteMode = workerWriteModeRaw;
@@ -299,7 +315,7 @@ export function validateHistoryEntry(
     if (typeof workerReservedRaw !== "boolean") {
       invalid(`entries[${String(index)}].workerReserved must be a boolean`);
     }
-    if (kind !== "agent") {
+    if (kind !== "agent" && kind !== "exec") {
       invalid(`entries[${String(index)}] non-agent entry must not carry a workerReserved flag`);
     }
     workerReserved = workerReservedRaw;
@@ -369,7 +385,9 @@ export function validateHistoryEntry(
   }
   const attempt = requireNumber(entry["attempt"], `entries[${String(index)}].attempt`, isParallel || isWait ? 0 : 1);
   const attempts = requireNumber(entry["attempts"], `entries[${String(index)}].attempts`, isParallel || isWait ? 0 : 1);
-  if (kind === "agent" && attempts < attempt) invalid(`entries[${String(index)}].attempts is behind attempt`);
+  if ((kind === "agent" || kind === "exec") && attempts < attempt) {
+    invalid(`entries[${String(index)}].attempts is behind attempt`);
+  }
   if ((isParallel || isWait) && (attempt !== 0 || attempts !== 0)) {
     invalid(`entries[${String(index)}] ${kind} entry must not carry worker attempts`);
   }
@@ -427,6 +445,13 @@ export function validateHistoryEntry(
       }
     } else if (isSleep) {
       if (result !== null) invalid(`entries[${String(index)}] settled sleep entry result must be null`);
+    } else if (isExec) {
+      if (result === null) invalid(`entries[${String(index)}] settled exec entry needs a result`);
+      try {
+        validateExecResultValue(result);
+      } catch {
+        invalid(`entries[${String(index)}] settled exec entry result is invalid`);
+      }
     } else if (result === null) {
       invalid(`entries[${String(index)}] settled entry shape is inconsistent`);
     }
@@ -1005,7 +1030,9 @@ export function evaluatorHistory(entries: readonly V2HistoryEntryValue[]): Evalu
   return entries.map((entry) => {
     const normalizedArgs = entry.kind === "agent"
       ? (normalizeAgentCommandArgs(entry.args) as unknown as JsonValue)
-      : entry.args;
+      : entry.kind === "exec"
+        ? (normalizeExecCommandArgs(entry.args) as unknown as JsonValue)
+        : entry.args;
     const argCanonical = canonicalJson(normalizedArgs, { maxDepth: JSON_MAX_DEPTH });
     const descriptor = storedSchemaDescriptor(entry.schema);
     const schemaCanonical =

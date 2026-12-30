@@ -35,6 +35,15 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
   override `ARGOS_V2_HOME` or CLI `--home`). Home `0700`, files `0600`, token never on argv/logs/
   metadata/records/SQLite, private Unix socket + mutual challenge/response auth, OS-released lock.
   CLI and helper never open SQLite; `argos validate` is offline and never touches a home.
+- **operator-approved commands (`ctx.exec`):** the optional policy `commands` map freezes each
+  command's `argv` (direct spawn, no shell), `timeoutMs`, `write` mode and `allowArgs` (default
+  false); the workflow names a policy command and may append bounded args only when allowed,
+  otherwise `policy_denied` before launch. Nonzero exits are settled results with bounded
+  `outputTail`/`outputTruncated`; timeout/failed start are typed failures with no implicit retry.
+  Commands replay stored results, count against operation/attempt/worker/home limits, work in
+  `ctx.parallel`, and use the durable checkout queue for `shared-checkout`. Daemon stop/crash
+  while a command may have started suspends `launch_uncertain` without relaunch. `status`/`watch`
+  show command name, time and exit code, never output.
 - **hc only:** operator policy and runtime target validation accept only `"executor": "hc"` and
   canonical `hc/<template>` targets. Generic adapter interfaces and explicit in-process test seams
   remain for deterministic doubles only; never activate them through `policy.json`, CLI/env or the
@@ -88,8 +97,8 @@ runtime (unprivileged temp dir, unlinked after load) for lock and sampled RSS mo
 compiler/headers/supervision assets or accounting fail closed.
 
 Key core modules:
-- `src/v2/{home,policy,limits,contracts,json,errors}.ts`: private home/identity, strict six-key
-  policy, finite limits/ceilings, write-intent normalization, per-call grant/capability resolution,
+- `src/v2/{home,policy,limits,contracts,json,errors}.ts`: private home/identity, strict policy
+  (six required keys plus optional `commands`), finite limits/ceilings, write-intent normalization, per-call grant/capability resolution,
   wire contracts/errors.
 - `src/v2/evaluator/{supervisor,compiler,bridge,artifact,captures}.ts`,
   `src/v2/platform/{supervised,native,helper,lock,socket}.ts`, `assets/v2/helper.mjs` + runtime
@@ -99,8 +108,9 @@ Key core modules:
   admission, fenced attempts, parallel branches, durable checkout keys/queue/leases/ownership,
   recovery/inspection holds, gates/timers, bounded events. `src/v2/platform/checkout.ts` is the
   bounded Git worktree resolver and private identity snapshot.
-- `src/v2/adapters/{port,registry,hc,result,access}.ts`: v2 worker contract, per-call shared/
-  exclusive access decisions, and the only shipped hc adapter (`read-only` + candidate
+- `src/v2/adapters/{port,registry,hc,command,result,access}.ts`: v2 worker contract, per-call
+  shared/exclusive access decisions, the only shipped hc adapter and the built-in local command
+  adapter (`ctx.exec`, spawned through `v2/platform/helper.ts` with no shell) (`read-only` + candidate
   `shared-checkout`, both enforcement flags false); shared transport/catalog is
   `src/hc/{port,client,catalog}.ts` (never v1 adapter reuse).
 - `src/v2/rpc/{protocol,client,summary,stream,wait,runs,decisions}.ts`,
@@ -143,11 +153,12 @@ npx vitest run --config vitest.v2-release.config.ts
 
 Test projects:
 - **`npm test` (unit/integration, process-free):** `packages/core/test/v2/*.test.ts` (contracts,
-  policy, admission, history, lifecycle, worker, hc, parallel, waits, privacy, routing, import
-  guards), `packages/cli/test/v2/*.test.ts` (validate, runs, gates, inspection, daemon unit),
+  policy, commands, admission, history, lifecycle, worker, hc, parallel, waits, privacy, routing,
+  import guards), `packages/cli/test/v2/*.test.ts` (validate, runs, gates, inspection, daemon unit),
   SDK contract tests, `packages/cli/src/index.test.ts`.
 - **`npm run test:e2e` (`vitest.e2e.config.ts`):** real CLI/daemon/helper processes, sockets,
-  crash/restart and security suites under `packages/core/test/e2e/v2/` plus `test/hc/client.test.ts`,
+  crash/restart and security suites under `packages/core/test/e2e/v2/` (including `commands.test.ts`
+  for `ctx.exec`) plus `test/hc/client.test.ts`,
   `cli/test/{publish,entry}.test.ts`. Serial file execution; fresh temp roots/homes; cleans children.
   It excludes `installed.test.ts`, `cold-start.test.ts`, `coexistence.test.ts` (release project).
 - **`npm run test:v2:release` (`vitest.v2-release.config.ts`):** global setup (`fixtures/release-global-setup.ts`)
@@ -179,9 +190,10 @@ fail if a required prerequisite is missing; no silent skip for required real evi
   directory, bounded frames, CPU/wall/heap/sampled RSS limits, termination/fail-closed monitoring,
   import checks, `Math.random` rejection and `Date`/`Intl`/`performance` VM restrictions; frozen
   artifacts/history/versions/budgets/resume and worker policy are unchanged.
-- `<v2-home>/policy.json`: strict six-key JSON (`version: 1`, `allowedProjectRoots`, `roles`,
-  `workers`, `approvals`, `limits`), `0600` regular non-symlink <=64 KiB in a `0700` owned real home.
-  Unknown/missing keys fail `policy_invalid`. `workers.write` is `read-only`, `shared-checkout` or
+- `<v2-home>/policy.json`: strict JSON (`version: 1`, required `allowedProjectRoots`, `roles`,
+  `workers`, `approvals`, `limits` plus optional `commands`), `0600` regular non-symlink <=64 KiB
+  in a `0700` owned real home. Unknown/missing required keys fail `policy_invalid`; commands
+  declare `argv`, `timeoutMs`, `write` and optional `allowArgs` (default false). `workers.write` is `read-only`, `shared-checkout` or
   `isolated-worktree` (a home-wide maximum for all roles/roots; calls opt in separately). All
   limits required positive finite ints <= ceilings.
   Defaults/ceilings: 100 operations, 12 fan-out, 3 concurrent/run, 6/home, 2 attempts/call, 24 h

@@ -198,6 +198,14 @@ describe("failure types and sleep units", () => {
         calls.push(`sleep:${String(ms)}`);
         return Promise.resolve();
       },
+      exec(options: { command: string; args?: readonly string[] }): Promise<{
+        exitCode: number;
+        outputTail: string;
+        outputTruncated: boolean;
+      }> {
+        calls.push(`exec:${options.command}`);
+        return Promise.resolve({ exitCode: 0, outputTail: "ok", outputTruncated: false });
+      },
     };
     const plan = await ctx.agent({
       role: "planner",
@@ -213,6 +221,8 @@ describe("failure types and sleep units", () => {
     );
     const decision = await ctx.gate({ question: "Accept?", choices: WIRE_GATE_CHOICES });
     await ctx.sleep(10);
+    const command = await ctx.exec({ command: "test" });
+    expect(command).toEqual({ exitCode: 0, outputTail: "ok", outputTruncated: false });
     expect(plan).toEqual(WIRE_PLAN);
     expect(reviews).toEqual([WIRE_REVIEW, WIRE_REVIEW, WIRE_REVIEW]);
     expect(decision).toBe("accept");
@@ -223,6 +233,7 @@ describe("failure types and sleep units", () => {
       "agent:reviewer",
       "gate:2",
       "sleep:10",
+      "exec:test",
     ]);
   });
 });

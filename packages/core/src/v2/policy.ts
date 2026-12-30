@@ -13,6 +13,12 @@ import { join } from "node:path";
 
 import { ArgosV2Error } from "./errors.js";
 import {
+  EXEC_ARGS_LIMIT,
+  EXEC_ARG_LENGTH_LIMIT,
+  EXEC_ARGS_TOTAL_LIMIT,
+  EXEC_COMMAND_NAME_PATTERN,
+  EXEC_TIMEOUT_MAX_MS,
+  EXEC_TIMEOUT_MIN_MS,
   isAgentWriteMode,
   type AgentWriteMode,
 } from "./contracts.js";
@@ -26,13 +32,13 @@ import {
   validatePolicyLimits,
   type V2PolicyLimits,
 } from "./limits.js";
-import { canonicalJsonDigest } from "./json.js";
+import { canonicalJsonDigest, encodeUtf8 } from "./json.js";
 
 export const POLICY_VERSION = 1;
 export const POLICY_FILE_NAME = "policy.json";
 export const POLICY_MAX_BYTES = 64 * 1024;
 
-export type PolicyExecutorId = "hc" | "paseo" | "rex";
+export type PolicyExecutorId = "hc" | "paseo" | "rex" | "command";
 
 /**
  * Public operator policy (2026-12-24 scope change) permits hc only. Internal deterministic test
@@ -56,10 +62,19 @@ export type RoleGrantValue = {
   readonly target: string;
 };
 
+/** One operator-approved command definition; argv is spawned directly without a shell. */
+export type PolicyCommandValue = {
+  readonly argv: readonly string[];
+  readonly timeoutMs: number;
+  readonly write: WorkerWriteMode;
+  readonly allowArgs: boolean;
+};
+
 export type V2PolicyValue = {
   readonly version: 1;
   readonly allowedProjectRoots: readonly string[];
   readonly roles: Readonly<Record<string, RoleGrantValue>>;
+  readonly commands: Readonly<Record<string, PolicyCommandValue>>;
   readonly workers: {
     readonly trust: "trusted";
     readonly write: WorkerWriteMode;
@@ -71,10 +86,19 @@ export type V2PolicyValue = {
 export type V2PolicyExecutorId = PolicyExecutorId;
 
 /** Normalized, JSON-safe frozen policy provenance stored with every admitted run. */
+export type PolicyCommandSnapshotValue = {
+  argv: string[];
+  timeoutMs: number;
+  write: string;
+  allowArgs: boolean;
+};
+
 export type PolicySnapshotValue = {
   version: number;
   allowedProjectRoots: string[];
   roles: Record<string, { executor: string; target: string }>;
+  /** Absent only on legacy pre-command snapshots; new snapshots always carry the map. */
+  commands?: Record<string, PolicyCommandSnapshotValue>;
   workers: { trust: string; write: string };
   approvals: { mode: string };
   limits: Record<string, number>;
@@ -104,16 +128,17 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
-function assertExactPolicyKeys(record: Record<string, unknown>, expected: readonly string[]): void {
-  const wanted = [...expected].sort();
+function assertPolicyKeysAllowOptionalCommands(record: Record<string, unknown>): void {
+  const required = ["version", "allowedProjectRoots", "roles", "workers", "approvals", "limits"];
   const keys = Object.keys(record);
-  if (keys.length !== wanted.length) {
-    policyError("policy_invalid", "the operator policy must contain exactly the required top-level keys");
+  for (const key of keys) {
+    if (key !== "commands" && !required.includes(key)) {
+      policyError("policy_invalid", "the operator policy contains an unknown key");
+    }
   }
-  const sorted = [...keys].sort();
-  for (let index = 0; index < sorted.length; index += 1) {
-    if (sorted[index] !== wanted[index]) {
-      policyError("policy_invalid", "the operator policy contains an unknown or missing key");
+  for (const key of required) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) {
+      policyError("policy_invalid", "the operator policy is missing a required key");
     }
   }
 }
@@ -151,7 +176,7 @@ function allowedExecutorsOf(options: PolicyValidationOptions = {}): readonly Pol
   }
   const seen = new Set<string>();
   for (const executor of allowed) {
-    if (executor !== "hc" && executor !== "paseo" && executor !== "rex") {
+    if (executor !== "hc" && executor !== "paseo" && executor !== "rex" && executor !== "command") {
       policyError("policy_invalid", "allowed executor configuration is invalid");
     }
     if (seen.has(executor)) {
@@ -225,10 +250,87 @@ function validateRoles(
   return Object.freeze(roles);
 }
 
+function validateCommands(raw: unknown): Readonly<Record<string, PolicyCommandValue>> {
+  if (raw === undefined) return Object.freeze(Object.create(null) as Record<string, PolicyCommandValue>);
+  if (!isPlainRecord(raw)) policyError("policy_invalid", "commands must be an object");
+  const names = Object.keys(raw);
+  if (names.length > 64) policyError("policy_invalid", "commands must declare at most 64 entries");
+  const commands: Record<string, PolicyCommandValue> = Object.create(null) as Record<string, PolicyCommandValue>;
+  for (const name of names.sort()) {
+    if (!EXEC_COMMAND_NAME_PATTERN.test(name)) {
+      policyError("policy_invalid", "command names must match ^[a-z][a-z0-9_-]{0,63}$");
+    }
+    const rawCommand = raw[name];
+    if (!isPlainRecord(rawCommand)) policyError("policy_invalid", "each command definition must be an object");
+    for (const key of Object.keys(rawCommand)) {
+      if (key !== "argv" && key !== "timeoutMs" && key !== "write" && key !== "allowArgs") {
+        policyError("policy_invalid", "command definitions contain an unknown key");
+      }
+    }
+    const argvRaw = rawCommand["argv"];
+    if (!Array.isArray(argvRaw) || argvRaw.length < 1 || argvRaw.length > EXEC_ARGS_LIMIT + 1) {
+      policyError("policy_invalid", "command argv must be a bounded non-empty string array");
+    }
+    const argv: string[] = [];
+    let totalBytes = 0;
+    for (let index = 0; index < argvRaw.length; index += 1) {
+      const entry = argvRaw[index];
+      if (
+        typeof entry !== "string" ||
+        entry.length > EXEC_ARG_LENGTH_LIMIT ||
+        entry.includes("\0") ||
+        (index === 0 && entry.length === 0)
+      ) {
+        policyError("policy_invalid", "command argv entries must be bounded NUL-free strings");
+      }
+      totalBytes += encodeUtf8(entry).byteLength;
+      if (totalBytes > EXEC_ARGS_TOTAL_LIMIT) {
+        policyError("policy_invalid", "command argv exceeds its byte cap");
+      }
+      argv.push(entry);
+    }
+    const timeoutRaw = rawCommand["timeoutMs"];
+    if (
+      typeof timeoutRaw !== "number" ||
+      !Number.isFinite(timeoutRaw) ||
+      !Number.isInteger(timeoutRaw) ||
+      timeoutRaw < EXEC_TIMEOUT_MIN_MS ||
+      timeoutRaw > EXEC_TIMEOUT_MAX_MS
+    ) {
+      policyError("policy_invalid", "command timeoutMs must be a bounded positive integer");
+    }
+    let write: WorkerWriteMode = "read-only";
+    if (Object.prototype.hasOwnProperty.call(rawCommand, "write")) {
+      const rawWrite = rawCommand["write"];
+      if (!isAgentWriteMode(rawWrite)) {
+        if (typeof rawWrite === "string") {
+          throw new ArgosV2Error(
+            "write_mode_unsupported",
+            "the command write mode must be read-only, shared-checkout or isolated-worktree",
+          );
+        }
+        policyError("policy_invalid", "command write must be a normalized write mode");
+      }
+      write = rawWrite;
+    }
+    const allowArgsRaw = rawCommand["allowArgs"];
+    if (allowArgsRaw !== undefined && typeof allowArgsRaw !== "boolean") {
+      policyError("policy_invalid", "command allowArgs must be a boolean");
+    }
+    Object.defineProperty(commands, name, {
+      value: Object.freeze({ argv: Object.freeze(argv) as readonly string[], timeoutMs: timeoutRaw, write, allowArgs: allowArgsRaw === true }),
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+  }
+  return Object.freeze(commands);
+}
+
 /** Parse and validate an operator policy value; roots are canonicalized with realpath. */
 export function validateV2Policy(raw: unknown, options: PolicyValidationOptions = {}): V2PolicyValue {
   if (!isPlainRecord(raw)) policyError("policy_invalid", "policy must be a JSON object");
-  assertExactPolicyKeys(raw, ["version", "allowedProjectRoots", "roles", "workers", "approvals", "limits"]);
+  assertPolicyKeysAllowOptionalCommands(raw);
   if (raw["version"] !== POLICY_VERSION) {
     policyError("policy_invalid", `policy version must be ${String(POLICY_VERSION)}`);
   }
@@ -295,10 +397,12 @@ export function validateV2Policy(raw: unknown, options: PolicyValidationOptions 
   }
 
   const limits = validatePolicyLimits(raw["limits"]);
+  const commands = validateCommands(raw["commands"]);
   const policy: V2PolicyValue = {
     version: POLICY_VERSION,
     allowedProjectRoots: Object.freeze(roots),
     roles,
+    commands,
     workers: Object.freeze({ trust: "trusted", write }),
     approvals: Object.freeze({ mode: "voluntary" }),
     limits,
@@ -615,6 +719,63 @@ export function requireFrozenRoleGrant(
   return Object.freeze({ executor: grant.executor, target: grant.target }) as RoleGrantValue;
 }
 
+function ownCommand(policy: V2PolicyValue, command: unknown): PolicyCommandValue {
+  if (
+    typeof command !== "string" ||
+    command.length === 0 ||
+    !Object.prototype.hasOwnProperty.call(policy.commands, command)
+  ) {
+    throw new ArgosV2Error("policy_denied", "no operator command grant exists for the requested command");
+  }
+  const value = policy.commands[command];
+  if (value === undefined) {
+    throw new ArgosV2Error("policy_denied", "no operator command grant exists for the requested command");
+  }
+  return value;
+}
+
+/** Own-key current-policy command resolution; no project or workflow default can fill it in. */
+export function requireCurrentCommandGrant(
+  policy: V2PolicyValue,
+  command: unknown,
+): PolicyCommandValue {
+  return ownCommand(policy, command);
+}
+
+/** Frozen command resolution against the admitted policy snapshot (own-key, validated). */
+export function requireFrozenCommandGrant(
+  snapshot: PolicySnapshotValue,
+  command: unknown,
+): PolicyCommandValue {
+  if (
+    typeof command !== "string" ||
+    command.length === 0 ||
+    !isPlainRecord(snapshot.commands) ||
+    !Object.prototype.hasOwnProperty.call(snapshot.commands, command)
+  ) {
+    throw new ArgosV2Error("policy_denied", "the frozen run has no operator grant for the requested command");
+  }
+  const raw = (snapshot.commands as Record<string, unknown>)[command];
+  try {
+    const validated = validateCommands({ [command]: raw })[command];
+    if (validated === undefined) throw new Error("missing");
+    return validated;
+  } catch {
+    throw new ArgosV2Error("invalid_run_state", "the frozen command definition is invalid");
+  }
+}
+
+/** Whether two command definitions are identical frozen/current grants. */
+export function samePolicyCommand(left: PolicyCommandValue, right: PolicyCommandValue): boolean {
+  return (
+    left.timeoutMs === right.timeoutMs &&
+    left.write === right.write &&
+    left.allowArgs === right.allowArgs &&
+    left.argv.length === right.argv.length &&
+    left.argv.every((entry, index) => entry === right.argv[index])
+  );
+}
+
 /**
  * Recheck current restrictions against one frozen grant. The policy is reloaded every time; the
  * frozen project root must still be allowed, the role must still exist with the same executor
@@ -674,12 +835,29 @@ export function createPolicySnapshot(
       configurable: true,
     });
   }
+  const commands: Record<string, PolicyCommandSnapshotValue> = {};
+  for (const name of Object.keys(policy.commands).sort()) {
+    const command = policy.commands[name];
+    if (command === undefined) continue;
+    Object.defineProperty(commands, name, {
+      value: {
+        argv: [...command.argv],
+        timeoutMs: command.timeoutMs,
+        write: command.write,
+        allowArgs: command.allowArgs,
+      },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
   const limits: Record<string, number> = {};
   for (const key of V2_POLICY_LIMIT_KEYS) limits[key] = effectiveLimits[key];
   return {
     version: policy.version,
     allowedProjectRoots: [...policy.allowedProjectRoots].sort(),
     roles,
+    commands,
     workers: { trust: policy.workers.trust, write: policy.workers.write },
     approvals: { mode: policy.approvals.mode },
     limits,
