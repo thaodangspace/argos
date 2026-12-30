@@ -41,6 +41,32 @@ export interface ParallelOptions {
   readonly concurrency?: number;
 }
 
+/**
+ * Configuration for a durable worker session. A session does not hold its checkout between
+ * messages: every `send` is its own operation and attempt with its own checkout lease, so files
+ * may change between sends and a continuation warns the worker that the checkout was released.
+ */
+export interface SessionOptions {
+  readonly role: string;
+  readonly write?: AgentWriteMode;
+  /** Optional absolute working directory resolved and authorized against allowedProjectRoots. */
+  readonly cwd?: string;
+  /** Optional default per-send attempt timeout in milliseconds. */
+  readonly timeoutMs?: number;
+}
+
+export interface SessionSendOptions<O> {
+  readonly prompt: string;
+  readonly output: Schema<O>;
+  /** Optional per-send attempt timeout in milliseconds; narrows the policy attemptMs. */
+  readonly timeoutMs?: number;
+}
+
+/** Opaque session handle: each `send` is a separate durable operation in history. */
+export interface WorkflowSession {
+  send<O>(options: SessionSendOptions<O>): Promise<O>;
+}
+
 /** One operator-approved command invocation; arguments are only allowed by policy. */
 export interface ExecOptions {
   readonly command: string;
@@ -80,6 +106,12 @@ export type GateCommentResult<C extends string> = {
 
 export interface WorkflowContext {
   agent<O>(options: AgentOptions<O>): Promise<O>;
+  /**
+   * Start a multi-message session handle for one session-capable role template. Creating the
+   * handle performs no I/O; each `send` is a separate operation/attempt. A lost session raises
+   * `session_lost`; argos never silently starts a replacement session or retries a send.
+   */
+  session(options: SessionOptions): WorkflowSession;
   parallel<T, R>(
     items: readonly T[],
     run: (item: T, index: number) => Promise<R> | R,

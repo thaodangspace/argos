@@ -248,6 +248,7 @@
     var agentOptionsCwd = !(config && config.agentOptionsCwd === false);
     var agentOptionsTimeoutMs = !(config && config.agentOptionsTimeoutMs === false);
     var gateOptionsWithComment = !(config && config.gateOptionsWithComment === false);
+    var agentSessions = !(config && config.agentSessions === false);
     var consumedOrder = [];
     var consumedTrace = [];
     var consumedSet = Object.create(null);
@@ -632,6 +633,216 @@
         if (timeoutMs !== undefined) args.timeoutMs = timeoutMs;
       }
       return { args: args, schema: schema };
+    }
+
+    function parseSessionOptions(options, allowCwd, allowTimeoutMs) {
+      if (!isPlainRecord(options)) throw new Error("session options must be an object");
+      var keys = ownKeys(options);
+      var expected = ["role"];
+      if (keys.indexOf("write") !== -1) expected.push("write");
+      if (allowCwd && keys.indexOf("cwd") !== -1) expected.push("cwd");
+      if (allowTimeoutMs && keys.indexOf("timeoutMs") !== -1) expected.push("timeoutMs");
+      expected.sort();
+      if (keys.length !== expected.length || keys.some(function (key, index) { return key !== expected[index]; })) {
+        throw new Error("session options must contain only role and optional write, cwd and timeoutMs");
+      }
+      var role = ownData(options, "role");
+      if (typeof role !== "string" || role.length === 0) throw new Error("role must be a non-empty string");
+      var args = { role: role };
+      if (keys.indexOf("write") !== -1) {
+        var writeDescriptor = Object.getOwnPropertyDescriptor(options, "write");
+        if (writeDescriptor === undefined || !("value" in writeDescriptor)) {
+          throw new Error("write must be an own data property");
+        }
+        var write = writeDescriptor.value;
+        if (write !== "read-only" && write !== "shared-checkout" && write !== "isolated-worktree") {
+          throw new Error("write must be read-only, shared-checkout or isolated-worktree");
+        }
+        if (write !== "read-only") args.write = write;
+      }
+      if (allowCwd) {
+        var cwd = parseCwdOption(options);
+        if (cwd !== undefined) args.cwd = cwd;
+      }
+      if (allowTimeoutMs) {
+        var timeoutMs = parseTimeoutOption(options);
+        if (timeoutMs !== undefined) args.timeoutMs = timeoutMs;
+      }
+      return args;
+    }
+
+    function parseSessionSendOptions(options, allowTimeoutMs) {
+      if (!isPlainRecord(options)) throw new Error("send options must be an object");
+      var keys = ownKeys(options);
+      var expected = ["output", "prompt"];
+      if (allowTimeoutMs && keys.indexOf("timeoutMs") !== -1) expected.push("timeoutMs");
+      expected.sort();
+      if (keys.length !== expected.length || keys.some(function (key, index) { return key !== expected[index]; })) {
+        throw new Error("send options must contain only prompt, output and optional timeoutMs");
+      }
+      var prompt = ownData(options, "prompt");
+      if (typeof prompt !== "string") throw new Error("prompt must be a string");
+      var schema = schemaDescriptorOf(ownData(options, "output"));
+      var timeoutMs;
+      if (allowTimeoutMs) timeoutMs = parseTimeoutOption(options);
+      return { prompt: prompt, schema: schema, timeoutMs: timeoutMs };
+    }
+
+    function session(options) {
+      var branch = branchNow();
+      var unavailable = function () {
+        return Object.freeze({ send: function () { return neverCall(branch); } });
+      };
+      if (fatal !== null || finalized) return unavailable();
+      if (branch === null) {
+        setFatal("policy_violation", "no_branch", "session outside workflow");
+        return unavailable();
+      }
+      if (!agentSessions) {
+        setFatal(
+          "policy_violation",
+          "unsupported_operation",
+          "operation kind is not supported in this phase: session",
+        );
+        return unavailable();
+      }
+      var base;
+      try {
+        base = parseSessionOptions(options, agentOptionsCwd, agentOptionsTimeoutMs);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
+        return unavailable();
+      }
+      var state = { branch: branch, resumeId: undefined, invalidated: false };
+      var handle = {
+        send: function (sendOptions) {
+          if (fatal !== null || finalized) return neverCall(state.branch);
+          if (branchNow() !== state.branch) {
+            setFatal(
+              "policy_violation",
+              "session_branch",
+              "session handle cannot be used across workflow branches",
+            );
+            return neverCall(state.branch);
+          }
+          if (state.invalidated) {
+            setFatal(
+              "policy_violation",
+              "session_invalidated",
+              "session handle cannot be reused after a failed send; create a new session handle",
+            );
+            return neverCall(state.branch);
+          }
+          var current = state.branch;
+          var ordinal = current.ordinal;
+          current.ordinal = ordinal + 1;
+          var parsed;
+          try {
+            parsed = parseSessionSendOptions(sendOptions, agentOptionsTimeoutMs);
+          } catch (error) {
+            setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
+            return neverCall(current);
+          }
+          var args = { role: base.role, prompt: parsed.prompt };
+          if (base.write !== undefined) args.write = base.write;
+          if (base.cwd !== undefined) args.cwd = base.cwd;
+          var timeoutMs = parsed.timeoutMs !== undefined ? parsed.timeoutMs : base.timeoutMs;
+          if (timeoutMs !== undefined) args.timeoutMs = timeoutMs;
+          args.session = true;
+          if (state.resumeId !== undefined) args.resume = state.resumeId;
+          var argCanonical;
+          var schemaCanonical;
+          try {
+            argCanonical = canon(args);
+            schemaCanonical = canon(parsed.schema);
+          } catch (error) {
+            setFatal("policy_violation", "invalid_arguments", "arguments or schema are not finite JSON");
+            return neverCall(current);
+          }
+          var key = runId + ":" + current.branchPath + ":" + String(ordinal);
+          var historical = history[key];
+          if (historical !== undefined) {
+            if (historical.kind !== "agent") {
+              setFatal("nondeterministic_workflow", "kind", "operation " + key + " changed kind");
+              return neverCall(current);
+            }
+            if (
+              (historical.schemaCanonical === null || historical.schemaCanonical === undefined
+                ? null
+                : historical.schemaCanonical) !== schemaCanonical
+            ) {
+              setFatal("nondeterministic_workflow", "output_schema", "operation " + key + " changed output schema");
+              return neverCall(current);
+            }
+            if (historical.argCanonical !== argCanonical) {
+              setFatal("nondeterministic_workflow", "argument", "operation " + key + " changed arguments");
+              return neverCall(current);
+            }
+            var traceArgs;
+            var traceSchema;
+            try {
+              traceArgs = cloneJson(args);
+              traceSchema = cloneJson(parsed.schema);
+            } catch (error) {
+              setFatal("policy_violation", "invalid_arguments", "arguments or schema are not finite JSON");
+              return neverCall(current);
+            }
+            recordConsumed(key, {
+              key: key,
+              branchPath: current.branchPath,
+              ordinal: ordinal,
+              kind: "agent",
+              args: traceArgs,
+              schema: traceSchema,
+            });
+            if (fatal !== null) return neverCall(current);
+            if (historical.status === "settled") {
+              if (historical.sessionResumeId !== undefined && historical.sessionResumeId !== null) {
+                if (
+                  typeof historical.sessionResumeId !== "string" ||
+                  historical.sessionResumeId.length === 0 ||
+                  historical.sessionResumeId.length > 512 ||
+                  historical.sessionResumeId.indexOf("\0") !== -1
+                ) {
+                  setFatal("policy_violation", "invalid_result", "stored session resume id is invalid");
+                  return neverCall(current);
+                }
+                state.resumeId = historical.sessionResumeId;
+              }
+              var value;
+              try {
+                value = deepFreeze(cloneJson(historical.result));
+              } catch (error) {
+                setFatal("policy_violation", "non_json_result", "stored result is not finite JSON");
+                return neverCall(current);
+              }
+              return resolvedCall(value, current);
+            }
+            if (historical.status === "failed") {
+              state.resumeId = undefined;
+              state.invalidated = true;
+              return rejectedCall(operationError(historical.failure), current);
+            }
+            addPending(key);
+            blockBranch(current);
+            return neverCall(current);
+          }
+          addCommand(
+            {
+              kind: "agent",
+              branchPath: current.branchPath,
+              ordinal: ordinal,
+              args: args,
+              schema: parsed.schema,
+            },
+            key,
+          );
+          if (fatal !== null) return neverCall(current);
+          blockBranch(current);
+          return neverCall(current);
+        },
+      };
+      return Object.freeze(handle);
     }
 
     function agent(options) {
@@ -1613,6 +1824,9 @@
     var replayContext = {
       agent: function (options) {
         return agent(options);
+      },
+      session: function (options) {
+        return session(options);
       },
       gate: function (options) {
         return gate(options);

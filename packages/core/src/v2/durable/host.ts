@@ -38,6 +38,7 @@ import {
   agentWriteModeOfArgs,
   gateDecisionResultValue,
   isAgentWriteMode,
+  isBoundedSessionResumeId,
   normalizeAgentCommandArgs,
   normalizeExecCommandArgs,
   operationKey,
@@ -78,8 +79,10 @@ import {
   createPolicySnapshot,
   loadV2Policy,
   requireCurrentCommandGrant,
+  requireCurrentSessionTemplate,
   requireFrozenCommandGrant,
   requireFrozenRoleGrant,
+  requireFrozenSessionTemplate,
   requireRoleGrant,
   resolveCallProject,
   resolveCallWorkerWriteMode,
@@ -536,7 +539,31 @@ function resolveAgentCallLimits(
 }
 
 /** SDK operations supported by the Phase 13 workflow evaluator. */
-const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "exec", "parallel", "gate", "sleep"] as const;
+const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "exec", "parallel", "gate", "sleep", "session"] as const;
+
+function checkSessionTemplate(
+  snapshot: PolicySnapshotValue,
+  currentPolicy: V2PolicyValue,
+  target: string,
+):
+  | { readonly ok: true }
+  | { readonly ok: false; readonly frozen: boolean; readonly failure: Failure } {
+  try {
+    requireFrozenSessionTemplate(snapshot, target);
+  } catch (error) {
+    const code = isArgosV2Error(error) ? error.code : "session_unsupported";
+    const message = isArgosV2Error(error) ? error.message : "the role target is not a session-capable template";
+    return { ok: false, frozen: true, failure: { code, message } };
+  }
+  try {
+    requireCurrentSessionTemplate(currentPolicy, target);
+  } catch (error) {
+    const code = isArgosV2Error(error) ? error.code : "session_unsupported";
+    const message = isArgosV2Error(error) ? error.message : "the role target is not a session-capable template";
+    return { ok: false, frozen: false, failure: { code, message } };
+  }
+  return { ok: true };
+}
 
 interface ResolvedCommandPolicy {
   readonly commandName: string;
@@ -2281,9 +2308,9 @@ export class V2Host {
         continue;
       }
       if (entry.kind !== "agent" || entry.executor === null) continue;
-      let entryCallMode: unknown;
+      let normalizedEntryArgs: ReturnType<typeof normalizeAgentCommandArgs>;
       try {
-        entryCallMode = agentWriteModeOfArgs(entry.args);
+        normalizedEntryArgs = normalizeAgentCommandArgs(entry.args);
       } catch {
         return {
           ok: false,
@@ -2292,6 +2319,23 @@ export class V2Host {
             code: "invalid_run_state",
           },
         };
+      }
+      const entryCallMode: unknown = normalizedEntryArgs.write ?? "read-only";
+      if (normalizedEntryArgs.session === true && entry.target !== null) {
+        const sessionCheck = checkSessionTemplate(snapshot, currentPolicy, entry.target);
+        if (!sessionCheck.ok) {
+          return sessionCheck.frozen
+            ? { ok: false, fatal: sessionCheck.failure }
+            : {
+                ok: false,
+                suspend: {
+                  reason: `${sessionCheck.failure.code}: ${sessionCheck.failure.message}`
+                    .replaceAll("\0", " ")
+                    .slice(0, 500),
+                  code: sessionCheck.failure.code,
+                },
+              };
+        }
       }
       const entryCallLimits = resolveAgentCallLimits(entry.args, frozenLimits, effectiveLimits);
       if (!entryCallLimits.ok) {
@@ -2546,6 +2590,22 @@ export class V2Host {
           },
         };
       }
+      if (command.args.session === true) {
+        const sessionCheck = checkSessionTemplate(snapshot, currentPolicy, frozenGrant.target);
+        if (!sessionCheck.ok) {
+          return sessionCheck.frozen
+            ? { ok: false, fatal: sessionCheck.failure }
+            : {
+                ok: false,
+                suspend: {
+                  reason: `${sessionCheck.failure.code}: ${sessionCheck.failure.message}`
+                    .replaceAll("\0", " ")
+                    .slice(0, 500),
+                  code: sessionCheck.failure.code,
+                },
+              };
+        }
+      }
       const executor = frozenGrant.executor;
       const port = resolveWorkerAdapter(this.#adapters, executor);
       if (port === undefined) {
@@ -2786,18 +2846,18 @@ export class V2Host {
     if (typeof entry.args !== "object" || entry.args === null || Array.isArray(entry.args)) {
       return fatal(silentFailure("invalid_run_state", "agent operation arguments are invalid"));
     }
-    const argsRecord = entry.args as Record<string, JsonValue>;
-    const role = argsRecord["role"];
-    const prompt = argsRecord["prompt"];
+    let normalizedArgs: ReturnType<typeof normalizeAgentCommandArgs>;
+    try {
+      normalizedArgs = normalizeAgentCommandArgs(entry.args);
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "agent operation arguments are invalid"));
+    }
+    const role = normalizedArgs.role;
+    const prompt = normalizedArgs.prompt;
     if (typeof role !== "string" || typeof prompt !== "string") {
       return fatal(silentFailure("invalid_run_state", "agent operation arguments are invalid"));
     }
-    let callWriteMode: unknown;
-    try {
-      callWriteMode = agentWriteModeOfArgs(entry.args);
-    } catch {
-      return fatal(silentFailure("invalid_run_state", "agent operation write intent is invalid"));
-    }
+    const callWriteMode: unknown = normalizedArgs.write ?? "read-only";
     if (
       run.versions.sdk !== this.#engineVersions.sdk ||
       run.versions.compiler !== this.#engineVersions.compiler ||
@@ -2857,6 +2917,17 @@ export class V2Host {
         `policy_denied: role ${role} grant no longer matches the frozen grant`,
         "policy_denied",
       );
+    }
+    if (normalizedArgs.session === true) {
+      const sessionCheck = checkSessionTemplate(snapshot, currentPolicy, entry.target);
+      if (!sessionCheck.ok) {
+        return sessionCheck.frozen
+          ? fatal(silentFailure(sessionCheck.failure.code, sessionCheck.failure.message))
+          : suspend(
+              `${sessionCheck.failure.code}: ${sessionCheck.failure.message}`,
+              sessionCheck.failure.code as V2ErrorCode,
+            );
+      }
     }
     let effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
     const callLimitsResolution = resolveAgentCallLimits(entry.args, frozenLimits, effectiveLimits);
@@ -2922,7 +2993,7 @@ export class V2Host {
         "policy_denied",
       );
     }
-    const callCwd = normalizeAgentCommandArgs(entry.args).cwd;
+    const callCwd = normalizedArgs.cwd;
     const callTargetResolution = this.#resolveCallTarget({
       cwd: callCwd,
       frozenProjectRoot: entry.projectRoot,
@@ -3114,6 +3185,31 @@ export class V2Host {
           },
           false,
           false,
+        );
+      }
+      if (normalizedArgs.session === true) {
+        const rawResume = resultRecord["sessionResumeId"];
+        if (!isBoundedSessionResumeId(rawResume)) {
+          return resultFailed(
+            {
+              code: "invalid_output",
+              message: "worker session result is missing a valid private resume id",
+            },
+            false,
+            false,
+          );
+        }
+        return {
+          kind: "result",
+          envelope: validateResultEnvelope({ ...base, status: "settled", value }),
+          retryEligible: false,
+          outcomeValid: true,
+          sessionResumeId: rawResume,
+        };
+      }
+      if (resultRecord["sessionResumeId"] !== undefined) {
+        return fatal(
+          silentFailure("invalid_result", "worker returned a session resume id for a non-session operation"),
         );
       }
       return {
@@ -3775,11 +3871,13 @@ export class V2Host {
     if (typeof args !== "object" || args === null || Array.isArray(args)) {
       return failure("invalid_run_state", "agent operation arguments are invalid");
     }
-    const rawRole = (args as Record<string, unknown>)["role"];
-    if (typeof rawRole !== "string" || rawRole.length === 0 || rawRole.length > 64) {
+    let normalizedArgs: ReturnType<typeof normalizeAgentCommandArgs>;
+    try {
+      normalizedArgs = normalizeAgentCommandArgs(args);
+    } catch {
       return failure("invalid_run_state", "agent operation arguments are invalid");
     }
-    const role = rawRole;
+    const role = normalizedArgs.role;
     const snapshot = run.policy as PolicySnapshotValue;
     let frozenLimits: V2PolicyLimits;
     try {
@@ -3832,18 +3930,21 @@ export class V2Host {
         "policy_denied",
       );
     }
+    if (normalizedArgs.session === true) {
+      const sessionCheck = checkSessionTemplate(snapshot, currentPolicy, frozenGrant.target);
+      if (!sessionCheck.ok) {
+        return sessionCheck.frozen
+          ? failure(sessionCheck.failure.code, sessionCheck.failure.message)
+          : suspend(`${sessionCheck.failure.code}: ${sessionCheck.failure.message}`, sessionCheck.failure.code);
+      }
+    }
     const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
     const callLimitsResolution = resolveAgentCallLimits(entry.args, frozenLimits, effectiveLimits);
     if (!callLimitsResolution.ok) {
       return failure(callLimitsResolution.failure.code, callLimitsResolution.failure.message);
     }
     const callLimits = callLimitsResolution.limits;
-    let callWriteMode: unknown;
-    try {
-      callWriteMode = agentWriteModeOfArgs(entry.args);
-    } catch {
-      return failure("invalid_run_state", "agent operation write intent is invalid");
-    }
+    const callWriteMode: unknown = normalizedArgs.write ?? "read-only";
     const access = resolveWorkerAccess({
       callWriteMode,
       frozenWorkerWriteGrant: snapshot.workers?.write,
@@ -3866,7 +3967,7 @@ export class V2Host {
     if (access.workerWriteMode !== expectedMode) {
       return suspend("policy_denied: the frozen operation write mode is no longer authorized", "policy_denied");
     }
-    const callCwd = callCwdOfArgs("agent", entry.args);
+    const callCwd = normalizedArgs.cwd;
     const resolution = this.#resolveCallTarget({
       cwd: callCwd,
       frozenProjectRoot: entry.projectRoot,
@@ -4236,12 +4337,13 @@ export class V2Host {
         "version_incompatible",
       );
     }
-    let callWriteMode: unknown;
+    let normalizedArgs: ReturnType<typeof normalizeAgentCommandArgs>;
     try {
-      callWriteMode = agentWriteModeOfArgs(identity.args);
+      normalizedArgs = normalizeAgentCommandArgs(identity.args);
     } catch {
-      return fatal("invalid_run_state", "worker attempt write intent is invalid");
+      return fatal("invalid_run_state", "worker attempt arguments are invalid");
     }
+    const callWriteMode: unknown = normalizedArgs.write ?? "read-only";
     const snapshot = run.policy as PolicySnapshotValue;
     let frozenLimits: V2PolicyLimits;
     try {
@@ -4296,6 +4398,14 @@ export class V2Host {
         "policy_denied",
       );
     }
+    if (normalizedArgs.session === true) {
+      const sessionCheck = checkSessionTemplate(snapshot, currentPolicy, frozenGrant.target);
+      if (!sessionCheck.ok) {
+        return sessionCheck.frozen
+          ? fatal(sessionCheck.failure.code, sessionCheck.failure.message)
+          : suspend(`${sessionCheck.failure.code}: ${sessionCheck.failure.message}`, sessionCheck.failure.code);
+      }
+    }
     const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
     const callLimitsResolution = resolveAgentCallLimits(identity.args, frozenLimits, effectiveLimits);
     if (!callLimitsResolution.ok) {
@@ -4335,7 +4445,7 @@ export class V2Host {
         "policy_denied",
       );
     }
-    const callCwd = callCwdOfArgs("agent", identity.args);
+    const callCwd = normalizedArgs.cwd;
     const targetResolution = this.#resolveCallTarget({
       cwd: callCwd,
       frozenProjectRoot: entry.projectRoot,

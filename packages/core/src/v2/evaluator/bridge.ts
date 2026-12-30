@@ -24,6 +24,8 @@ import {
   EXEC_ARG_LENGTH_LIMIT,
   EXEC_ARGS_LIMIT,
   EXEC_COMMAND_NAME_PATTERN,
+  SESSION_RESUME_ID_LIMIT,
+  isBoundedSessionResumeId,
   CallTimeoutMsSchema,
   CwdPathSchema,
   normalizeAgentCommandArgs,
@@ -156,13 +158,24 @@ const BaseResponseFields = {
   mode: ModeSchema,
 };
 
-const ReplayAgentArgsSchema = z.strictObject({
-  role: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u),
-  prompt: z.string(),
-  write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
-  cwd: CwdPathSchema.optional(),
-  timeoutMs: CallTimeoutMsSchema.optional(),
-});
+const ReplayAgentArgsSchema = z
+  .strictObject({
+    role: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u),
+    prompt: z.string(),
+    write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
+    cwd: CwdPathSchema.optional(),
+    timeoutMs: CallTimeoutMsSchema.optional(),
+    session: z.literal(true).optional(),
+    resume: z
+      .string()
+      .refine((value) => isBoundedSessionResumeId(value), {
+        message: `resume must be a 1..${String(SESSION_RESUME_ID_LIMIT)} character NUL-free string`,
+      })
+      .optional(),
+  })
+  .refine((value) => value.resume === undefined || value.session === true, {
+    message: "resume requires session: true",
+  });
 const ReplayGateArgsSchema = z.strictObject({
   question: z
     .string()
@@ -258,6 +271,12 @@ export const ReplayHistoryEntrySchema = z.strictObject({
   concurrency: z.number().int().min(0).max(V2_LIMITS.maxConcurrentWorkersPerRun).nullable(),
   result: z.unknown().nullable(),
   failure: FailureSchema.nullable(),
+  sessionResumeId: z
+    .string()
+    .refine((value) => isBoundedSessionResumeId(value), {
+      message: `sessionResumeId must be a 1..${String(SESSION_RESUME_ID_LIMIT)} character NUL-free string`,
+    })
+    .optional(),
 });
 export type ReplayHistoryEntryInput = z.infer<typeof ReplayHistoryEntrySchema>;
 
@@ -344,7 +363,7 @@ export const HelperResponseSchema = z.union([
   HelperFailureSchema,
 ]);
 
-export const SupportedOperationSchema = z.enum(["agent", "parallel", "gate", "sleep", "exec"]);
+export const SupportedOperationSchema = z.enum(["agent", "parallel", "gate", "sleep", "exec", "session"]);
 export type SupportedOperation = z.infer<typeof SupportedOperationSchema>;
 
 export const HelperCompileRequestSchema = z.strictObject({
@@ -358,7 +377,7 @@ export const HelperCompileRequestSchema = z.strictObject({
   sdkVersion: z.string().regex(/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u, {
     message: "sdkVersion must be an exact stable version",
   }),
-  supportedOperations: z.array(SupportedOperationSchema).min(1).max(5).optional(),
+  supportedOperations: z.array(SupportedOperationSchema).min(1).max(6).optional(),
 });
 
 export const HelperSchemaRequestSchema = z.strictObject({
@@ -389,6 +408,7 @@ export const HelperReplayRequestSchema = z.strictObject({
   agentOptionsCwd: z.boolean().optional(),
   agentOptionsTimeoutMs: z.boolean().optional(),
   gateOptionsWithComment: z.boolean().optional(),
+  agentSessions: z.boolean().optional(),
 });
 
 export interface HelperReplayRequest {
@@ -409,6 +429,7 @@ export interface HelperReplayRequest {
   readonly agentOptionsCwd?: boolean;
   readonly agentOptionsTimeoutMs?: boolean;
   readonly gateOptionsWithComment?: boolean;
+  readonly agentSessions?: boolean;
 }
 
 export const HelperRequestSchema = z.union([
@@ -542,11 +563,13 @@ function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
     V2_LIMITS.maxJsonValueBytes,
     "history argument",
   );
+  let agentSessionEntry = false;
   if (entry.kind === "agent") {
     let rawArgs: unknown;
     try {
       rawArgs = JSON.parse(entry.argCanonical) as unknown;
       const normalized = normalizeAgentCommandArgs(rawArgs);
+      agentSessionEntry = normalized.session === true;
       if (canonicalJson(normalized, { maxDepth: JSON_MAX_DEPTH }) !== entry.argCanonical) {
         throw new ArgosV2Error(
           "digest_mismatch",
@@ -557,6 +580,18 @@ function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
       if (error instanceof ArgosV2Error && error.code === "digest_mismatch") throw error;
       throw new ArgosV2Error("invalid_result", "agent replay history arguments are invalid");
     }
+  }
+  if (entry.sessionResumeId !== undefined) {
+    if (
+      entry.kind !== "agent" ||
+      !agentSessionEntry ||
+      entry.status !== "settled" ||
+      !isBoundedSessionResumeId(entry.sessionResumeId)
+    ) {
+      throw new ArgosV2Error("invalid_result", "session resume id is invalid for this history entry");
+    }
+  } else if (entry.kind === "agent" && agentSessionEntry && entry.status === "settled") {
+    throw new ArgosV2Error("invalid_result", "settled session replay history needs a resume id");
   }
   if (entry.kind === "exec") {
     let rawArgs: unknown;

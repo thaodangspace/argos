@@ -40,6 +40,7 @@ import {
   V2_PROTOCOL_MAJOR,
   agentWriteModeOfArgs,
   isAgentWriteMode,
+  isBoundedSessionResumeId,
   normalizeAgentCommandArgs,
   normalizeExecCommandArgs,
   operationKey,
@@ -251,6 +252,8 @@ export interface V2EvaluateRequest {
   readonly agentOptionsTimeoutMs?: boolean;
   /** Whether the frozen artifact admits `ctx.gate({withComment:true})` (post-#55). */
   readonly gateOptionsWithComment?: boolean;
+  /** Whether the frozen artifact admits `ctx.session` / session sends (post-#56). */
+  readonly agentSessions?: boolean;
   /** Cancellation signal; the isolated helper process group is killed when aborted. */
   readonly signal?: AbortSignal;
 }
@@ -330,6 +333,8 @@ export type V2OperationExecutionResult =
       readonly retryEligible?: boolean;
       /** Whether a stopped worker produced a durable valid outcome (not invalid output/timeout). */
       readonly outcomeValid?: boolean;
+      /** Private worker-returned resume ID for a settled session send. */
+      readonly sessionResumeId?: string;
     }
   | { readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } }
   | { readonly kind: "fatal"; readonly failure: Failure }
@@ -1399,6 +1404,15 @@ function isWorkerOperationKind(kind: OperationKind): kind is "agent" | "exec" {
   return kind === "agent" || kind === "exec";
 }
 
+function isSessionAgentEntry(entry: Pick<V2HistoryEntryValue, "kind" | "args">): boolean {
+  if (entry.kind !== "agent") return false;
+  try {
+    return normalizeAgentCommandArgs(entry.args).session === true;
+  } catch {
+    return false;
+  }
+}
+
 function execCommandNameOfArgs(args: JsonValue): string | undefined {
   if (!isPlainRecord(args)) return undefined;
   const command = args["command"];
@@ -1719,6 +1733,7 @@ export function createWorkflowRootTaskDefinition(
           agentOptionsCwd: artifact.features?.agentOptionsCwd === 1,
           agentOptionsTimeoutMs: artifact.features?.agentOptionsTimeoutMs === 1,
           gateOptionsWithComment: artifact.features?.gateOptionsWithComment === 1,
+          agentSessions: artifact.features?.agentSessions === 1,
           signal: runtime.signal,
         };
         let evalResult: V2EvaluateResult;
@@ -2810,6 +2825,7 @@ export function createWorkflowRootTaskDefinition(
           for (const candidate of updates) {
             if (
               candidate.entry.kind !== "agent" ||
+              isSessionAgentEntry(candidate.entry) ||
               candidate.status !== "failed" ||
               candidate.failure === null ||
               !isRecoverableOperationFailure(candidate.failure.code)
@@ -3556,7 +3572,12 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           envelope: ResultEnvelope,
           attemptRetryEligible?: boolean,
           outcomeValidParam?: boolean,
+          sessionResumeId?: string,
         ): Promise<void> => {
+          if (sessionResumeId !== undefined && !isBoundedSessionResumeId(sessionResumeId)) {
+            await commitFatal(failure("invalid_result", "worker session resume id is invalid"));
+            return;
+          }
           let fenced = false;
           await operationRuntime.commit(
             async (tx: Tx) => {
@@ -3641,10 +3662,16 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 };
               }
               const attempt = findWorkerAttempt(historyDraft, input.launchId);
+              const entryDraft = historyDraft.entries.find(
+                (candidate) => candidate.key === input.operationKey,
+              );
               if (isWorkerOperationKind(input.kind)) {
                 await removeCheckoutQueueRequest(tx, input.runId, input.operationKey, input.attempt);
               }
               if (envelope.status === "settled") {
+                if (entryDraft !== undefined && sessionResumeId !== undefined) {
+                  entryDraft.sessionResumeId = sessionResumeId;
+                }
                 if (attempt !== undefined) {
                   const possibleLaunch = attemptHasPossibleWorker(attempt);
                   markWorkerAttemptOutcome(
@@ -3676,8 +3703,9 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 // Any failed writer outcome may have edited the checkout: no automatic retry and,
                 // once a worker handle is known, an invalid/timeout outcome keeps an inspection
                 // hold for Phase 6 instead of releasing the checkout.
+                const sessionSend = entryDraft !== undefined && isSessionAgentEntry(entryDraft);
                 const retryEligible =
-                  writerPossible
+                  writerPossible || sessionSend
                     ? false
                     : attemptRetryEligible === true &&
                       isRecoverableOperationFailure(envelope.failure.code);
@@ -4202,7 +4230,12 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           await commitFatal(failure("invalid_result", "operation result envelope is invalid"));
           return;
         }
-        await commitEnvelope(envelope, execution.retryEligible, execution.outcomeValid);
+        await commitEnvelope(
+          envelope,
+          execution.retryEligible,
+          execution.outcomeValid,
+          execution.sessionResumeId,
+        );
       },
     },
     abort: async (_task, runtime, context) => {
@@ -4300,6 +4333,9 @@ export function createIsolatedWorkflowEvaluator(options: {
       ...(request.gateOptionsWithComment === undefined
         ? {}
         : { gateOptionsWithComment: request.gateOptionsWithComment }),
+      ...(request.agentSessions === undefined
+        ? {}
+        : { agentSessions: request.agentSessions }),
       history: request.history.map((entry) => ({
         key: entry.key,
         branchPath: entry.branchPath,
@@ -4314,6 +4350,7 @@ export function createIsolatedWorkflowEvaluator(options: {
         concurrency: entry.concurrency,
         result: entry.result,
         failure: entry.failure,
+        ...(entry.sessionResumeId === undefined ? {} : { sessionResumeId: entry.sessionResumeId }),
       })),
       wallMs: request.wallMs,
     };

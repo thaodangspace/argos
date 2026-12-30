@@ -171,6 +171,7 @@ export function validateHistoryEntry(
   const isExec = kind === "exec";
   const isWait = isGate || isSleep;
   let args: JsonValue;
+  let isAgentSession = false;
   try {
     args = validateJsonValue(entry["args"], { maxDepth: JSON_MAX_DEPTH, maxBytes: 65_536 });
   } catch {
@@ -190,7 +191,9 @@ export function validateHistoryEntry(
   }
   if (kind === "agent") {
     try {
-      args = normalizeAgentCommandArgs(args) as unknown as JsonValue;
+      const normalized = normalizeAgentCommandArgs(args);
+      args = normalized as unknown as JsonValue;
+      isAgentSession = normalized.session === true;
     } catch {
       invalid(`entries[${String(index)}].args is not an agent argument object`);
     }
@@ -502,6 +505,21 @@ export function validateHistoryEntry(
   } else if (failure === null || result !== null) {
     invalid(`entries[${String(index)}] failed entry shape is inconsistent`);
   }
+  const sessionResumeRaw = entry["sessionResumeId"];
+  let sessionResumeId: string | undefined;
+  if (sessionResumeRaw !== undefined && sessionResumeRaw !== null) {
+    sessionResumeId = requireString(
+      sessionResumeRaw,
+      `entries[${String(index)}].sessionResumeId`,
+      512,
+    );
+    if (kind !== "agent" || !isAgentSession || status === "failed") {
+      invalid(`entries[${String(index)}].sessionResumeId is invalid for this entry`);
+    }
+  }
+  if (kind === "agent" && isAgentSession && status === "settled" && sessionResumeId === undefined) {
+    invalid(`entries[${String(index)}] settled session entry needs a resume id`);
+  }
   const attemptFailuresRaw = entry["attemptFailures"] ?? [];
   if (!Array.isArray(attemptFailuresRaw) || attemptFailuresRaw.length > 64) {
     invalid(`entries[${String(index)}].attemptFailures is invalid`);
@@ -554,6 +572,7 @@ export function validateHistoryEntry(
     launchIds,
     result,
     failure,
+    ...(sessionResumeId === undefined ? {} : { sessionResumeId }),
     attemptFailures,
   };
 }
@@ -1109,6 +1128,7 @@ export interface EvaluatorHistoryEntry {
   readonly concurrency: number | null;
   readonly result: JsonValue | null;
   readonly failure: Failure | null;
+  readonly sessionResumeId?: string;
 }
 
 export function evaluatorHistory(entries: readonly V2HistoryEntryValue[]): EvaluatorHistoryEntry[] {
@@ -1139,6 +1159,7 @@ export function evaluatorHistory(entries: readonly V2HistoryEntryValue[]): Evalu
         entry.failure === null
           ? null
           : { code: entry.failure.code, message: entry.failure.message },
+      ...(entry.sessionResumeId === undefined ? {} : { sessionResumeId: entry.sessionResumeId }),
     };
   });
 }

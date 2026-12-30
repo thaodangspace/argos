@@ -68,6 +68,7 @@ function emptyPolicySnapshot(): PolicySnapshotValue {
     allowedProjectRoots: [],
     roles: {},
     commands: {},
+    sessionTemplates: [],
     workers: { trust: "trusted", write: "read-only" },
     approvals: { mode: "voluntary" },
     limits: {},
@@ -104,6 +105,9 @@ function clonePolicySnapshot(snapshot: PolicySnapshotValue): PolicySnapshotValue
     allowedProjectRoots: [...snapshot.allowedProjectRoots],
     roles,
     ...(commands === undefined ? {} : { commands }),
+    ...(snapshot.sessionTemplates === undefined
+      ? {}
+      : { sessionTemplates: [...snapshot.sessionTemplates] }),
     workers: { ...snapshot.workers },
     approvals: { ...snapshot.approvals },
     limits,
@@ -310,6 +314,8 @@ export type V2HistoryEntryValue = {
   launchIds: string[];
   result: JsonValue | null;
   failure: Failure | null;
+  /** Private worker-returned resume ID for a settled session send; never projected publicly. */
+  sessionResumeId?: string;
   attemptFailures: Array<{ attempt: number; launchId: string; failure: Failure }>;
 };
 
@@ -473,6 +479,7 @@ function cloneHistoryEntry(entry: V2HistoryEntryValue): V2HistoryEntryValue {
     launchIds: [...entry.launchIds],
     result: entry.result === null ? null : (JSON.parse(JSON.stringify(entry.result)) as JsonValue),
     failure: cloneFailure(entry.failure),
+    ...(entry.sessionResumeId === undefined ? {} : { sessionResumeId: entry.sessionResumeId }),
     attemptFailures: entry.attemptFailures.map((attempt) => ({
       attempt: attempt.attempt,
       launchId: attempt.launchId,

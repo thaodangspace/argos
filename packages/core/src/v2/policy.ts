@@ -76,6 +76,8 @@ export type V2PolicyValue = {
   readonly allowedProjectRoots: readonly string[];
   readonly roles: Readonly<Record<string, RoleGrantValue>>;
   readonly commands: Readonly<Record<string, PolicyCommandValue>>;
+  /** Explicit operator opt-in for templates that implement the session resume protocol. */
+  readonly sessionTemplates: readonly string[];
   readonly workers: {
     readonly trust: "trusted";
     readonly write: WorkerWriteMode;
@@ -100,6 +102,8 @@ export type PolicySnapshotValue = {
   roles: Record<string, { executor: string; target: string }>;
   /** Absent only on legacy pre-command snapshots; new snapshots always carry the map. */
   commands?: Record<string, PolicyCommandSnapshotValue>;
+  /** Absent only on legacy pre-session snapshots; new snapshots always carry the list. */
+  sessionTemplates?: string[];
   workers: { trust: string; write: string };
   approvals: { mode: string };
   limits: Record<string, number>;
@@ -131,9 +135,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function assertPolicyKeysAllowOptionalCommands(record: Record<string, unknown>): void {
   const required = ["version", "allowedProjectRoots", "roles", "workers", "approvals", "limits"];
+  const optional = ["commands", "sessionTemplates"];
   const keys = Object.keys(record);
   for (const key of keys) {
-    if (key !== "commands" && !required.includes(key)) {
+    if (!optional.includes(key) && !required.includes(key)) {
       policyError("policy_invalid", "the operator policy contains an unknown key");
     }
   }
@@ -249,6 +254,30 @@ function validateRoles(
     });
   }
   return Object.freeze(roles);
+}
+
+function validateSessionTemplates(raw: unknown): readonly string[] {
+  if (raw === undefined) return Object.freeze([]);
+  if (!Array.isArray(raw) || raw.length > 64) {
+    policyError("policy_invalid", "sessionTemplates must be an array of at most 64 canonical hc/<template> targets");
+  }
+  const targets = new Set<string>();
+  for (const entry of raw) {
+    if (
+      typeof entry !== "string" ||
+      entry.length === 0 ||
+      entry.length > 200 ||
+      !entry.startsWith("hc/") ||
+      !HC_TEMPLATE_PATTERN.test(entry.slice("hc/".length))
+    ) {
+      policyError("policy_invalid", "sessionTemplates entries must be canonical hc/<template> targets");
+    }
+    if (targets.has(entry)) {
+      policyError("policy_invalid", "sessionTemplates must not contain duplicates");
+    }
+    targets.add(entry);
+  }
+  return Object.freeze([...targets].sort());
 }
 
 function validateCommands(raw: unknown): Readonly<Record<string, PolicyCommandValue>> {
@@ -399,11 +428,13 @@ export function validateV2Policy(raw: unknown, options: PolicyValidationOptions 
 
   const limits = validatePolicyLimits(raw["limits"]);
   const commands = validateCommands(raw["commands"]);
+  const sessionTemplates = validateSessionTemplates(raw["sessionTemplates"]);
   const policy: V2PolicyValue = {
     version: POLICY_VERSION,
     allowedProjectRoots: Object.freeze(roots),
     roles,
     commands,
+    sessionTemplates,
     workers: Object.freeze({ trust: "trusted", write }),
     approvals: Object.freeze({ mode: "voluntary" }),
     limits,
@@ -842,6 +873,35 @@ export function requireFrozenCommandGrant(
   }
 }
 
+/** Whether the frozen snapshot opted this exact target into session-capable templates. */
+export function hasFrozenSessionTemplate(snapshot: PolicySnapshotValue, target: unknown): boolean {
+  return (
+    typeof target === "string" &&
+    Array.isArray(snapshot.sessionTemplates) &&
+    snapshot.sessionTemplates.includes(target)
+  );
+}
+
+/** Refuse a session send unless the frozen snapshot opted this target into sessions. */
+export function requireFrozenSessionTemplate(snapshot: PolicySnapshotValue, target: unknown): void {
+  if (!hasFrozenSessionTemplate(snapshot, target)) {
+    throw new ArgosV2Error(
+      "session_unsupported",
+      "the role target is not a session-capable template frozen at admission",
+    );
+  }
+}
+
+/** Refuse a session send unless the current operator policy still opts this target into sessions. */
+export function requireCurrentSessionTemplate(policy: V2PolicyValue, target: unknown): void {
+  if (typeof target !== "string" || !policy.sessionTemplates.includes(target)) {
+    throw new ArgosV2Error(
+      "session_unsupported",
+      "the role target is not a session-capable template in the current operator policy",
+    );
+  }
+}
+
 /** Whether two command definitions are identical frozen/current grants. */
 export function samePolicyCommand(left: PolicyCommandValue, right: PolicyCommandValue): boolean {
   return (
@@ -935,6 +995,7 @@ export function createPolicySnapshot(
     allowedProjectRoots: [...policy.allowedProjectRoots].sort(),
     roles,
     commands,
+    sessionTemplates: [...policy.sessionTemplates].sort(),
     workers: { trust: policy.workers.trust, write: policy.workers.write },
     approvals: { mode: policy.approvals.mode },
     limits,

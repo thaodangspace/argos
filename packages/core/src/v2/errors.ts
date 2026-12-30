@@ -92,6 +92,8 @@ export const V2_ERROR_CODES = [
   "schema_limit",
   "script_changed",
   "script_timeout",
+  "session_lost",
+  "session_unsupported",
   "shared_mutation",
   "source_too_large",
   "step_failed",

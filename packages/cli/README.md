@@ -152,6 +152,45 @@ silently relaunches it. `status` and `watch` show the command name, timing and e
 the output. See [`docs/v2-policy.md`](docs/v2-policy.md) and
 [`docs/v2-security.md`](docs/v2-security.md).
 
+## Worker sessions (`ctx.session`)
+
+A workflow can continue the same agent context across messages. The role target must be explicitly
+opted in as a session-capable template by the operator's optional `sessionTemplates` list:
+
+```json
+"sessionTemplates": ["hc/claude-session"]
+```
+
+```ts
+const dev = ctx.session({ role: 'implementer', write: 'shared-checkout' });
+let report = await dev.send({
+  prompt: 'Implement phase 1.',
+  output: z.object({ files: z.array(z.string()) }),
+});
+report = await dev.send({
+  prompt: `Fix this failure: ${failure}`,
+  output: z.object({ files: z.array(z.string()) }),
+});
+```
+
+Each `send` is a separate durable operation, attempt and checkout lease in history; it starts one
+fresh terminal and removes it before the next send, so no terminal or checkout is held between
+messages. Replay returns stored results and never sends a message again. A session-capable template
+receives an `ARGOS_V2_SESSION_V1` JSON prompt envelope and returns a framed `{resume, output}` or
+`{"sessionLost":true}` result; the bounded resume ID is private to history and never appears in
+results, `status`, `watch`, events or errors. The checkout is not held between messages, so a
+continuation warns that files may have changed. A lost session raises a typed, catchable
+`session_lost` failure with no automatic retry, replacement session or silent fallback; the
+workflow chooses whether to start a new session. A failed send (including the initial send or a
+continuation loss such as `session_lost`) invalidates that handle; further `send` calls fail
+deterministically and the workflow must create an explicit new `ctx.session` handle. Ordinary
+prompts beginning (after leading whitespace) with the reserved `ARGOS_V2_SESSION_V1 ` prefix are
+refused before launch. A template without explicit opt-in is refused `session_unsupported` before
+launch. After a crash or
+lost reply, argos adopts the unique labelled terminal or suspends `launch_uncertain` and never
+sends the message twice. See
+[`docs/v2-policy.md`](docs/v2-policy.md) and [`docs/argos-v2.md`](docs/argos-v2.md).
+
 ## Writable workers on a shared checkout (candidate)
 
 The operator policy field `workers.write` is the maximum access granted to **every authorized role
@@ -347,7 +386,7 @@ for a separately authorized v2 release is SDK → core → CLI behind the versio
 
 | Workspace | Package | Role |
 |---|---|---|
-| `packages/sdk` | `@thaodangspace/argos-sdk` | author SDK (`workflow`, restricted serializable `z`, `ctx.parallel`, `ctx.agent`, `ctx.gate`, `ctx.sleep`, `ctx.exec`, typed errors); no Node/adapter/runtime imports |
+| `packages/sdk` | `@thaodangspace/argos-sdk` | author SDK (`workflow`, restricted serializable `z`, `ctx.parallel`, `ctx.agent`, `ctx.session`, `ctx.gate`, `ctx.sleep`, `ctx.exec`, typed errors); no Node/adapter/runtime imports |
 | `packages/core` | `@thaodangspace/argos-core` | supervised evaluator assets/helper, policy/home, pi-durable v2 store and replay host, auto-daemon owner, RPC protocol/client, hc worker adapter, local command adapter and shared hc transport/catalog; exports only identity and five narrow v2 subpaths |
 | `packages/cli` | `@thaodangspace/argos` | `argos` RPC/detached-client executable; the only `node:child_process` user is `src/v2/spawn.ts`; never opens SQLite or network sockets |
 

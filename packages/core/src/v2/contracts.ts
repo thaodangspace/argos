@@ -397,6 +397,19 @@ export function isAgentWriteMode(value: unknown): value is AgentWriteMode {
 
 const AGENT_ROLE_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/u;
 
+/** Maximum length of a private worker-returned session resume ID. */
+export const SESSION_RESUME_ID_LIMIT = 512;
+
+/** Whether a value is a bounded non-empty NUL-free private session resume ID. */
+export function isBoundedSessionResumeId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= SESSION_RESUME_ID_LIMIT &&
+    noNul(value)
+  );
+}
+
 function invalidAgentArgs(message: string): never {
   throw new ArgosV2Error("invalid_command", message);
 }
@@ -422,15 +435,27 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
   const keys = Object.getOwnPropertyNames(value).sort();
   if (
     keys.length < 2 ||
-    keys.length > 5 ||
+    keys.length > 7 ||
     !keys.includes("prompt") ||
     !keys.includes("role")
   ) {
-    invalidAgentArgs("agent arguments must contain only role, prompt and optional write, cwd and timeoutMs");
+    invalidAgentArgs(
+      "agent arguments must contain only role, prompt and optional write, cwd, timeoutMs, session and resume",
+    );
   }
   for (const key of keys) {
-    if (key !== "role" && key !== "prompt" && key !== "write" && key !== "cwd" && key !== "timeoutMs") {
-      invalidAgentArgs("agent arguments must contain only role, prompt and optional write, cwd and timeoutMs");
+    if (
+      key !== "role" &&
+      key !== "prompt" &&
+      key !== "write" &&
+      key !== "cwd" &&
+      key !== "timeoutMs" &&
+      key !== "session" &&
+      key !== "resume"
+    ) {
+      invalidAgentArgs(
+        "agent arguments must contain only role, prompt and optional write, cwd, timeoutMs, session and resume",
+      );
     }
   }
   const prompt = ownAgentArgument(value, "prompt");
@@ -442,13 +467,19 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
   const hasWrite = keys.includes("write");
   const hasCwd = keys.includes("cwd");
   const hasTimeoutMs = keys.includes("timeoutMs");
-  if (!hasWrite && !hasCwd && !hasTimeoutMs) return { role, prompt };
+  const hasSession = keys.includes("session");
+  const hasResume = keys.includes("resume");
+  if (!hasWrite && !hasCwd && !hasTimeoutMs && !hasSession && !hasResume) {
+    return { role, prompt };
+  }
   const args: {
     role: string;
     prompt: string;
     write?: AgentWriteIntent;
     cwd?: string;
     timeoutMs?: number;
+    session?: true;
+    resume?: string;
   } = { role, prompt };
   if (hasWrite) {
     const write = ownAgentArgument(value, "write");
@@ -471,6 +502,25 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
     }
     args.timeoutMs = timeoutMs;
   }
+  if (hasSession) {
+    const session = ownAgentArgument(value, "session");
+    if (session !== true) {
+      invalidAgentArgs("agent session must be true when present");
+    }
+    args.session = true;
+  }
+  if (hasResume) {
+    if (!hasSession) {
+      invalidAgentArgs("agent resume requires session: true");
+    }
+    const resume = ownAgentArgument(value, "resume");
+    if (!isBoundedSessionResumeId(resume)) {
+      invalidAgentArgs(
+        `agent resume must be a 1..${String(SESSION_RESUME_ID_LIMIT)} character NUL-free string`,
+      );
+    }
+    args.resume = resume;
+  }
   return args;
 }
 
@@ -479,13 +529,24 @@ export function agentWriteModeOfArgs(value: unknown): AgentWriteMode {
   return normalizeAgentCommandArgs(value).write ?? "read-only";
 }
 
-const AgentArgsSchema = z.strictObject({
-  role: z.string().regex(AGENT_ROLE_PATTERN),
-  prompt: z.string(),
-  write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
-  cwd: CwdPathSchema.optional(),
-  timeoutMs: CallTimeoutMsSchema.optional(),
-});
+const AgentArgsSchema = z
+  .strictObject({
+    role: z.string().regex(AGENT_ROLE_PATTERN),
+    prompt: z.string(),
+    write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
+    cwd: CwdPathSchema.optional(),
+    timeoutMs: CallTimeoutMsSchema.optional(),
+    session: z.literal(true).optional(),
+    resume: z
+      .string()
+      .refine((value) => isBoundedSessionResumeId(value), {
+        message: `resume must be a 1..${String(SESSION_RESUME_ID_LIMIT)} character NUL-free string`,
+      })
+      .optional(),
+  })
+  .refine((value) => value.resume === undefined || value.session === true, {
+    message: "resume requires session: true",
+  });
 
 const GateQuestionSchema = z
   .string()
@@ -857,6 +918,9 @@ export interface AgentCommandArgs {
   readonly write?: AgentWriteIntent;
   readonly cwd?: string;
   readonly timeoutMs?: number;
+  readonly session?: true;
+  /** Private worker-returned resume ID; present only on a continuation send. */
+  readonly resume?: string;
 }
 export interface GateCommandArgs {
   readonly question: string;
@@ -1105,6 +1169,7 @@ const ArtifactFeaturesSchema = z.strictObject({
   agentOptionsCwd: z.literal(1),
   agentOptionsTimeoutMs: z.literal(1).optional(),
   gateOptionsWithComment: z.literal(1).optional(),
+  agentSessions: z.literal(1).optional(),
 });
 
 export const ArtifactEnvelopeSchema = z.strictObject({
@@ -1138,6 +1203,8 @@ export interface ArtifactFeatures {
   readonly agentOptionsTimeoutMs?: 1;
   /** Legacy artifacts without this marker keep pre-issue-#55 `ctx.gate` option/result parsing. */
   readonly gateOptionsWithComment?: 1;
+  /** Legacy artifacts without this marker do not expose `ctx.session` / session sends. */
+  readonly agentSessions?: 1;
 }
 
 export interface ArtifactEnvelope {

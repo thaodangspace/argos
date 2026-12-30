@@ -218,4 +218,30 @@ async function gateResultTypes(ctx: WorkflowContext, withComment: boolean) {
 }
 void gateResultTypes;
 
+async function sessionTypes(ctx: WorkflowContext) {
+  const dev = ctx.session({
+    role: "implementer",
+    write: "shared-checkout",
+    cwd: "/abs/project-b",
+    timeoutMs: 2_700_000,
+  });
+  const first = await dev.send({
+    prompt: "Implement phase 1",
+    output: z.object({ ok: z.boolean() }),
+  });
+  const ok: boolean = first.ok;
+  // @ts-expect-error session output is inferred from the send output schema
+  const badOk: string = first.ok;
+  await dev.send({
+    prompt: "Fix it",
+    output: z.object({ ok: z.boolean() }),
+    timeoutMs: 1_000,
+  });
+  // @ts-expect-error session send timeoutMs is a number in milliseconds
+  await dev.send({ prompt: "bad", output: z.object({ ok: z.boolean() }), timeoutMs: "1s" });
+  void ok;
+  void badOk;
+}
+void sessionTypes;
+
 export { review };

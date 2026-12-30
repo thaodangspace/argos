@@ -78,6 +78,17 @@ retained. There is no optional sandbox mode or silent fallback.
 - **Voluntary gates only.** Mandatory human approval is refused
   `mandatory_approval_unsupported`: a shared local account and bearer token cannot prove human
   identity. A voluntary SDK gate is workflow logic, not a security control.
+- **Private session resume IDs (issue #56).** Worker-returned session resume IDs are bounded
+  private opaque values stored only in private replay history (session-send arguments and the
+  settled entry's private `sessionResumeId`); they are never included in workflow results,
+  `status`/`watch`/events/gates projections, error messages or logs. Continuation prompts carry the
+  private resume ID in the session-capable template prompt envelope; templates are explicitly
+  opted in by the operator through `sessionTemplates`, and unlisted targets fail
+  `session_unsupported` before launch. Ordinary prompts beginning (after leading whitespace) with
+  the reserved `ARGOS_V2_SESSION_V1 ` prefix are refused before launch, and a failed send
+  invalidates the session handle so continuation requires an explicit new handle. A lost session is a typed
+  `session_lost` failure with no automatic replacement; session sends never retry or duplicate
+  after a lost reply or crash.
 - **Auth and endpoints.** The daemon binds a private Unix socket inside the `0700` home with a
   per-home 32-byte random token file (`0600`), mutual challenge/response proofs with fresh nonces
   and timing-safe comparison; the token is never on argv, in metadata, in SQLite, in workflow

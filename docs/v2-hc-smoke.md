@@ -50,6 +50,20 @@ bounded `{areas}`; zero goal → `[]`, blocked/risk → `["login","billing"]`, f
 returns `{marker: <file contents>}` without modifying anything. It emits the existing framed result
 with byte count/SHA-256 when done.
 
+## Session-capable templates (issue #56)
+
+A template is session-capable only when the operator lists its canonical `hc/<template>` target in
+policy `sessionTemplates`. Such a template receives session sends as the first-message text
+`ARGOS_V2_SESSION_V1 <json>` with `{prompt, resume, checkoutNotice}` (`resume` is `null` for the
+first send; `checkoutNotice` warns that the checkout is not held between messages on continuation)
+and must print a framed JSON body `{"resume":"<private id>","output":<schema value>}` or
+`{"sessionLost":true}` using the existing `ARGOS_V2_RESULT_BEGIN bytes=... sha256=...` framing.
+The deterministic `hc-worker.mjs` fixture implements this session envelope protocol (returning
+`{resume, output}` and `{sessionLost:true}` for a session-lost prompt) and is exercised directly
+through disposable local processes with no operator `hc`; ordinary prompts beginning (after
+leading whitespace) with the reserved `ARGOS_V2_SESSION_V1 ` prefix are refused before launch.
+Non-session calls and existing templates keep the raw prompt and plain result body unchanged.
+
 ## Commands (exact, repeatable)
 
 macOS host:

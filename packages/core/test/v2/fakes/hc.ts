@@ -73,6 +73,7 @@ interface StoredFakeTerminal {
   readHow: string;
   readWhy: string | null;
   completion: FakeHcRunOutcome;
+  resultText: string | null;
   reported: boolean;
   first_message: HcFirstMessage | null;
 }
@@ -121,6 +122,8 @@ export interface FakeHcOptions {
   readonly outcomes?: readonly FakeHcRunOutcome[];
   readonly launchBehaviour?: FakeHcLaunchBehaviour;
   readonly successText?: string;
+  /** Optional per-launch success text derived in memory from the run input (never persisted as prompt). */
+  readonly successTextFor?: (input: HcRunInput) => string;
   readonly invalidText?: string;
   readonly failureText?: string;
   readonly cleanupFailure?: FakeHcCleanupFailure;
@@ -221,6 +224,7 @@ function toBeingTerminal(value: unknown): StoredFakeTerminal | undefined {
       completion === "exit-nonzero" || completion === "invalid-output" || completion === "running"
         ? completion
         : "success",
+    resultText: typeof value["resultText"] === "string" ? value["resultText"] : null,
     reported: value["reported"] === true,
     first_message: isRecord(value["first_message"])
       ? {
@@ -343,6 +347,7 @@ export function createFakeHcPort(options: FakeHcOptions = {}): FakeHc {
               readHow: "screen",
               readWhy: null,
               completion: "success",
+              resultText: null,
               reported: true,
               first_message: { sent: true, started: true, turn: 0, reason: null },
             };
@@ -409,7 +414,7 @@ export function createFakeHcPort(options: FakeHcOptions = {}): FakeHc {
       terminal.exit_code = 0;
       terminal.signal = null;
       terminal.reason = "exited";
-      terminal.text = successText;
+      terminal.text = terminal.resultText ?? successText;
     }
   };
 
@@ -457,6 +462,7 @@ export function createFakeHcPort(options: FakeHcOptions = {}): FakeHc {
         readHow: "screen",
         readWhy: null,
         completion: input.completion ?? "success",
+        resultText: null,
         reported: true,
         first_message: { sent: true, started: true, turn: 0, reason: null },
       };
@@ -584,6 +590,7 @@ export function createFakeHcPort(options: FakeHcOptions = {}): FakeHc {
         readHow: "screen",
         readWhy: null,
         completion: outcome,
+        resultText: options.successTextFor?.(input) ?? null,
         reported: true,
         first_message: { sent: true, started: true, turn: 0, reason: null },
       };

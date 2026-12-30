@@ -1487,7 +1487,11 @@ export async function driveWorkerAttempt(
     if (outcome.status === "settled") {
       return {
         kind: "result",
-        result: { status: "settled", value: outcome.value },
+        result: {
+          status: "settled",
+          value: outcome.value,
+          ...(outcome.sessionResumeId === undefined ? {} : { sessionResumeId: outcome.sessionResumeId }),
+        },
         outcomeValid: true,
       };
     }
