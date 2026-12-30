@@ -36,6 +36,7 @@ import {
   EXEC_RESULT_SCHEMA,
   agentWriteModeOfArgs,
   isAgentWriteMode,
+  normalizeAgentCommandArgs,
   normalizeExecCommandArgs,
   operationKey,
   schemaDigest,
@@ -77,6 +78,7 @@ import {
   requireFrozenCommandGrant,
   requireFrozenRoleGrant,
   requireRoleGrant,
+  resolveCallProject,
   resolveCallWorkerWriteMode,
   samePolicyCommand,
   type PolicyCommandValue,
@@ -457,6 +459,31 @@ function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean
   const options = run.submittedOptions;
   if (typeof options !== "object" || options === null || Array.isArray(options)) return false;
   return (options as Record<string, unknown>)["requireCostCap"] === true;
+}
+
+interface ResolvedCallTarget {
+  readonly explicitCwd: boolean;
+  readonly projectRoot: string;
+  readonly projectMatchedRoot: string;
+  readonly checkout: CheckoutIdentitySnapshot;
+}
+
+type CallTargetResolution =
+  | { readonly ok: true; readonly target: ResolvedCallTarget }
+  | { readonly ok: false; readonly kind: "fatal"; readonly failure: Failure }
+  | {
+      readonly ok: false;
+      readonly kind: "suspend";
+      readonly suspension: { readonly reason: string; readonly code: string };
+    };
+
+function callCwdOfArgs(kind: "agent" | "exec", args: unknown): string | undefined {
+  try {
+    if (kind === "agent") return normalizeAgentCommandArgs(args).cwd;
+    return normalizeExecCommandArgs(args).cwd;
+  } catch {
+    return undefined;
+  }
 }
 
 /** SDK operations supported by the Phase 13 workflow evaluator. */
@@ -1084,6 +1111,158 @@ export class V2Host {
       );
     }
     return checked.identity;
+  }
+
+  /**
+   * Resolve the effective call project and checkout for one worker operation. With no explicit
+   * `cwd` the frozen run project/checkout behavior is unchanged; with `cwd` the real path is
+   * authorized against both frozen and current allowed roots, resolved to its own checkout and
+   * compared with the frozen intent so symlink retargeting or checkout replacement is refused
+   * before launch.
+   */
+  #resolveCallTarget(input: {
+    readonly cwd: string | undefined;
+    readonly frozenProjectRoot: string | undefined;
+    readonly frozenCheckout: CheckoutIdentitySnapshot | undefined;
+    readonly run: RunDocumentValue;
+    readonly runProjectRoot: string;
+    readonly runProjectMatchedRoot: string;
+    readonly snapshot: PolicySnapshotValue;
+    readonly currentPolicy: V2PolicyValue;
+    readonly requireFrozenEntry: boolean;
+  }): CallTargetResolution {
+    type CallTargetFailure = Extract<CallTargetResolution, { readonly ok: false }>;
+    const suspend = (reason: string, code: string): CallTargetFailure => ({
+      ok: false,
+      kind: "suspend",
+      suspension: { reason: reason.replaceAll("\0", " ").slice(0, 500), code },
+    });
+    const fatal = (code: V2ErrorCode, message: string): CallTargetFailure => ({
+      ok: false,
+      kind: "fatal",
+      failure: { code, message: message.replaceAll("\0", " ").slice(0, 500) || code },
+    });
+    let runCheckout: CheckoutIdentitySnapshot | undefined;
+    if (input.run.checkout !== undefined) {
+      try {
+        runCheckout = requireCheckoutIdentity(input.run.checkout, "run checkout identity");
+      } catch {
+        return fatal("invalid_run_state", "the stored run checkout identity is invalid");
+      }
+      if (!checkoutMatchesProjectRoot(runCheckout, input.run.projectRoot)) {
+        return fatal(
+          "invalid_run_state",
+          "the stored run checkout identity does not match the project root",
+        );
+      }
+    }
+    const resolveRunCheckout = ():
+      | { readonly ok: true; readonly identity: CheckoutIdentitySnapshot }
+      | CallTargetFailure => {
+      const resolved = this.#checkoutForProject(input.runProjectRoot);
+      if (!resolved.ok) {
+        return suspend(
+          `project_not_allowed: the project checkout identity could not be verified (${resolved.code})`,
+          "project_not_allowed",
+        );
+      }
+      if (runCheckout !== undefined && !sameCheckoutIdentity(runCheckout, resolved.identity)) {
+        return suspend(
+          "project_not_allowed: the checkout identity changed before launch",
+          "project_not_allowed",
+        );
+      }
+      return { ok: true, identity: resolved.identity };
+    };
+    if (input.cwd === undefined) {
+      const resolvedRun = resolveRunCheckout();
+      if (!resolvedRun.ok) return resolvedRun;
+      if (
+        input.frozenProjectRoot !== undefined &&
+        input.frozenProjectRoot !== input.runProjectRoot
+      ) {
+        return fatal(
+          "invalid_run_state",
+          "the operation intent project does not match the run",
+        );
+      }
+      if (
+        input.frozenCheckout !== undefined &&
+        !sameCheckoutIdentity(input.frozenCheckout, resolvedRun.identity)
+      ) {
+        return suspend(
+          "project_not_allowed: the checkout identity changed before launch",
+          "project_not_allowed",
+        );
+      }
+      return {
+        ok: true,
+        target: {
+          explicitCwd: false,
+          projectRoot: input.runProjectRoot,
+          projectMatchedRoot: input.runProjectMatchedRoot,
+          checkout: resolvedRun.identity,
+        },
+      };
+    }
+    const callProject = resolveCallProject(
+      input.cwd,
+      input.snapshot.allowedProjectRoots,
+      input.currentPolicy,
+    );
+    if (!callProject.ok) {
+      if (callProject.code === "invalid_command" || callProject.deniedBy === "frozen") {
+        return fatal(callProject.code, callProject.message);
+      }
+      return suspend(`${callProject.code}: ${callProject.message}`, callProject.code);
+    }
+    if (
+      input.requireFrozenEntry &&
+      (input.frozenProjectRoot === undefined || input.frozenCheckout === undefined)
+    ) {
+      return fatal(
+        "invalid_run_state",
+        "the operation intent has no frozen project or checkout identity",
+      );
+    }
+    const resolvedCall = this.#checkoutForProject(callProject.projectRoot);
+    if (!resolvedCall.ok) {
+      return suspend(
+        `project_not_allowed: the project checkout identity could not be verified (${resolvedCall.code})`,
+        "project_not_allowed",
+      );
+    }
+    if (
+      input.frozenProjectRoot !== undefined &&
+      input.frozenProjectRoot !== callProject.projectRoot
+    ) {
+      return suspend(
+        "project_not_allowed: the call project root changed before launch",
+        "project_not_allowed",
+      );
+    }
+    if (
+      input.frozenCheckout !== undefined &&
+      !sameCheckoutIdentity(input.frozenCheckout, resolvedCall.identity)
+    ) {
+      return suspend(
+        "project_not_allowed: the checkout identity changed before launch",
+        "project_not_allowed",
+      );
+    }
+    if (runCheckout !== undefined) {
+      const resolvedRun = resolveRunCheckout();
+      if (!resolvedRun.ok) return resolvedRun;
+    }
+    return {
+      ok: true,
+      target: {
+        explicitCwd: true,
+        projectRoot: callProject.projectRoot,
+        projectMatchedRoot: callProject.matchedRoot,
+        checkout: resolvedCall.identity,
+      },
+    };
   }
 
   async #homeWriterBarrier(): Promise<boolean> {
@@ -1884,9 +2063,10 @@ export class V2Host {
       };
     }
     let currentPolicy: V2PolicyValue;
+    let runProject: { readonly projectRoot: string; readonly matchedRoot: string };
     try {
       currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
-      authorizeFrozenProject(currentPolicy, run.projectRoot);
+      runProject = authorizeFrozenProject(currentPolicy, run.projectRoot);
     } catch (error) {
       if (error instanceof ArgosV2Error) {
         return {
@@ -1945,9 +2125,12 @@ export class V2Host {
         suspend: { reason: `${decision.code}: ${message}`, code: decision.code },
       };
     };
-    const writerRefusal = (mode: string): V2DispatchCheckResult | null => {
+    const writerRefusal = (
+      mode: string,
+      checkout: CheckoutIdentitySnapshot | undefined,
+    ): V2DispatchCheckResult | null => {
       if (mode === "read-only") return null;
-      if (runCheckout !== undefined && runCheckout.kind !== "git-worktree") {
+      if (checkout !== undefined && checkout.kind !== "git-worktree") {
         return {
           ok: false,
           suspend: {
@@ -2003,7 +2186,40 @@ export class V2Host {
             },
           };
         }
-        const entryWriterRefusal = writerRefusal(resolved.resolved.workerWriteMode);
+        const entryCwd = callCwdOfArgs("exec", entry.args);
+        let entryTarget: ResolvedCallTarget | undefined;
+        if (entryCwd !== undefined) {
+          const resolvedTarget = this.#resolveCallTarget({
+            cwd: entryCwd,
+            frozenProjectRoot: entry.projectRoot,
+            frozenCheckout: entry.checkout,
+            run,
+            runProjectRoot: runProject.projectRoot,
+            runProjectMatchedRoot: runProject.matchedRoot,
+            snapshot,
+            currentPolicy,
+            requireFrozenEntry: true,
+          });
+          if (!resolvedTarget.ok) {
+            if (resolvedTarget.kind === "suspend") {
+              return { ok: false, suspend: resolvedTarget.suspension };
+            }
+            return {
+              ok: false,
+              suspend: {
+                reason: `${resolvedTarget.failure.code}: ${resolvedTarget.failure.message}`
+                  .replaceAll("\0", " ")
+                  .slice(0, 500),
+                code: resolvedTarget.failure.code,
+              },
+            };
+          }
+          entryTarget = resolvedTarget.target;
+        }
+        const entryWriterRefusal = writerRefusal(
+          resolved.resolved.workerWriteMode,
+          entryTarget?.checkout ?? entry.checkout ?? runCheckout,
+        );
         if (entryWriterRefusal !== null) return entryWriterRefusal;
         continue;
       }
@@ -2036,7 +2252,40 @@ export class V2Host {
           },
         };
       }
-      const entryWriterRefusal = writerRefusal(entryAccess.workerWriteMode);
+      const entryCwd = callCwdOfArgs("agent", entry.args);
+      let entryTarget: ResolvedCallTarget | undefined;
+      if (entryCwd !== undefined) {
+        const resolvedTarget = this.#resolveCallTarget({
+          cwd: entryCwd,
+          frozenProjectRoot: entry.projectRoot,
+          frozenCheckout: entry.checkout,
+          run,
+          runProjectRoot: runProject.projectRoot,
+          runProjectMatchedRoot: runProject.matchedRoot,
+          snapshot,
+          currentPolicy,
+          requireFrozenEntry: true,
+        });
+        if (!resolvedTarget.ok) {
+          if (resolvedTarget.kind === "suspend") {
+            return { ok: false, suspend: resolvedTarget.suspension };
+          }
+          return {
+            ok: false,
+            suspend: {
+              reason: `${resolvedTarget.failure.code}: ${resolvedTarget.failure.message}`
+                .replaceAll("\0", " ")
+                .slice(0, 500),
+              code: resolvedTarget.failure.code,
+            },
+          };
+        }
+        entryTarget = resolvedTarget.target;
+      }
+      const entryWriterRefusal = writerRefusal(
+        entryAccess.workerWriteMode,
+        entryTarget?.checkout ?? entry.checkout ?? runCheckout,
+      );
       if (entryWriterRefusal !== null) return entryWriterRefusal;
     }
     const draftAuthorizations: Array<
@@ -2139,7 +2388,38 @@ export class V2Host {
             : { ok: false, fatal: resolved.failure };
         }
         const resolvedCommand = resolved.resolved;
-        const commandWriterRefusal = writerRefusal(resolvedCommand.workerWriteMode);
+        const execArgs = normalizeExecCommandArgs(command.args);
+        let target: ResolvedCallTarget | undefined;
+        if (execArgs.cwd !== undefined) {
+          const resolution = this.#resolveCallTarget({
+            cwd: execArgs.cwd,
+            frozenProjectRoot: undefined,
+            frozenCheckout: undefined,
+            run,
+            runProjectRoot: runProject.projectRoot,
+            runProjectMatchedRoot: runProject.matchedRoot,
+            snapshot,
+            currentPolicy,
+            requireFrozenEntry: false,
+          });
+          if (!resolution.ok) {
+            return resolution.kind === "fatal"
+              ? { ok: false, fatal: resolution.failure }
+              : { ok: false, suspend: resolution.suspension };
+          }
+          target = resolution.target;
+        } else if (runCheckout !== undefined) {
+          target = {
+            explicitCwd: false,
+            projectRoot: run.projectRoot,
+            projectMatchedRoot: run.projectMatchedRoot,
+            checkout: runCheckout,
+          };
+        }
+        const commandWriterRefusal = writerRefusal(
+          resolvedCommand.workerWriteMode,
+          target?.checkout ?? runCheckout,
+        );
         if (commandWriterRefusal !== null) return commandWriterRefusal;
         draftAuthorizations.push({
           role: "exec",
@@ -2151,6 +2431,13 @@ export class V2Host {
           exclusiveCheckout: resolvedCommand.exclusiveCheckout,
           attemptCapable: true,
           routingDigest: COMMAND_ROUTING_IDENTITY,
+          ...(target === undefined
+            ? {}
+            : {
+                projectRoot: target.projectRoot,
+                projectMatchedRoot: target.projectMatchedRoot,
+                checkout: copyCheckoutIdentity(target.checkout),
+              }),
         });
         continue;
       }
@@ -2244,7 +2531,37 @@ export class V2Host {
         return accessRefusal(access, true);
       }
       const workerWriteMode = access.workerWriteMode;
-      const commandWriterRefusal = writerRefusal(workerWriteMode);
+      let target: ResolvedCallTarget | undefined;
+      if (command.args.cwd !== undefined) {
+        const resolution = this.#resolveCallTarget({
+          cwd: command.args.cwd,
+          frozenProjectRoot: undefined,
+          frozenCheckout: undefined,
+          run,
+          runProjectRoot: runProject.projectRoot,
+          runProjectMatchedRoot: runProject.matchedRoot,
+          snapshot,
+          currentPolicy,
+          requireFrozenEntry: false,
+        });
+        if (!resolution.ok) {
+          return resolution.kind === "fatal"
+            ? { ok: false, fatal: resolution.failure }
+            : { ok: false, suspend: resolution.suspension };
+        }
+        target = resolution.target;
+      } else if (runCheckout !== undefined) {
+        target = {
+          explicitCwd: false,
+          projectRoot: run.projectRoot,
+          projectMatchedRoot: run.projectMatchedRoot,
+          checkout: runCheckout,
+        };
+      }
+      const commandWriterRefusal = writerRefusal(
+        workerWriteMode,
+        target?.checkout ?? runCheckout,
+      );
       if (commandWriterRefusal !== null) return commandWriterRefusal;
       if (isWorkerAttemptAdapter(port)) {
         const commandKey = operationKey(command);
@@ -2256,7 +2573,7 @@ export class V2Host {
           launchId,
           executor,
           target: frozenGrant.target,
-          projectRoot: run.projectRoot,
+          projectRoot: target?.projectRoot ?? run.projectRoot,
           workerWriteMode,
         });
         try {
@@ -2301,6 +2618,13 @@ export class V2Host {
         exclusiveCheckout: access.exclusiveCheckout,
         attemptCapable,
         routingDigest,
+        ...(target === undefined
+          ? {}
+          : {
+              projectRoot: target.projectRoot,
+              projectMatchedRoot: target.projectMatchedRoot,
+              checkout: copyCheckoutIdentity(target.checkout),
+            }),
       });
     }
     return { ok: true, authorizations: draftAuthorizations };
@@ -2521,40 +2845,26 @@ export class V2Host {
         "policy_denied",
       );
     }
-    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
-    if (run.checkout !== undefined) {
-      try {
-        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
-      } catch {
-        return fatal(silentFailure("invalid_run_state", "the stored run checkout identity is invalid"));
-      }
-      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
-        return fatal(
-          silentFailure(
-            "invalid_run_state",
-            "the stored run checkout identity does not match the project root",
-          ),
-        );
-      }
+    const callCwd = normalizeAgentCommandArgs(entry.args).cwd;
+    const callTargetResolution = this.#resolveCallTarget({
+      cwd: callCwd,
+      frozenProjectRoot: entry.projectRoot,
+      frozenCheckout: entry.checkout,
+      run,
+      runProjectRoot: project.projectRoot,
+      runProjectMatchedRoot: project.matchedRoot,
+      snapshot,
+      currentPolicy,
+      requireFrozenEntry: callCwd !== undefined,
+    });
+    if (!callTargetResolution.ok) {
+      return callTargetResolution.kind === "fatal"
+        ? fatal(callTargetResolution.failure)
+        : suspend(callTargetResolution.suspension.reason, callTargetResolution.suspension.code as V2ErrorCode);
     }
-    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
-    if (!resolvedCheckout.ok) {
-      return suspend(
-        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
-        "project_not_allowed",
-      );
-    }
-    if (
-      frozenRunCheckout !== undefined &&
-      !sameCheckoutIdentity(frozenRunCheckout, resolvedCheckout.identity)
-    ) {
-      return suspend(
-        "project_not_allowed: the checkout identity changed before launch",
-        "project_not_allowed",
-      );
-    }
+    const callTarget = callTargetResolution.target;
     if (workerWriteMode !== "read-only") {
-      if (resolvedCheckout.identity.kind !== "git-worktree") {
+      if (callTarget.checkout.kind !== "git-worktree") {
         return suspend(
           "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
           "write_mode_unsupported",
@@ -2583,9 +2893,9 @@ export class V2Host {
       schema: descriptor,
       argDigest: entry.argDigest,
       schemaDigest: entry.schemaDigest,
-      projectRoot: project.projectRoot,
-      projectMatchedRoot: project.matchedRoot,
-      checkout: copyCheckoutIdentity(resolvedCheckout.identity),
+      projectRoot: callTarget.projectRoot,
+      projectMatchedRoot: callTarget.projectMatchedRoot,
+      checkout: copyCheckoutIdentity(callTarget.checkout),
       workerWriteMode,
       exclusiveCheckout: entry.exclusiveCheckout === true || access.exclusiveCheckout,
       limits: effectiveLimits,
@@ -2621,7 +2931,6 @@ export class V2Host {
       identity,
       port,
       effectiveLimits,
-      frozenRunCheckout,
     );
     if (queued.kind === "aborted") return { kind: "aborted" };
     if (queued.kind === "fatal") return fatal(queued.failure);
@@ -2844,37 +3153,39 @@ export class V2Host {
         "policy_denied",
       );
     }
-    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
-    if (run.checkout !== undefined) {
-      try {
-        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
-      } catch {
-        return fatal("invalid_run_state", "the stored run checkout identity is invalid");
-      }
-      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
-        return fatal(
-          "invalid_run_state",
-          "the stored run checkout identity does not match the project root",
-        );
-      }
-    }
     let capturedCheckout: CheckoutIdentitySnapshot | undefined;
     try {
       capturedCheckout = requestCheckoutIdentity(identity);
     } catch {
       return fatal("invalid_run_state", "the command attempt checkout identity is invalid");
     }
-    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
-    if (!resolvedCheckout.ok) {
+    const callCwd = normalizeExecCommandArgs(entry.args).cwd;
+    const targetResolution = this.#resolveCallTarget({
+      cwd: callCwd,
+      frozenProjectRoot: entry.projectRoot,
+      frozenCheckout: entry.checkout,
+      run,
+      runProjectRoot: project.projectRoot,
+      runProjectMatchedRoot: project.matchedRoot,
+      snapshot,
+      currentPolicy,
+      requireFrozenEntry: callCwd !== undefined,
+    });
+    if (!targetResolution.ok) {
+      return targetResolution.kind === "fatal"
+        ? fatal(targetResolution.failure.code, targetResolution.failure.message)
+        : suspend(targetResolution.suspension.reason, targetResolution.suspension.code);
+    }
+    const callTarget = targetResolution.target;
+    if (identity.projectRoot !== callTarget.projectRoot) {
       return suspend(
-        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
+        "project_not_allowed: the call project root changed before launch",
         "project_not_allowed",
       );
     }
-    const expectedCheckout = frozenRunCheckout ?? capturedCheckout;
     if (
-      expectedCheckout !== undefined &&
-      !sameCheckoutIdentity(expectedCheckout, resolvedCheckout.identity)
+      capturedCheckout !== undefined &&
+      !sameCheckoutIdentity(capturedCheckout, callTarget.checkout)
     ) {
       return suspend(
         "project_not_allowed: the checkout identity changed before launch",
@@ -2882,7 +3193,7 @@ export class V2Host {
       );
     }
     if (command.workerWriteMode !== "read-only") {
-      if (resolvedCheckout.identity.kind !== "git-worktree") {
+      if (callTarget.checkout.kind !== "git-worktree") {
         return suspend(
           "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
           "write_mode_unsupported",
@@ -2897,9 +3208,9 @@ export class V2Host {
     }
     const updated = {
       ...identity,
-      projectRoot: project.projectRoot,
-      projectMatchedRoot: project.matchedRoot,
-      checkout: copyCheckoutIdentity(resolvedCheckout.identity),
+      projectRoot: callTarget.projectRoot,
+      projectMatchedRoot: callTarget.projectMatchedRoot,
+      checkout: copyCheckoutIdentity(callTarget.checkout),
       workerWriteMode: command.workerWriteMode,
       exclusiveCheckout: identity.exclusiveCheckout === true || command.exclusiveCheckout,
       limits: command.limits,
@@ -3142,40 +3453,28 @@ export class V2Host {
         "policy_denied",
       );
     }
-    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
-    if (run.checkout !== undefined) {
-      try {
-        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
-      } catch {
-        return fatal(silentFailure("invalid_run_state", "the stored run checkout identity is invalid"));
-      }
-      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
-        return fatal(
-          silentFailure(
-            "invalid_run_state",
-            "the stored run checkout identity does not match the project root",
-          ),
-        );
-      }
+    const callTargetResolution = this.#resolveCallTarget({
+      cwd: commandArgs.cwd,
+      frozenProjectRoot: entry.projectRoot,
+      frozenCheckout: entry.checkout,
+      run,
+      runProjectRoot: project.projectRoot,
+      runProjectMatchedRoot: project.matchedRoot,
+      snapshot,
+      currentPolicy,
+      requireFrozenEntry: commandArgs.cwd !== undefined,
+    });
+    if (!callTargetResolution.ok) {
+      return callTargetResolution.kind === "fatal"
+        ? fatal(callTargetResolution.failure)
+        : suspend(
+            callTargetResolution.suspension.reason,
+            callTargetResolution.suspension.code as V2ErrorCode,
+          );
     }
-    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
-    if (!resolvedCheckout.ok) {
-      return suspend(
-        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
-        "project_not_allowed",
-      );
-    }
-    if (
-      frozenRunCheckout !== undefined &&
-      !sameCheckoutIdentity(frozenRunCheckout, resolvedCheckout.identity)
-    ) {
-      return suspend(
-        "project_not_allowed: the checkout identity changed before launch",
-        "project_not_allowed",
-      );
-    }
+    const callTarget = callTargetResolution.target;
     if (command.workerWriteMode !== "read-only") {
-      if (resolvedCheckout.identity.kind !== "git-worktree") {
+      if (callTarget.checkout.kind !== "git-worktree") {
         return suspend(
           "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
           "write_mode_unsupported",
@@ -3207,9 +3506,9 @@ export class V2Host {
         schema: EXEC_RESULT_SCHEMA,
         argDigest: entry.argDigest,
         schemaDigest: schemaDigest(EXEC_RESULT_SCHEMA),
-        projectRoot: project.projectRoot,
-        projectMatchedRoot: project.matchedRoot,
-        checkout: copyCheckoutIdentity(resolvedCheckout.identity),
+        projectRoot: callTarget.projectRoot,
+        projectMatchedRoot: callTarget.projectMatchedRoot,
+        checkout: copyCheckoutIdentity(callTarget.checkout),
         workerWriteMode: command.workerWriteMode,
         exclusiveCheckout: entry.exclusiveCheckout === true || command.exclusiveCheckout,
         limits: command.limits,
@@ -3360,7 +3659,11 @@ export class V2Host {
     port: WorkerAdapterPort,
     expectedMode: WorkerWriteMode,
   ):
-    | { readonly ok: true; readonly effectiveLimits: V2PolicyLimits }
+    | {
+        readonly ok: true;
+        readonly effectiveLimits: V2PolicyLimits;
+        readonly target: ResolvedCallTarget;
+      }
     | { readonly ok: false; readonly kind: "fatal"; readonly failure: Failure }
     | { readonly ok: false; readonly kind: "suspend"; readonly suspension: { readonly reason: string; readonly code: string } } {
     const failure = (code: V2ErrorCode, message: string): { readonly ok: false; readonly kind: "fatal"; readonly failure: Failure } => ({
@@ -3404,9 +3707,10 @@ export class V2Host {
       return failure("invalid_run_state", "operation intent does not match the frozen role grant");
     }
     let currentPolicy: V2PolicyValue;
+    let runProject: { readonly projectRoot: string; readonly matchedRoot: string };
     try {
       currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
-      authorizeFrozenProject(currentPolicy, run.projectRoot);
+      runProject = authorizeFrozenProject(currentPolicy, run.projectRoot);
     } catch (error) {
       if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
       return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
@@ -3462,7 +3766,24 @@ export class V2Host {
     if (access.workerWriteMode !== expectedMode) {
       return suspend("policy_denied: the frozen operation write mode is no longer authorized", "policy_denied");
     }
-    return { ok: true, effectiveLimits };
+    const callCwd = callCwdOfArgs("agent", entry.args);
+    const resolution = this.#resolveCallTarget({
+      cwd: callCwd,
+      frozenProjectRoot: entry.projectRoot,
+      frozenCheckout: entry.checkout,
+      run,
+      runProjectRoot: runProject.projectRoot,
+      runProjectMatchedRoot: runProject.matchedRoot,
+      snapshot,
+      currentPolicy,
+      requireFrozenEntry: callCwd !== undefined,
+    });
+    if (!resolution.ok) {
+      return resolution.kind === "fatal"
+        ? failure(resolution.failure.code, resolution.failure.message)
+        : suspend(resolution.suspension.reason, resolution.suspension.code);
+    }
+    return { ok: true, effectiveLimits, target: resolution.target };
   }
 
   async #commitAdmittedOperationCheckout(
@@ -3514,6 +3835,7 @@ export class V2Host {
         return;
       }
       const draftEntry = historyDraft.entries.find((candidate) => candidate.key === params.entry.key);
+      const launchCheckout = requestCheckoutIdentity(launchRequest);
       if (
         draftEntry === undefined ||
         (draftEntry.kind !== "agent" && draftEntry.kind !== "exec") ||
@@ -3524,7 +3846,13 @@ export class V2Host {
         draftEntry.executor !== launchRequest.executor ||
         draftEntry.target !== launchRequest.target ||
         (draftEntry.workerWriteMode !== undefined &&
-          draftEntry.workerWriteMode !== launchRequest.workerWriteMode)
+          draftEntry.workerWriteMode !== launchRequest.workerWriteMode) ||
+        launchCheckout === undefined ||
+        !sameCheckoutIdentity(launchCheckout, checkoutIdentity) ||
+        (draftEntry.projectRoot !== undefined &&
+          draftEntry.projectRoot !== launchRequest.projectRoot) ||
+        (draftEntry.checkout !== undefined &&
+          !sameCheckoutIdentity(draftEntry.checkout, checkoutIdentity))
       ) {
         outcome = {
           kind: "fatal",
@@ -3663,7 +3991,6 @@ export class V2Host {
     identity: WorkerAttemptIdentity | null,
     port: WorkerAdapterPort,
     initialLimits: V2PolicyLimits,
-    frozenRunCheckout: CheckoutIdentitySnapshot | undefined,
   ): Promise<
     | { readonly kind: "ok"; readonly limits: V2PolicyLimits }
     | { readonly kind: "aborted" }
@@ -3700,26 +4027,17 @@ export class V2Host {
           return { kind: "suspend", suspension: auth.suspension };
         }
         limits = auth.effectiveLimits;
-        const resolved = this.#checkoutForProject(params.run.projectRoot);
-        if (!resolved.ok) {
+        const target = auth.target;
+        if (launchRequest.projectRoot !== target.projectRoot) {
           return {
             kind: "suspend",
             suspension: {
-              reason: `project_not_allowed: the project checkout identity could not be verified (${resolved.code})`,
+              reason: "project_not_allowed: the call project root changed before launch",
               code: "project_not_allowed",
             },
           };
         }
-        if (frozenRunCheckout !== undefined && !sameCheckoutIdentity(frozenRunCheckout, resolved.identity)) {
-          return {
-            kind: "suspend",
-            suspension: {
-              reason: "project_not_allowed: the checkout identity changed before launch",
-              code: "project_not_allowed",
-            },
-          };
-        }
-        if (!sameCheckoutIdentity(checkoutIdentity, resolved.identity)) {
+        if (!sameCheckoutIdentity(checkoutIdentity, target.checkout)) {
           return {
             kind: "suspend",
             suspension: {
@@ -3729,7 +4047,7 @@ export class V2Host {
           };
         }
         if (launchRequest.workerWriteMode !== "read-only") {
-          if (resolved.identity.kind !== "git-worktree") {
+          if (target.checkout.kind !== "git-worktree") {
             return {
               kind: "suspend",
               suspension: {
@@ -3750,10 +4068,12 @@ export class V2Host {
             };
           }
         }
-        checkoutIdentity = resolved.identity;
+        checkoutIdentity = target.checkout;
         launchRequest = {
           ...launchRequest,
-          checkout: copyCheckoutIdentity(resolved.identity),
+          projectRoot: target.projectRoot,
+          projectMatchedRoot: target.projectMatchedRoot,
+          checkout: copyCheckoutIdentity(target.checkout),
           limits,
         };
       }
@@ -3847,20 +4167,6 @@ export class V2Host {
       if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
       return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
     }
-    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
-    if (run.checkout !== undefined) {
-      try {
-        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
-      } catch {
-        return fatal("invalid_run_state", "the stored run checkout identity is invalid");
-      }
-      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
-        return fatal(
-          "invalid_run_state",
-          "the stored run checkout identity does not match the project root",
-        );
-      }
-    }
     let capturedCheckout: CheckoutIdentitySnapshot | undefined;
     try {
       capturedCheckout = requestCheckoutIdentity(identity);
@@ -3917,17 +4223,33 @@ export class V2Host {
         "policy_denied",
       );
     }
-    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
-    if (!resolvedCheckout.ok) {
+    const callCwd = callCwdOfArgs("agent", identity.args);
+    const targetResolution = this.#resolveCallTarget({
+      cwd: callCwd,
+      frozenProjectRoot: entry.projectRoot,
+      frozenCheckout: entry.checkout,
+      run,
+      runProjectRoot: project.projectRoot,
+      runProjectMatchedRoot: project.matchedRoot,
+      snapshot,
+      currentPolicy,
+      requireFrozenEntry: callCwd !== undefined,
+    });
+    if (!targetResolution.ok) {
+      return targetResolution.kind === "fatal"
+        ? fatal(targetResolution.failure.code, targetResolution.failure.message)
+        : suspend(targetResolution.suspension.reason, targetResolution.suspension.code);
+    }
+    const callTarget = targetResolution.target;
+    if (identity.projectRoot !== callTarget.projectRoot) {
       return suspend(
-        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
+        "project_not_allowed: the call project root changed before launch",
         "project_not_allowed",
       );
     }
-    const expectedCheckout = frozenRunCheckout ?? capturedCheckout;
     if (
-      expectedCheckout !== undefined &&
-      !sameCheckoutIdentity(expectedCheckout, resolvedCheckout.identity)
+      capturedCheckout !== undefined &&
+      !sameCheckoutIdentity(capturedCheckout, callTarget.checkout)
     ) {
       return suspend(
         "project_not_allowed: the checkout identity changed before launch",
@@ -3935,7 +4257,7 @@ export class V2Host {
       );
     }
     if (workerWriteMode !== "read-only") {
-      if (resolvedCheckout.identity.kind !== "git-worktree") {
+      if (callTarget.checkout.kind !== "git-worktree") {
         return suspend(
           "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
           "write_mode_unsupported",
@@ -3968,9 +4290,9 @@ export class V2Host {
     }
     const updated = {
       ...identity,
-      projectRoot: project.projectRoot,
-      projectMatchedRoot: project.matchedRoot,
-      checkout: copyCheckoutIdentity(resolvedCheckout.identity),
+      projectRoot: callTarget.projectRoot,
+      projectMatchedRoot: callTarget.projectMatchedRoot,
+      checkout: copyCheckoutIdentity(callTarget.checkout),
       workerWriteMode,
       exclusiveCheckout: identity.exclusiveCheckout === true || access.exclusiveCheckout,
       limits: effectiveLimits,
@@ -4949,7 +5271,6 @@ export class V2Host {
       if (runSnapshot === undefined || runSnapshot.runId === "") {
         throw new ArgosV2Error("run_unknown", "no run has that id", { runId: checkedRunId });
       }
-      const run = runSnapshot as RunDocumentValue;
       const historySnapshot = await this.#harness.snapshot(
         HistoryDocumentFamily,
         checkedRunId,
@@ -4962,7 +5283,16 @@ export class V2Host {
           { runId: checkedRunId },
         );
       }
-      const resolved = this.#checkoutForProject(run.projectRoot);
+      const validatedSnapshot = validateHistoryDocument(
+        JSON.parse(JSON.stringify(historySnapshot)) as unknown,
+        checkedRunId,
+      );
+      const attemptSnapshot = findWorkerAttempt(validatedSnapshot, checkedAttemptId);
+      const resolvedProjectRoot = attemptSnapshot?.projectRoot;
+      const resolved =
+        resolvedProjectRoot === undefined
+          ? undefined
+          : this.#checkoutForProject(resolvedProjectRoot);
       await this.#harness.commit(async (tx: Tx) => {
         const runDraft = (await tx.doc(
           RunDocumentFamily,
@@ -4981,7 +5311,12 @@ export class V2Host {
         const conflict = (message: string): never => {
           throw new ArgosV2Error("request_conflict", message, { runId: checkedRunId });
         };
-        if (!resolved.ok) {
+        const attempt = findWorkerAttempt(historyDraft, checkedAttemptId);
+        if (attempt === undefined) {
+          conflict("no matching held checkout owner exists for that run and attempt");
+        }
+        const heldAttempt = attempt as import("./documents.js").V2WorkerAttemptState;
+        if (resolved === undefined || !resolved.ok) {
           conflict("the current checkout identity could not be verified");
         }
         const resolvedIdentity = copyCheckoutIdentity(
@@ -4991,14 +5326,12 @@ export class V2Host {
           conflict("the run has no verified checkout identity to acknowledge");
         }
         const runCheckout = requireCheckoutIdentity(runDraft.checkout, "run checkout identity");
-        if (!sameCheckoutIdentity(runCheckout, resolvedIdentity)) {
-          conflict("the current checkout identity no longer matches the run");
+        if (!checkoutMatchesProjectRoot(runCheckout, runDraft.projectRoot)) {
+          conflict("the run checkout identity is inconsistent");
         }
-        const attempt = findWorkerAttempt(historyDraft, checkedAttemptId);
-        if (attempt === undefined) {
-          conflict("no matching held checkout owner exists for that run and attempt");
+        if (heldAttempt.projectRoot !== resolvedProjectRoot) {
+          conflict("the held checkout project no longer matches");
         }
-        const heldAttempt = attempt as import("./documents.js").V2WorkerAttemptState;
         if (heldAttempt.checkout === undefined) {
           conflict("the held attempt has no verified checkout identity to acknowledge");
         }

@@ -320,6 +320,42 @@ export function validateHistoryEntry(
     }
     workerReserved = workerReservedRaw;
   }
+  const isWorkerEntry = kind === "agent" || kind === "exec";
+  const projectRootRaw = entry["projectRoot"];
+  const projectMatchedRootRaw = entry["projectMatchedRoot"];
+  const checkoutRaw = entry["checkout"];
+  const hasProjectFields =
+    projectRootRaw !== undefined ||
+    projectMatchedRootRaw !== undefined ||
+    checkoutRaw !== undefined;
+  let entryProjectRoot: string | undefined;
+  let entryProjectMatchedRoot: string | undefined;
+  let entryCheckout: CheckoutIdentitySnapshot | undefined;
+  if (hasProjectFields) {
+    if (!isWorkerEntry) {
+      invalid(`entries[${String(index)}] non-worker entry must not carry a project or checkout`);
+    }
+    if (projectRootRaw === undefined || projectMatchedRootRaw === undefined || checkoutRaw === undefined) {
+      invalid(`entries[${String(index)}] project and checkout fields must appear together`);
+    }
+    entryProjectRoot = requireString(projectRootRaw, `entries[${String(index)}].projectRoot`, 1_024);
+    if (!entryProjectRoot.startsWith("/")) invalid(`entries[${String(index)}].projectRoot is invalid`);
+    entryProjectMatchedRoot = requireString(
+      projectMatchedRootRaw,
+      `entries[${String(index)}].projectMatchedRoot`,
+      1_024,
+    );
+    if (!entryProjectMatchedRoot.startsWith("/")) {
+      invalid(`entries[${String(index)}].projectMatchedRoot is invalid`);
+    }
+    const checkoutIssue = checkoutIdentityError(checkoutRaw, `entries[${String(index)}].checkout`);
+    if (checkoutIssue !== null) invalid(checkoutIssue);
+    const identity = copyCheckoutIdentity(checkoutRaw as CheckoutIdentitySnapshot);
+    if (!checkoutMatchesProjectRoot(identity, entryProjectRoot)) {
+      invalid(`entries[${String(index)}].checkout does not match its project root`);
+    }
+    entryCheckout = identity;
+  }
   const branchCountRaw = entry["branchCount"] ?? null;
   const concurrencyRaw = entry["concurrency"] ?? null;
   if (branchCountRaw !== null) requireNumber(branchCountRaw, `entries[${String(index)}].branchCount`, 0);
@@ -493,6 +529,9 @@ export function validateHistoryEntry(
     executor,
     target,
     ...(workerWriteMode === undefined ? {} : { workerWriteMode }),
+    ...(entryProjectRoot === undefined ? {} : { projectRoot: entryProjectRoot }),
+    ...(entryProjectMatchedRoot === undefined ? {} : { projectMatchedRoot: entryProjectMatchedRoot }),
+    ...(entryCheckout === undefined ? {} : { checkout: entryCheckout }),
     exclusiveCheckout: exclusiveCheckoutRaw,
     reservationReleased: reservationReleasedRaw,
     ...(workerReserved === undefined ? {} : { workerReserved }),

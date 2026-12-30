@@ -37,7 +37,9 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
   CLI and helper never open SQLite; `argos validate` is offline and never touches a home.
 - **operator-approved commands (`ctx.exec`):** the optional policy `commands` map freezes each
   command's `argv` (direct spawn, no shell), `timeoutMs`, `write` mode and `allowArgs` (default
-  false); the workflow names a policy command and may append bounded args only when allowed,
+  false); `ctx.exec` accepts the same optional per-call `cwd` as `ctx.agent` (resolved real path
+  checked against frozen/current `allowedProjectRoots` before launch, `policy_denied` when
+  outside or escaping); the workflow names a policy command and may append bounded args only when allowed,
   otherwise `policy_denied` before launch. Nonzero exits are settled results with bounded
   `outputTail`/`outputTruncated`; timeout/failed start are typed failures with no implicit retry.
   Commands replay stored results, count against operation/attempt/worker/home limits, work in
@@ -58,8 +60,16 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
   applies to all authorized roles/roots in the home, so shared-checkout pilots need a dedicated
   narrow home with trusted templates and no second home on that checkout. Treat tests, generators
   and formatters that write as writers.
-- **Checkout coordination:** writers require a verified canonical Git worktree key and an exact
-  admitted exclusive lease/generation/owner match before launch; readers alias to the same key.
+- **Per-call `cwd`:** `ctx.agent`/`ctx.exec` accept an optional bounded absolute `cwd` included in
+  canonical replay arguments (legacy histories without `cwd` replay unchanged). Omitted uses the
+  run project root; explicit `cwd` is resolved with `realpath` and checked against both frozen and
+  current `allowedProjectRoots` before dispatch and each launch (`policy_denied` outside/escaping,
+  no path echo). The frozen call project/checkout keys the queue, leases, attempt labels/adoption,
+  cleanup and inspection holds/acknowledgement, so writers in distinct worktrees overlap while
+  aliases/subdirectories of one worktree serialize; `isolated-worktree` stays refused.
+- **Checkout coordination:** writers require a verified canonical Git worktree key (of the call's
+  resolved `cwd`) and an exact admitted exclusive lease/generation/owner match before launch;
+  readers alias to the same key.
   Durable monotonic-ticket queues admit reader batches before the oldest queued writer, consume no
   slot/attempt while waiting, and keep ownership through verified stop/cleanup and restart. A
   possible writer launch stopped without a valid outcome holds the checkout for inspection with no

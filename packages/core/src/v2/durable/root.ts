@@ -223,6 +223,8 @@ export interface V2EvaluateRequest {
   /** Effective parallel limits frozen/tightened for this evaluation. */
   readonly maxFanout?: number;
   readonly maxConcurrentWorkersPerRun?: number;
+  /** Whether the frozen artifact admits per-call agent options `cwd` (post-#52). */
+  readonly agentOptionsCwd?: boolean;
   /** Cancellation signal; the isolated helper process group is killed when aborted. */
   readonly signal?: AbortSignal;
 }
@@ -273,6 +275,11 @@ export interface V2DispatchAuthorizationEntry {
   readonly attemptCapable?: boolean;
   /** Frozen adapter routing digest when the adapter reports one. */
   readonly routingDigest?: string | null;
+  /** Frozen resolved per-call project root for a worker operation. */
+  readonly projectRoot?: string;
+  readonly projectMatchedRoot?: string;
+  /** Frozen per-call checkout identity snapshot for a worker operation. */
+  readonly checkout?: CheckoutIdentitySnapshot;
 }
 
 export type V2DispatchCheckResult =
@@ -1344,6 +1351,10 @@ function newOperationEntry(
     );
   }
   const key = operationKey(command);
+  const explicitCwd = Object.prototype.hasOwnProperty.call(
+    command.args as unknown as Record<string, unknown>,
+    "cwd",
+  );
   return {
     key,
     invocationId,
@@ -1357,6 +1368,15 @@ function newOperationEntry(
     executor: authorization.executor,
     target: authorization.target,
     workerWriteMode: authorization.workerWriteMode,
+    ...(!explicitCwd || authorization.projectRoot === undefined
+      ? {}
+      : { projectRoot: authorization.projectRoot }),
+    ...(!explicitCwd || authorization.projectMatchedRoot === undefined
+      ? {}
+      : { projectMatchedRoot: authorization.projectMatchedRoot }),
+    ...(!explicitCwd || authorization.checkout === undefined
+      ? {}
+      : { checkout: copyCheckoutIdentity(authorization.checkout) }),
     exclusiveCheckout: authorization.exclusiveCheckout === true,
     reservationReleased: false,
     workerReserved: false,
@@ -1624,6 +1644,7 @@ export function createWorkflowRootTaskDefinition(
           wallMs: Math.max(1, Math.min(limits.evalWallMs, Math.floor(remainingEvalMs))),
           maxFanout: limits.maxFanout,
           maxConcurrentWorkersPerRun: limits.maxConcurrentWorkersPerRun,
+          agentOptionsCwd: artifact.features?.agentOptionsCwd === 1,
           signal: runtime.signal,
         };
         let evalResult: V2EvaluateResult;
@@ -2020,13 +2041,16 @@ export function createWorkflowRootTaskDefinition(
               admitted.push({ command, authorization });
               continue;
             }
-            const maxActive = Math.max(
-              1,
-              Math.min(
-                commandLimits.maxConcurrentWorkersPerRun,
-                authorization.maxConcurrentWorkers ?? commandLimits.maxConcurrentWorkersPerRun,
-              ),
-            );
+            const maxActive =
+              authorization.exclusiveCheckout === true
+                ? Math.max(1, commandLimits.maxConcurrentWorkersPerRun)
+                : Math.max(
+                    1,
+                    Math.min(
+                      commandLimits.maxConcurrentWorkersPerRun,
+                      authorization.maxConcurrentWorkers ?? commandLimits.maxConcurrentWorkersPerRun,
+                    ),
+                  );
             if (reservations.operations + 1 > commandLimits.maxOperations) {
               return await failTerminalDispatch(
                 {
@@ -2262,8 +2286,6 @@ export function createWorkflowRootTaskDefinition(
             drafts.run.checkout === undefined
               ? undefined
               : requireCheckoutIdentity(drafts.run.checkout, "run checkout identity");
-          const checkoutKey = runCheckout?.key ?? drafts.run.projectRoot;
-          const checkoutRootId = runCheckout?.rootId;
           const queuedAgents: Array<{
             readonly command: Extract<CommandEnvelope, { readonly kind: "agent" | "exec" }>;
             readonly authorization: V2DispatchAuthorizationEntry;
@@ -2289,6 +2311,9 @@ export function createWorkflowRootTaskDefinition(
               );
             }
             const launchId = entry.launchIds[entry.launchIds.length - 1] as string;
+            const authCheckout = auth.checkout ?? runCheckout;
+            const checkoutKey = authCheckout?.key ?? drafts.run.projectRoot;
+            const checkoutRootId = authCheckout?.rootId;
             await enqueueCheckoutRequest(tx, {
               runId,
               operationKey: entry.key,
@@ -2317,10 +2342,15 @@ export function createWorkflowRootTaskDefinition(
             !Array.isArray(submitted) &&
             (submitted as Record<string, unknown>)["requireCostCap"] === true;
           for (const item of queuedAgents) {
-            if (item.authorization.attemptCapable === true && runCheckout === undefined) continue;
             const entry = item.entry;
             const auth = item.authorization;
+            const authCheckout = auth.checkout ?? runCheckout;
+            if (auth.attemptCapable === true && authCheckout === undefined) continue;
             if (!isAgentWriteMode(auth.workerWriteMode)) continue;
+            const authProjectRoot = auth.projectRoot ?? drafts.run.projectRoot;
+            const authProjectMatchedRoot = auth.projectMatchedRoot ?? drafts.run.projectMatchedRoot;
+            const checkoutKey = authCheckout?.key ?? drafts.run.projectRoot;
+            const checkoutRootId = authCheckout?.rootId;
             const launchId = entry.launchIds[entry.launchIds.length - 1] as string;
             const labels = deriveWorkerLabels({
               runId,
@@ -2329,12 +2359,12 @@ export function createWorkflowRootTaskDefinition(
               launchId,
               executor: auth.executor as WorkerAttemptIdentity["executor"],
               target: auth.target,
-              projectRoot: drafts.run.projectRoot,
+              projectRoot: authProjectRoot,
               workerWriteMode: auth.workerWriteMode,
             });
             const name = deriveWorkerName(launchId);
             let attemptRequest: (WorkerAttemptIdentity & { readonly checkout: CheckoutIdentitySnapshot }) | null = null;
-            if (auth.attemptCapable === true && runCheckout !== undefined) {
+            if (auth.attemptCapable === true && authCheckout !== undefined) {
               let schema: SchemaDescriptor;
               if (entry.kind === "exec") {
                 schema = EXEC_RESULT_SCHEMA;
@@ -2364,9 +2394,9 @@ export function createWorkflowRootTaskDefinition(
                 schema,
                 argDigest: entry.argDigest,
                 schemaDigest: entry.kind === "exec" ? schemaDigest(EXEC_RESULT_SCHEMA) : (entry.schemaDigest ?? ""),
-                projectRoot: drafts.run.projectRoot,
-                projectMatchedRoot: drafts.run.projectMatchedRoot,
-                checkout: copyCheckoutIdentity(runCheckout),
+                projectRoot: authProjectRoot,
+                projectMatchedRoot: authProjectMatchedRoot,
+                checkout: copyCheckoutIdentity(authCheckout),
                 workerWriteMode: auth.workerWriteMode,
                 exclusiveCheckout: auth.exclusiveCheckout === true,
                 limits: auth.limits,
@@ -3141,20 +3171,21 @@ export function createWorkflowRootTaskDefinition(
               });
               modifiedEntry.childTaskId = String(newChildId);
               const retryCheckout =
-                drafts.run.checkout === undefined
+                entry.checkout ??
+                (drafts.run.checkout === undefined
                   ? undefined
-                  : requireCheckoutIdentity(drafts.run.checkout, "run checkout identity");
+                  : requireCheckoutIdentity(drafts.run.checkout, "run checkout identity"));
               await enqueueCheckoutRequest(tx, {
                 runId,
                 operationKey: entry.key,
                 branchPath: entry.branchPath,
                 ordinal: entry.ordinal,
                 attempt: newAttempt,
-                checkoutKey: retryCheckout?.key ?? drafts.run.projectRoot,
+                checkoutKey: retryCheckout?.key ?? entry.projectRoot ?? drafts.run.projectRoot,
                 ...(retryCheckout === undefined ? {} : { checkoutRootId: retryCheckout.rootId }),
                 mode: retryMode,
                 exclusive: retryExclusive,
-                maxActive: retryExclusive ? 1 : limits.maxConcurrentWorkersPerRun,
+                maxActive: limits.maxConcurrentWorkersPerRun,
                 chargeWorker: false,
                 chargeAttempt: true,
                 createdAt: commitNow,
@@ -4106,6 +4137,9 @@ export function createIsolatedWorkflowEvaluator(options: {
       maxFanout: request.maxFanout ?? V2_LIMITS.maxFanout,
       maxConcurrentWorkersPerRun:
         request.maxConcurrentWorkersPerRun ?? V2_LIMITS.maxConcurrentWorkersPerRun,
+      ...(request.agentOptionsCwd === undefined
+        ? {}
+        : { agentOptionsCwd: request.agentOptionsCwd }),
       history: request.history.map((entry) => ({
         key: entry.key,
         branchPath: entry.branchPath,

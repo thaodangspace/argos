@@ -31,6 +31,8 @@ export interface AgentOptions<O> {
   readonly prompt: string;
   readonly output: Schema<O>;
   readonly write?: AgentWriteMode;
+  /** Optional absolute working directory resolved and authorized against allowedProjectRoots. */
+  readonly cwd?: string;
 }
 
 export interface ParallelOptions {
@@ -41,6 +43,8 @@ export interface ParallelOptions {
 export interface ExecOptions {
   readonly command: string;
   readonly args?: readonly string[];
+  /** Optional absolute working directory resolved and authorized against allowedProjectRoots. */
+  readonly cwd?: string;
 }
 
 /** Result of one completed command; a nonzero exit code is an ordinary result. */

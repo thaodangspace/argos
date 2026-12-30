@@ -70,6 +70,20 @@ export const GATE_CHOICE_LIMIT = 64;
 export const GATE_CHOICES_LIMIT = 16;
 export const VERSION_LABEL_LIMIT = 64;
 
+/** Per-call `cwd` bound (absolute NUL-free path, measured in UTF-16 code units). */
+export const CALL_CWD_LIMIT = 1_024;
+
+/** Whether a value is a bounded absolute NUL-free path usable as an operation `cwd`. */
+export function isBoundedCwdPath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= CALL_CWD_LIMIT &&
+    value.startsWith("/") &&
+    !value.includes("\0")
+  );
+}
+
 /** Operator-approved local command (`ctx.exec`) bounds. */
 export const EXEC_COMMAND_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/u;
 export const EXEC_ARGS_LIMIT = 64;
@@ -80,6 +94,16 @@ export const EXEC_TIMEOUT_MAX_MS = V2_LIMITS.runDeadlineMs;
 export const EXEC_TIMEOUT_MIN_MS = 1;
 
 const noNul = (value: string): boolean => !value.includes("\0");
+
+/** Strict schema for an optional per-call `cwd`; bounds count UTF-16 code units. */
+export const CwdPathSchema = z.string().refine(
+  (value) =>
+    value.length > 0 &&
+    value.length <= CALL_CWD_LIMIT &&
+    value.startsWith("/") &&
+    noNul(value),
+  { message: "cwd must be a bounded absolute NUL-free path" },
+);
 
 const ProtocolMajorSchema = z.literal(V2_PROTOCOL_MAJOR);
 const ContractVersionSchema = z.literal(V2_CONTRACT_VERSION);
@@ -383,13 +407,18 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
     invalidAgentArgs("agent arguments must not use symbol keys");
   }
   const keys = Object.getOwnPropertyNames(value).sort();
-  const hasWrite = keys.length === 3 && keys[2] === "write";
   if (
-    !(keys.length === 2 || hasWrite) ||
-    keys[0] !== "prompt" ||
-    keys[1] !== "role"
+    keys.length < 2 ||
+    keys.length > 4 ||
+    !keys.includes("prompt") ||
+    !keys.includes("role")
   ) {
-    invalidAgentArgs("agent arguments must contain only role, prompt and optional write");
+    invalidAgentArgs("agent arguments must contain only role, prompt and optional write and cwd");
+  }
+  for (const key of keys) {
+    if (key !== "role" && key !== "prompt" && key !== "write" && key !== "cwd") {
+      invalidAgentArgs("agent arguments must contain only role, prompt and optional write and cwd");
+    }
   }
   const prompt = ownAgentArgument(value, "prompt");
   const role = ownAgentArgument(value, "role");
@@ -397,12 +426,25 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
     invalidAgentArgs("agent role must match ^[a-z][a-z0-9_-]{0,63}$");
   }
   if (typeof prompt !== "string") invalidAgentArgs("agent prompt must be a string");
-  if (!hasWrite) return { role, prompt };
-  const write = ownAgentArgument(value, "write");
-  if (!isAgentWriteMode(write)) {
-    invalidAgentArgs("agent write mode must be read-only, shared-checkout or isolated-worktree");
+  const hasWrite = keys.includes("write");
+  const hasCwd = keys.includes("cwd");
+  if (!hasWrite && !hasCwd) return { role, prompt };
+  const args: { role: string; prompt: string; write?: AgentWriteIntent; cwd?: string } = { role, prompt };
+  if (hasWrite) {
+    const write = ownAgentArgument(value, "write");
+    if (!isAgentWriteMode(write)) {
+      invalidAgentArgs("agent write mode must be read-only, shared-checkout or isolated-worktree");
+    }
+    if (write !== "read-only") args.write = write;
   }
-  return write === "read-only" ? { role, prompt } : { role, prompt, write };
+  if (hasCwd) {
+    const cwd = ownAgentArgument(value, "cwd");
+    if (!isBoundedCwdPath(cwd)) {
+      invalidAgentArgs("agent cwd must be a bounded absolute NUL-free path");
+    }
+    args.cwd = cwd;
+  }
+  return args;
 }
 
 /** Normalized call intent of validated agent arguments; absent defaults to read-only. */
@@ -414,6 +456,7 @@ const AgentArgsSchema = z.strictObject({
   role: z.string().regex(AGENT_ROLE_PATTERN),
   prompt: z.string(),
   write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
+  cwd: CwdPathSchema.optional(),
 });
 
 const GateQuestionSchema = z
@@ -450,6 +493,7 @@ const ParallelArgsSchema = z.strictObject({
 export interface ExecCommandArgs {
   readonly command: string;
   readonly args: readonly string[];
+  readonly cwd?: string;
 }
 
 function invalidExecArgs(message: string): never {
@@ -463,9 +507,15 @@ export function normalizeExecCommandArgs(value: unknown): ExecCommandArgs {
     invalidExecArgs("exec arguments must not use symbol keys");
   }
   const keys = Object.getOwnPropertyNames(value).sort();
-  const hasArgs = keys.length === 2 && keys[0] === "args" && keys[1] === "command";
-  if (!(keys.length === 1 || hasArgs) || keys[keys.length - 1] !== "command") {
-    invalidExecArgs("exec arguments must contain only command and optional args");
+  const hasArgs = keys.includes("args");
+  const hasCwd = keys.includes("cwd");
+  const expectedLength = 1 + (hasArgs ? 1 : 0) + (hasCwd ? 1 : 0);
+  if (
+    keys.length !== expectedLength ||
+    !keys.includes("command") ||
+    keys.some((key) => key !== "command" && key !== "args" && key !== "cwd")
+  ) {
+    invalidExecArgs("exec arguments must contain only command and optional args and cwd");
   }
   const descriptor = Object.getOwnPropertyDescriptor(value, "command");
   if (descriptor === undefined || !("value" in descriptor)) {
@@ -475,38 +525,51 @@ export function normalizeExecCommandArgs(value: unknown): ExecCommandArgs {
   if (typeof command !== "string" || !EXEC_COMMAND_NAME_PATTERN.test(command)) {
     invalidExecArgs("exec command must match ^[a-z][a-z0-9_-]{0,63}$");
   }
-  if (!hasArgs) return Object.freeze({ command, args: Object.freeze([]) as readonly string[] });
-  const argsDescriptor = Object.getOwnPropertyDescriptor(value, "args");
-  if (argsDescriptor === undefined || !("value" in argsDescriptor)) {
-    invalidExecArgs("exec args must be an own data property");
-  }
-  const rawArgs = argsDescriptor.value;
-  if (!Array.isArray(rawArgs) || rawArgs.length > EXEC_ARGS_LIMIT) {
-    invalidExecArgs(`exec args must be an array of at most ${String(EXEC_ARGS_LIMIT)} strings`);
-  }
-  let total = 0;
-  const args: string[] = [];
-  for (let index = 0; index < rawArgs.length; index += 1) {
-    const entry = rawArgs[index];
-    if (
-      typeof entry !== "string" ||
-      entry.length > EXEC_ARG_LENGTH_LIMIT ||
-      entry.includes("\0")
-    ) {
-      invalidExecArgs("each exec argument must be a bounded NUL-free string");
+  let args: readonly string[] = Object.freeze([]) as readonly string[];
+  if (hasArgs) {
+    const argsDescriptor = Object.getOwnPropertyDescriptor(value, "args");
+    if (argsDescriptor === undefined || !("value" in argsDescriptor)) {
+      invalidExecArgs("exec args must be an own data property");
     }
-    total += encodeUtf8(entry).byteLength;
-    if (total > EXEC_ARGS_TOTAL_LIMIT) {
-      invalidExecArgs(`exec arguments exceed ${String(EXEC_ARGS_TOTAL_LIMIT)} bytes`);
+    const rawArgs = argsDescriptor.value;
+    if (!Array.isArray(rawArgs) || rawArgs.length > EXEC_ARGS_LIMIT) {
+      invalidExecArgs(`exec args must be an array of at most ${String(EXEC_ARGS_LIMIT)} strings`);
     }
-    args.push(entry);
+    let total = 0;
+    const normalizedArgs: string[] = [];
+    for (let index = 0; index < rawArgs.length; index += 1) {
+      const entry = rawArgs[index];
+      if (
+        typeof entry !== "string" ||
+        entry.length > EXEC_ARG_LENGTH_LIMIT ||
+        entry.includes("\0")
+      ) {
+        invalidExecArgs("each exec argument must be a bounded NUL-free string");
+      }
+      total += encodeUtf8(entry).byteLength;
+      if (total > EXEC_ARGS_TOTAL_LIMIT) {
+        invalidExecArgs(`exec arguments exceed ${String(EXEC_ARGS_TOTAL_LIMIT)} bytes`);
+      }
+      normalizedArgs.push(entry);
+    }
+    args = Object.freeze(normalizedArgs) as readonly string[];
   }
-  return Object.freeze({ command, args: Object.freeze(args) as readonly string[] });
+  if (!hasCwd) return Object.freeze({ command, args });
+  const cwdDescriptor = Object.getOwnPropertyDescriptor(value, "cwd");
+  if (cwdDescriptor === undefined || !("value" in cwdDescriptor)) {
+    invalidExecArgs("exec cwd must be an own data property");
+  }
+  const cwd = cwdDescriptor.value;
+  if (!isBoundedCwdPath(cwd)) {
+    invalidExecArgs("exec cwd must be a bounded absolute NUL-free path");
+  }
+  return Object.freeze({ command, args, cwd });
 }
 
 const ExecArgsSchema = z.strictObject({
   command: z.string().regex(EXEC_COMMAND_NAME_PATTERN),
   args: z.array(z.string().max(EXEC_ARG_LENGTH_LIMIT).refine(noNul)).max(EXEC_ARGS_LIMIT).optional(),
+  cwd: CwdPathSchema.optional(),
 });
 
 export interface ExecResult {
@@ -660,6 +723,7 @@ export interface AgentCommandArgs {
   readonly role: string;
   readonly prompt: string;
   readonly write?: AgentWriteIntent;
+  readonly cwd?: string;
 }
 export interface GateCommandArgs {
   readonly question: string;
@@ -903,6 +967,10 @@ const ArtifactVersionsSchema = z.strictObject({
   runtime: VersionLabelSchema,
 });
 
+const ArtifactFeaturesSchema = z.strictObject({
+  agentOptionsCwd: z.literal(1),
+});
+
 export const ArtifactEnvelopeSchema = z.strictObject({
   protocol: ProtocolMajorSchema,
   version: ContractVersionSchema,
@@ -912,6 +980,7 @@ export const ArtifactEnvelopeSchema = z.strictObject({
   inputSchema: z.unknown(),
   inputSchemaDigest: DigestSchema,
   versions: ArtifactVersionsSchema,
+  features: ArtifactFeaturesSchema.optional(),
 });
 
 export interface ArtifactBlob {
@@ -926,6 +995,11 @@ export interface ArtifactVersions {
   readonly runtime: string;
 }
 
+export interface ArtifactFeatures {
+  /** Legacy artifacts without this marker keep pre-issue-#52 agent option parsing. */
+  readonly agentOptionsCwd: 1;
+}
+
 export interface ArtifactEnvelope {
   readonly protocol: typeof V2_PROTOCOL_MAJOR;
   readonly version: typeof V2_CONTRACT_VERSION;
@@ -935,6 +1009,7 @@ export interface ArtifactEnvelope {
   readonly inputSchema: SchemaDescriptor;
   readonly inputSchemaDigest: string;
   readonly versions: ArtifactVersions;
+  readonly features?: ArtifactFeatures;
 }
 
 function validateBlob(

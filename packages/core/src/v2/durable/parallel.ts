@@ -688,23 +688,25 @@ export async function reconcileHomeCheckoutQueue(
       continue;
     }
     const operationMode = operation.workerWriteMode === undefined ? "read-only" : operation.workerWriteMode;
+    const expectedCheckoutKey = operation.checkout?.key ?? info.checkoutKey;
+    const expectedCheckoutRootId = operation.checkout?.rootId ?? info.checkoutRootId;
     if (
       operationMode !== entry.mode ||
       (operation.workerWriteMode !== undefined &&
         ((operation.exclusiveCheckout === true) !== entry.exclusive)) ||
-      info.checkoutKey !== entry.checkoutKey ||
+      expectedCheckoutKey !== entry.checkoutKey ||
       (entry.checkoutRootId !== undefined &&
-        info.checkoutRootId !== undefined &&
-        entry.checkoutRootId !== info.checkoutRootId) ||
-      (entry.checkoutRootId !== undefined && info.checkoutRootId === undefined)
+        expectedCheckoutRootId !== undefined &&
+        entry.checkoutRootId !== expectedCheckoutRootId) ||
+      (entry.checkoutRootId !== undefined && expectedCheckoutRootId === undefined)
     ) {
       throw new ArgosV2Error(
         "invalid_run_state",
         "home capacity rebuild found a contradictory checkout queue request",
       );
     }
-    if (entry.checkoutRootId === undefined && info.checkoutRootId !== undefined) {
-      entry.checkoutRootId = info.checkoutRootId;
+    if (entry.checkoutRootId === undefined && expectedCheckoutRootId !== undefined) {
+      entry.checkoutRootId = expectedCheckoutRootId;
     }
     const launchId = `${entry.operationKey}#${String(entry.attempt)}`;
     if (
@@ -939,7 +941,11 @@ export async function admitCheckoutRequest(
     entry.attempt !== input.attempt ||
     entry.launchIds[entry.launchIds.length - 1] !== input.launchId ||
     (entry.workerWriteMode !== undefined && entry.workerWriteMode !== input.mode) ||
-    (!legacyModeOmitted && (entry.exclusiveCheckout === true) !== input.exclusive)
+    (!legacyModeOmitted && (entry.exclusiveCheckout === true) !== input.exclusive) ||
+    (entry.checkout !== undefined &&
+      (entry.checkout.key !== input.checkoutKey ||
+        input.checkoutRootId === undefined ||
+        entry.checkout.rootId !== input.checkoutRootId))
   ) {
     return {
       kind: "fatal",

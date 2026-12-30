@@ -140,6 +140,18 @@ the compiler/evaluator and every descendant (not a hard cap).
   descendant of one allowed root (path-component boundary, so `/a/b` does not allow `/a/b2`).
   Missing/non-directory/relative cwds are `invalid_request`; a real path outside every root
   (including a symlink inside a root pointing outside) is `project_not_allowed`.
+- **Per-call `cwd`:** `ctx.agent` and `ctx.exec` accept an optional own data property `cwd` that
+  must be a bounded absolute NUL-free string (at most 1024 UTF-16 code units). Malformed SDK
+  options fail workflow evaluation with `policy_violation`; malformed command or replay arguments
+  are `invalid_command`. Before dispatch and again before each launch the daemon resolves the real
+  path with POSIX symlink semantics (including a symlink followed by `..`) and checks it against
+  both the frozen snapshot's allowed roots and the current reloaded policy; an outside path or
+  symlink that escapes either set is `policy_denied` before launch (frozen expansion never
+  authorizes a new root, and current revocation suspends). Omitted `cwd` keeps the run project root
+  and existing behavior. `cwd` is part of the canonical replay arguments; legacy histories without
+  `cwd` replay unchanged. Artifacts admitted before issue #52 lack the `features.agentOptionsCwd`
+  marker and keep legacy agent-options parsing: an extra `cwd` property on an options variable
+  stays ignored for already settled and future calls in those runs.
 - There is no implicit cwd, repository or home-process default.
 
 ### `roles` → executor and target
@@ -181,6 +193,8 @@ the compiler/evaluator and every descendant (not a hard cap).
   no optional sandbox mode.
 - **Per-call opt-in:** the optional own data property `write` on `ctx.agent` options selects the
   call intent; omitted and explicit `read-only` normalize identically to the legacy reader bytes.
+  An optional `cwd` may accompany `write` (or be used alone) and is resolved/authorized per call as
+  described under `allowedProjectRoots`; without `cwd` the run project root is used.
   The role, prompt, model or template name cannot grant write access. A workflow that omits the
   field gets a reader even when the operator enables writers. Typed examples:
 
@@ -188,6 +202,7 @@ the compiler/evaluator and every descendant (not a hard cap).
 const implementation = await ctx.agent({
   role: 'implementer',
   write: 'shared-checkout',
+  cwd: '/abs/real/project-b', // optional; omitted uses the run project root
   prompt: 'Implement phase 1 in the current checkout. Leave changes for review.',
   output: z.object({ files: z.array(z.string()) }),
 });
@@ -224,8 +239,10 @@ const review = await ctx.agent({
   the same checkout. No Claude permission switches or Herdr Core changes are added; the existing
   trusted template, project cwd, permissions and protocol are used.
 - **Canonical checkout, queue and ownership:** writers require a verified canonical Git worktree
-  key (aliases/subdirectories collapse; distinct linked worktrees differ; non-Git writers refuse);
-  readers use the same key. Admission persists monotonic tickets before consuming worker slots or
+  key of the call's resolved `cwd` (aliases/subdirectories collapse; distinct linked worktrees
+  differ; non-Git writers refuse); readers use the same key. The durable queue, leases, adoption,
+  cleanup and inspection holds use the call's cwd/worktree rather than the run root, so writers in
+  distinct worktrees overlap while writers in one worktree serialize. Admission persists monotonic tickets before consuming worker slots or
   attempts; omitted and explicit `read-only` declared-intent readers may overlap under either
   ordinary `workers.write` grant even when the adapter cannot enforce read-only (both enforcement
   flags remain false), while never overlapping an active exclusive writer or inspection hold, and a
@@ -269,8 +286,10 @@ const review = await ctx.agent({
   - `allowArgs` (optional, default `false`): only when `true` may a workflow append up to 64
     bounded arguments to the frozen `argv`. Supplying arguments to a command without `allowArgs`
     is denied `policy_denied` before launch.
-- `ctx.exec({ command })` executes in the frozen project root with no shell and with the daemon's
-  sanitized environment minus any `ARGOS_*` variable. A nonzero exit is an ordinary settled result
+- `ctx.exec({ command, cwd? })` executes in the call's authorized resolved `cwd` (or the frozen
+  project root when omitted) with no shell and with the daemon's sanitized environment minus any
+  `ARGOS_*` variable. Its checkout queue scope, adoption/cleanup and inspection hold use the same
+  call cwd. A nonzero exit is an ordinary settled result
   `{ exitCode, outputTail, outputTruncated }`; a timeout (`attempt_timeout`) or failed start
   (`operation_failed`) is a typed, catchable operation failure, never an automatic retry. The
   retained `outputTail` is the bounded end of combined output (at most 8 KiB, trimmed further to

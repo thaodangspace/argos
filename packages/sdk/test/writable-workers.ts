@@ -8,6 +8,7 @@ import {
   z,
   type AgentOptions,
   type AgentWriteMode,
+  type ExecOptions,
   type WorkflowContext,
 } from "@thaodangspace/argos-sdk";
 
@@ -36,9 +37,32 @@ const explicitIsolated: AgentOptions<{ ok: boolean }> = {
   output: z.object({ ok: z.boolean() }),
   write: "isolated-worktree",
 };
+const withCwd: AgentOptions<{ ok: boolean }> = {
+  role: "implementer",
+  prompt: "Implement",
+  output: z.object({ ok: z.boolean() }),
+  cwd: "/abs/project-b",
+};
+const badCwd: AgentOptions<{ ok: boolean }> = {
+  role: "implementer",
+  prompt: "Implement",
+  output: z.object({ ok: z.boolean() }),
+  // @ts-expect-error cwd must be a string path
+  cwd: 1,
+};
+const execWithCwd: ExecOptions = { command: "test", args: ["--run"], cwd: "/abs/project-b" };
+const badExecCwd: ExecOptions = {
+  command: "test",
+  // @ts-expect-error exec cwd must be a string path
+  cwd: false,
+};
 void explicitReadOnly;
 void explicitShared;
 void explicitIsolated;
+void withCwd;
+void badCwd;
+void execWithCwd;
+void badExecCwd;
 
 const unknownMode: AgentOptions<{ ok: boolean }> = {
   role: "implementer",

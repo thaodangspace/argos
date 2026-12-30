@@ -20,6 +20,7 @@ import {
   EXEC_TIMEOUT_MAX_MS,
   EXEC_TIMEOUT_MIN_MS,
   isAgentWriteMode,
+  isBoundedCwdPath,
   type AgentWriteMode,
 } from "./contracts.js";
 import {
@@ -159,7 +160,7 @@ function canonicalizeRoot(entry: unknown): string {
   }
   let real: string;
   try {
-    real = realpathSync(entry);
+    real = realpathSync.native(entry);
     if (!statSync(real).isDirectory()) {
       policyError("policy_invalid", "allowedProjectRoots entries must be existing directories");
     }
@@ -511,7 +512,7 @@ export function authorizeProject(policy: V2PolicyValue, cwd: string): ProjectAut
   }
   let real: string;
   try {
-    real = realpathSync(cwd);
+    real = realpathSync.native(cwd);
     if (!statSync(real).isDirectory()) {
       throw new ArgosV2Error("invalid_request", "cwd must be an existing directory");
     }
@@ -526,6 +527,82 @@ export function authorizeProject(policy: V2PolicyValue, cwd: string): ProjectAut
     }
   }
   throw new ArgosV2Error("project_not_allowed", "the project root is not allowed by the operator policy");
+}
+
+export type CallProjectResolution =
+  | { readonly ok: true; readonly projectRoot: string; readonly matchedRoot: string }
+  | {
+      readonly ok: false;
+      readonly code: "policy_denied" | "invalid_command";
+      readonly deniedBy: "call" | "frozen" | "current";
+      readonly message: string;
+    };
+
+function matchAllowedRoot(real: string, roots: readonly unknown[]): string | null {
+  for (const root of roots) {
+    if (!isBoundedCwdPath(root)) continue;
+    const prefix = root === "/" ? "/" : `${root}/`;
+    if (real === root || real.startsWith(prefix)) return root;
+  }
+  return null;
+}
+
+/**
+ * Resolve one explicit per-call `cwd` to its real directory and authorize it against both the
+ * frozen run's allowed roots and the current operator policy. A symlink that resolves outside
+ * either root set is refused with `policy_denied` without echoing the path.
+ */
+export function resolveCallProject(
+  cwd: unknown,
+  frozenAllowedRoots: unknown,
+  currentPolicy: V2PolicyValue,
+): CallProjectResolution {
+  if (!isBoundedCwdPath(cwd)) {
+    return {
+      ok: false,
+      code: "invalid_command",
+      deniedBy: "call",
+      message: "cwd must be a bounded absolute NUL-free path",
+    };
+  }
+  let real: string;
+  try {
+    real = realpathSync.native(cwd);
+    if (!statSync(real).isDirectory()) {
+      return {
+        ok: false,
+        code: "policy_denied",
+        deniedBy: "call",
+        message: "the requested cwd is not an allowed directory",
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      code: "policy_denied",
+      deniedBy: "call",
+      message: "the requested cwd is not an allowed directory",
+    };
+  }
+  const frozenRoots = Array.isArray(frozenAllowedRoots) ? frozenAllowedRoots : [];
+  const frozenMatch = matchAllowedRoot(real, frozenRoots);
+  if (frozenMatch === null) {
+    return {
+      ok: false,
+      code: "policy_denied",
+      deniedBy: "frozen",
+      message: "the requested cwd is outside the frozen allowed project roots",
+    };
+  }
+  if (matchAllowedRoot(real, currentPolicy.allowedProjectRoots) === null) {
+    return {
+      ok: false,
+      code: "policy_denied",
+      deniedBy: "current",
+      message: "the requested cwd is outside the current allowed project roots",
+    };
+  }
+  return { ok: true, projectRoot: real, matchedRoot: frozenMatch };
 }
 
 /**
@@ -546,7 +623,7 @@ export function authorizeFrozenProject(
   }
   let real: string;
   try {
-    real = realpathSync(projectRoot);
+    real = realpathSync.native(projectRoot);
     if (!statSync(real).isDirectory()) {
       throw new ArgosV2Error("project_not_allowed", "the frozen project path is not a directory");
     }
