@@ -13,7 +13,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, type 
 import { constants as osConstants } from "node:os";
 
 import { ArgosV2Error } from "../errors.js";
-import { loadV2NativeAddon } from "./isolation.js";
+import { loadV2NativeAddon } from "./native.js";
 
 export const V2_DAEMON_LOCK_MECHANISM = "fcntl" as const;
 

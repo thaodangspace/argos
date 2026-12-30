@@ -72,7 +72,7 @@ import {
 } from "../evaluator/bridge.js";
 import { resolvePinnedAssets } from "../evaluator/compiler.js";
 import { freezeOrderedParallelInputs } from "../evaluator/captures.js";
-import { runIsolatedHelper } from "../platform/isolation.js";
+import { runIsolatedHelper } from "../platform/supervised.js";
 import {
   hydrateArtifactDocument,
   artifactDigestOf,

@@ -15,6 +15,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -48,7 +49,8 @@ import {
   type CompileValue,
   type EvalValue,
   type NativeAddonApi,
-} from "./probes/isolation.js";
+  type ProbeResult,
+} from "./probes/supervised.js";
 import * as limits from "./probes/limits.js";
 
 const tempDirs: string[] = [];
@@ -127,8 +129,7 @@ module.exports = {
 }
 
 function makeMarker(label = ""): string {
-  // Keep the full marker <=14 chars: the Linux chroot fixture retitles argv[0] (`/probe/tslib/tsc`,
-  // 15 bytes) in place and cannot grow past the original argv allocation.
+  // Keep the marker compact and bounded so `ps` output stays readable and unambiguous.
   if (label.length > 2) throw new Error("marker label must be at most two characters");
   const marker = `arg${String(process.pid % 10_000).padStart(4, "0")}${label}${Date.now().toString(36).slice(-5)}`;
   cleanupMarkers.push(marker);
@@ -495,10 +496,6 @@ describe("v2 Phase 4 approved sampled workload-tree RSS admission (operator deci
     const project = makeTempHome("argos-v2-approved-project-");
     const other = makeTempHome("argos-v2-approved-other-");
     const sentinelDir = makeTempHome("argos-v2-launch-sentinel-");
-    const sentinelMarker = join(sentinelDir, "primitive-launched.txt");
-    const sentinelScript = join(sentinelDir, "primitive-sentinel.sh");
-    writeFileSync(sentinelScript, `#!/bin/sh\nprintf launched > '${sentinelMarker}'\nexit 0\n`, { mode: 0o700 });
-    chmodSync(sentinelScript, 0o700);
     const missingAddon = join(sentinelDir, "missing-monitor.node");
 
     const missingPolicy = limits.admitApprovedExecution({
@@ -565,19 +562,27 @@ describe("v2 Phase 4 approved sampled workload-tree RSS admission (operator deci
     if (!unavailable.ok) expect(unavailable.error.code).toBe("resource_monitor_unavailable");
 
     const marker = makeMarker("h");
-    const directLaunch = await runIsolatedProbe<CompileValue>(
-      "compile",
-      { source: limits.makePaddedSource(512), sdkTypes: TEST_SDK_TYPES },
-      {
-        requireHardTreeRssCap: true,
-        primitiveOverride: sentinelScript,
-        syntheticCompiler: { mode: "allocate", megabytes: 200, marker },
-      },
-    );
+    const previousTmp = process.env["TMPDIR"];
+    process.env["TMPDIR"] = sentinelDir;
+    let directLaunch: ProbeResult<CompileValue>;
+    try {
+      directLaunch = await runIsolatedProbe<CompileValue>(
+        "compile",
+        { source: limits.makePaddedSource(512), sdkTypes: TEST_SDK_TYPES },
+        {
+          requireHardTreeRssCap: true,
+          syntheticCompiler: { mode: "allocate", megabytes: 200, marker },
+        },
+      );
+    } finally {
+      if (previousTmp === undefined) delete process.env["TMPDIR"];
+      else process.env["TMPDIR"] = previousTmp;
+    }
     expect(directLaunch.ok).toBe(false);
     if (!directLaunch.ok) expect(directLaunch.error?.code).toBe(HARD_TREE_RSS_CAP_REFUSAL_CODE);
     expect(directLaunch.process.pid).toBeUndefined();
-    expect(existsSync(sentinelMarker)).toBe(false);
+    expect(existsSync(missingAddon)).toBe(false);
+    expect(readdirSync(sentinelDir)).toEqual([]);
     expect(markerPids(marker)).toHaveLength(0);
     console.info(
       `[v2-phase4] approved policy-first and hard-only refusal ok platform=${capability.platform} ` +
@@ -766,16 +771,11 @@ describe("v2 Phase 4 approved sampled workload-tree RSS admission (operator deci
     writePolicy(home, limits.defaultPolicy({ allowedProjectRoots: [project] }));
     const request = { home, cwd: project, role: "planner" };
     const sentinelDir = makeTempHome("argos-v2-launch-sentinel-");
-    const sentinelMarker = join(sentinelDir, "primitive-launched.txt");
-    const sentinelScript = join(sentinelDir, "primitive-sentinel.sh");
-    writeFileSync(sentinelScript, `#!/bin/sh\nprintf launched > '${sentinelMarker}'\nexit 0\n`, { mode: 0o700 });
-    chmodSync(sentinelScript, 0o700);
-
     const missingAddon = join(sentinelDir, "missing-monitor.node");
     const marker = makeMarker("nl");
     const refusedRequest = {
       ...request,
-      testOnly: { monitorAddonPath: missingAddon, launchSentinelPath: sentinelScript },
+      testOnly: { monitorAddonPath: missingAddon },
     };
 
     const compileRefused = await limits.compileApprovedLimitsWorkflow(
@@ -787,7 +787,7 @@ describe("v2 Phase 4 approved sampled workload-tree RSS admission (operator deci
     if (!compileRefused.admission.ok) expect(compileRefused.admission.error.code).toBe("resource_monitor_unavailable");
     expect(compileRefused.launched).toBe(false);
     expect(compileRefused.probe).toBeUndefined();
-    expect(existsSync(sentinelMarker)).toBe(false);
+    expect(readdirSync(sentinelDir)).toEqual([]);
     expect(markerPids(marker)).toHaveLength(0);
 
     const evalRefused = await limits.evaluateApprovedLimitsWorkflow(
@@ -799,7 +799,7 @@ describe("v2 Phase 4 approved sampled workload-tree RSS admission (operator deci
     if (!evalRefused.admission.ok) expect(evalRefused.admission.error.code).toBe("resource_monitor_unavailable");
     expect(evalRefused.launched).toBe(false);
     expect(evalRefused.probe).toBeUndefined();
-    expect(existsSync(sentinelMarker)).toBe(false);
+    expect(readdirSync(sentinelDir)).toEqual([]);
 
     const preflightFailAddon = writeMonitorAddon(
       home,
@@ -808,11 +808,11 @@ describe("v2 Phase 4 approved sampled workload-tree RSS admission (operator deci
     );
     const samplerFail = limits.admitApprovedExecution({
       ...refusedRequest,
-      testOnly: { monitorAddonPath: preflightFailAddon, launchSentinelPath: sentinelScript },
+      testOnly: { monitorAddonPath: preflightFailAddon },
     });
     expect(samplerFail.ok).toBe(false);
     if (!samplerFail.ok) expect(samplerFail.error.code).toBe("resource_monitor_unavailable");
-    expect(existsSync(sentinelMarker)).toBe(false);
+    expect(readdirSync(sentinelDir)).toEqual([]);
 
     const activeCases = [
       {
@@ -1202,7 +1202,7 @@ describe("v2 Phase 4 sampled resource-limit evidence at actual boundaries (appro
     expect(resultOver.ok).toBe(false);
     if (!resultOver.ok) expect(resultOver.error?.code).toBe("result_too_large");
 
-    // Frame boundary 1 MiB exact accepted; +1 rejected by the confined helper.
+    // Frame boundary 1 MiB exact accepted; +1 rejected by the supervised helper.
     const frameRequest = limits.padCompileRequestToFrameBytes(
       { source: limits.makePaddedSource(512), sdkTypes: TEST_SDK_TYPES },
       MAX_FRAME_BYTES,
@@ -1301,7 +1301,7 @@ describe("v2 Phase 4 sampled resource-limit evidence at actual boundaries (appro
     });
     expect(healthyAfterMemory.ok).toBe(true);
 
-    // Real 2 CPU seconds per evaluation: the confined evaluator's infinite loop is killed by the
+    // Real 2 CPU seconds per evaluation: the supervised evaluator's infinite loop is killed by the
     // OS CPU rlimit at ~2 s (not the 5 s wall budget), and a healthy control still passes.
     const infiniteSource = limits.LIMITS_WORKFLOW_SOURCES.infiniteLoop;
     const infiniteCompiled = await runIsolatedProbe<CompileValue>("compile", {

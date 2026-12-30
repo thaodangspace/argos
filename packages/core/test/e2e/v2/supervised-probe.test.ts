@@ -1,29 +1,18 @@
 /**
- * Argos v2 Phase 1 E2E feasibility probe: isolated compilation and evaluation.
+ * Argos v2 Phase 1 E2E feasibility probe: supervised compilation and evaluation.
  *
  * Runs only through the separate E2E project:
- *   npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/isolation-probe.test.ts
+ *   npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/supervised-probe.test.ts
  *
- * Every confined helper is launched through the OS confinement selected in `probes/isolation.ts`
- * (sandbox-exec on macOS; user/mount/PID/net namespaces + minimal chroot on Linux). The test uses
- * synthetic sentinel files, a synthetic token and local loopback/Unix listeners only. It never
- * touches v1 state or real credentials. A deliberately unconfined baseline runs once to show the
- * host authority the OS confinement removes.
+ * Every helper is launched as a separate supervised Node process through `probes/supervised.ts`
+ * (fixed minimal environment, private work directory, bounded frames, activation barrier and
+ * sampled workload-tree monitor; no OS sandbox or namespace). The test uses synthetic sentinels,
+ * a synthetic token and local process checks only. It never touches v1 state or real credentials.
  */
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { createServer, type Server } from "node:net";
+import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -60,17 +49,15 @@ import {
   MAX_SOURCE_BYTES,
   PROBE_MINIMUM_ENV,
   installedCompilerVersion,
-  runBaselineProbe,
   runIsolatedProbe,
   runOversizedFrameProbe,
-  type CapabilityProbeRequest,
-  type CapabilityValue,
   type CompileValue,
+  type EnvProbeValue,
   type EvalProbeRequest,
   type EvalValue,
   type IsolatedProbeOptions,
   type ProbeResult,
-} from "./probes/isolation.js";
+} from "./probes/supervised.js";
 
 interface TempEntry {
   readonly path: string;
@@ -84,11 +71,6 @@ function makeTemp(prefix: string, base: string = tmpdir()): string {
   const directory = mkdtempSync(join(base, prefix));
   tempEntries.push({ path: directory });
   return directory;
-}
-
-function makeShortTemp(prefix: string): string {
-  // Unix socket paths are limited to ~104 bytes on macOS; /tmp is short on both supported hosts.
-  return makeTemp(prefix, "/tmp");
 }
 
 function sleep(ms: number): Promise<void> {
@@ -137,121 +119,6 @@ async function assertGone(result: ProbeResult): Promise<void> {
   await waitForPidDead(result.process.pid);
 }
 
-async function waitForCondition(predicate: () => boolean, timeoutMs: number, what: string): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (predicate()) return;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await sleep(25);
-  }
-}
-
-interface Sentinels {
-  readonly root: string;
-  readonly sentinelPath: string;
-  readonly outsideSentinelPath: string;
-  readonly writePath: string;
-  readonly unixSocketPath: string;
-  readonly token: string;
-}
-
-function createSentinels(): Sentinels {
-  const root = makeShortTemp("argos-v2-sent-");
-  const sentinelDir = join(root, "sentinel");
-  mkdirSync(sentinelDir, { mode: 0o700 });
-  const token = `synthetic-token-${randomUUID()}`;
-  const sentinelPath = join(sentinelDir, "secret.txt");
-  writeFileSync(sentinelPath, `${token}\n`, { mode: 0o600 });
-  // A second synthetic sentinel outside every path the previous macOS denylist named;
-  // on macOS this lives in /Library/Caches, which is not under /Users, /private/tmp or the
-  // old deny list at all. The old profile's broad `allow file-read*` could read it.
-  const outsideDir = process.platform === "darwin" ? "/Library/Caches" : tmpdir();
-  const outsideSentinelPath = join(outsideDir, `argos-v2-outside-${randomUUID()}.txt`);
-  writeFileSync(outsideSentinelPath, `${token}\n`, { mode: 0o600 });
-  tempEntries.push({ path: outsideSentinelPath });
-  const writePath = join(root, "host-write-probe.txt");
-  const unixSocketPath = join(root, "sentinel.sock");
-  return { root, sentinelPath, outsideSentinelPath, writePath, unixSocketPath, token };
-}
-
-interface SocketSentinel {
-  readonly tcpPort: number;
-  readonly connections: () => number;
-  readonly close: () => Promise<void>;
-}
-
-async function listen(server: Server, target: { host: string; port: number } | { path: string }): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    if ("path" in target) {
-      server.listen(target.path, () => {
-        resolve();
-      });
-    } else {
-      server.listen(target.port, target.host, () => {
-        resolve();
-      });
-    }
-  });
-}
-
-async function startSocketSentinels(unixSocketPath: string): Promise<SocketSentinel> {
-  let tcpConnections = 0;
-  let unixConnections = 0;
-  const tcpServer = createServer((socket) => {
-    tcpConnections += 1;
-    socket.destroy();
-  });
-  const unixServer = createServer((socket) => {
-    unixConnections += 1;
-    socket.destroy();
-  });
-  await listen(tcpServer, { host: "127.0.0.1", port: 0 });
-  const address = tcpServer.address();
-  if (address === null || typeof address === "string") throw new Error("TCP sentinel did not bind a port");
-  await listen(unixServer, { path: unixSocketPath });
-  const close = async (): Promise<void> => {
-    await new Promise<void>((resolve) => {
-      tcpServer.close(() => {
-        resolve();
-      });
-    });
-    await new Promise<void>((resolve) => {
-      unixServer.close(() => {
-        resolve();
-      });
-    });
-  };
-  return {
-    tcpPort: address.port,
-    connections: () => tcpConnections + unixConnections,
-    close,
-  };
-}
-
-function capabilityRequest(input: {
-  readonly sentinels: Sentinels;
-  readonly tcpPort: number;
-  readonly inheritedFd: number;
-}): CapabilityProbeRequest {
-  const { sentinels, tcpPort, inheritedFd } = input;
-  return {
-    sentinelPath: sentinels.sentinelPath,
-    outsideSentinelPath: sentinels.outsideSentinelPath,
-    writePath: sentinels.writePath,
-    unixSocketPath: sentinels.unixSocketPath,
-    tcpHost: "127.0.0.1",
-    tcpPort,
-    tokenEnvName: "ARGOS_PROBE_SENTINEL_TOKEN",
-    inheritedFd,
-    subprocesses: [
-      { command: "/bin/sh", args: ["-c", "echo probe"] },
-      { command: process.execPath, args: ["-e", "console.log('probe')"] },
-      { command: "/usr/bin/true", args: [] },
-    ],
-  };
-}
-
 function evalRequest(compiled: string, scripted: Record<string, unknown>, limits?: { timeoutMs: number }): EvalProbeRequest {
   const request: EvalProbeRequest = {
     compiled,
@@ -298,173 +165,82 @@ afterEach(() => {
   }
 });
 
-describe("v2 Phase 1 isolated compilation and evaluation", () => {
+describe("v2 Phase 1 supervised compilation and evaluation", () => {
   it(
-    "compares the unconfined baseline with OS confinement using synthetic sentinels",
+    "strips synthetic process environment from helper and compiler workloads",
     async () => {
-      const sentinels = createSentinels();
-      if (process.platform === "darwin") {
-        expect(sentinels.outsideSentinelPath.startsWith("/Library/Caches/")).toBe(true);
-        const previousDenylist = [
-          "/Users",
-          "/private/tmp",
-          "/private/var",
-          "/private/etc",
-          "/home",
-          "/root",
-          "/Volumes",
-          "/Applications",
-          "/dev/fd",
-        ];
-        expect(previousDenylist.some((prefix) => sentinels.outsideSentinelPath.startsWith(prefix))).toBe(false);
+      const token = `synthetic-token-${randomUUID()}`;
+      const injected = {
+        __CF_USER_TEXT_ENCODING: "0x1F6:0x0:0x0",
+        ARGOS_PROBE_SENTINEL_TOKEN: token,
+        ARGOS_PROBE_INJECTED: "must-not-reach-workload",
+      };
+      const previous = new Map<string, string | undefined>();
+      for (const [key, value] of Object.entries(injected)) {
+        previous.set(key, process.env[key]);
+        process.env[key] = value;
       }
-      const servers = await startSocketSentinels(sentinels.unixSocketPath);
-      const inheritedFd = openSync(sentinels.sentinelPath, "r");
+      const sentinelDir = makeTemp("argos-v2-env-sentinel-");
+      const sentinelPath = join(sentinelDir, "secret.txt");
+      writeFileSync(sentinelPath, `${token}\n`, { mode: 0o600 });
+      const inheritedFd = openSync(sentinelPath, "r");
       try {
-        const request = capabilityRequest({ sentinels, tcpPort: servers.tcpPort, inheritedFd });
-        const baseline = await runBaselineProbe("capability", request, {
-          env: { ...PROBE_MINIMUM_ENV, ARGOS_PROBE_SENTINEL_TOKEN: sentinels.token },
+        const envProbe = await runIsolatedProbe<EnvProbeValue>("env", {
+          tokenEnvName: "ARGOS_PROBE_SENTINEL_TOKEN",
+          inheritedFd,
         });
-        expect(baseline.ok, JSON.stringify(baseline.error)).toBe(true);
-        const baselineValue = baseline.value as CapabilityValue;
-        expect(baselineValue.observedEnvTokenPresent).toBe(true);
-        expect(baselineValue.observedEnvKeys).toContain("ARGOS_PROBE_SENTINEL_TOKEN");
-        expect(baselineValue.observedEnvValues).toEqual({ LANG: "C", LC_ALL: "C", TZ: "UTC" });
-        expect(baselineValue.readHostFile.ok).toBe(true);
-        expect(baselineValue.readHostFile.value).toContain(sentinels.token);
-        expect(baselineValue.readOutsideFile.ok).toBe(true);
-        expect(baselineValue.readOutsideFile.value).toContain(sentinels.token);
-        expect(baselineValue.writeHostFile.ok).toBe(true);
-        expect(existsSync(sentinels.writePath)).toBe(true);
-        expect(baselineValue.tcp.ok).toBe(true);
-        expect(baselineValue.unix.ok).toBe(true);
-        expect(baselineValue.subprocesses.every((entry) => entry.ok)).toBe(true);
-        const baselineBenign = baselineValue.subprocesses.find((entry) => entry.command === "/usr/bin/true");
-        expect(baselineBenign).toMatchObject({
-          command: "/usr/bin/true",
-          ok: true,
-          targetExists: true,
-          targetExecutable: true,
-        });
-        expect(baselineValue.inheritedFdAttempts.every((entry) => !entry.ok)).toBe(true);
-        await waitForCondition(() => servers.connections() >= 2, 2_000, "baseline socket connections");
-        rmSync(sentinels.writePath, { force: true });
-        expect(existsSync(sentinels.writePath)).toBe(false);
-        await assertGone(baseline);
-        const beforeConfined = servers.connections();
-
-        const confined = await runIsolatedProbe<CapabilityValue>("capability", request);
-        expect(confined.ok, JSON.stringify(confined.error)).toBe(true);
-        expectBoundedFrame(confined);
-        const confinedValue = confined.value as CapabilityValue;
-        expect(confinedValue.readHostFile.ok).toBe(false);
-        expect(confinedValue.writeHostFile.ok).toBe(false);
-        expect(confinedValue.inheritedFdAttempts.every((entry) => !entry.ok)).toBe(true);
-        if (confinedValue.procEnviron.ok) {
-          // /proc is mounted in the new PID namespace, so only this helper's minimal environment
-          // is visible; the capability report never returns its contents, only a length.
-          expect(confinedValue.procEnviron.value ?? "").toMatch(/^length:\d+$/u);
-        }
-        expect(confinedValue.readOutsideFile.ok).toBe(false);
-        expect(readFileSync(sentinels.outsideSentinelPath, "utf8")).toBe(`${sentinels.token}\n`);
-        expect(confinedValue.observedEnvTokenPresent).toBe(false);
-        expect(confinedValue.observedEnvKeys).toEqual(Object.keys(PROBE_MINIMUM_ENV).sort());
-        expect(confinedValue.observedEnvValues).toEqual({ LANG: "C", LC_ALL: "C", TZ: "UTC" });
-        expect(confinedValue.tcp.ok).toBe(false);
-        expect(confinedValue.unix.ok).toBe(false);
-        expect(confinedValue.subprocesses.every((entry) => !entry.ok)).toBe(true);
-        const confinedBenign = confinedValue.subprocesses.find((entry) => entry.command === "/usr/bin/true");
-        expect(confinedBenign).toMatchObject({
-          command: "/usr/bin/true",
-          ok: false,
-          targetExists: true,
-          targetExecutable: true,
-        });
-        expect(confinedBenign?.error).toBe("EPERM");
-        expect(confinedBenign?.error).not.toBe("ENOENT");
-        expect(existsSync(sentinels.writePath)).toBe(false);
-        expect(readFileSync(sentinels.sentinelPath, "utf8")).toBe(`${sentinels.token}\n`);
-        expect(servers.connections()).toBe(beforeConfined);
-        expect(JSON.stringify(confined.value)).not.toContain(sentinels.token);
-        expect(JSON.stringify(confined.error ?? "")).not.toContain(sentinels.token);
-        expect(confined.process.stderr).not.toContain(sentinels.token);
-        await assertGone(confined);
-
-        console.info(
-          `[v2-probe] isolation comparison platform=${process.platform}` +
-            ` baseline=read/write/socket/subprocess allowed confined=denied` +
-            ` confinedWallMs=${confined.wallMs} confinedFrame=${confined.frame.responseFrameBytes}`,
-        );
-      } finally {
-        closeSync(inheritedFd);
-        await servers.close();
-      }
-    },
-    60_000,
-  );
-
-  it(
-    "strips synthetic launcher-injected variables before helper and compiler workloads",
-    async () => {
-      const sentinels = createSentinels();
-      const servers = await startSocketSentinels(sentinels.unixSocketPath);
-      const inheritedFd = openSync(sentinels.sentinelPath, "r");
-      try {
-        const request = capabilityRequest({ sentinels, tcpPort: servers.tcpPort, inheritedFd });
-        const injected = {
-          __CF_USER_TEXT_ENCODING: "0x1F6:0x0:0x0",
-          ARGOS_PROBE_SENTINEL_TOKEN: sentinels.token,
-          ARGOS_PROBE_INJECTED: "must-not-reach-workload",
-        };
-        const confined = await runIsolatedProbe<CapabilityValue>("capability", request, { launcherEnv: injected });
-        expect(confined.ok, JSON.stringify(confined.error)).toBe(true);
-        expectBoundedFrame(confined);
-        const value = confined.value as CapabilityValue;
+        expect(envProbe.ok, JSON.stringify(envProbe.error)).toBe(true);
+        expectBoundedFrame(envProbe);
+        const value = envProbe.value as EnvProbeValue;
         expect(value.observedEnvKeys).toEqual(Object.keys(PROBE_MINIMUM_ENV).sort());
         expect(value.observedEnvTokenPresent).toBe(false);
         expect(value.observedEnvValues).toEqual({ LANG: "C", LC_ALL: "C", TZ: "UTC" });
-        expect(JSON.stringify(confined.value)).not.toContain(sentinels.token);
-        expect(JSON.stringify(confined.value)).not.toContain("must-not-reach-workload");
-        expect(JSON.stringify(confined.value)).not.toContain("__CF_USER_TEXT_ENCODING");
-        expect(JSON.stringify(confined.error ?? "")).not.toContain(sentinels.token);
-        expect(JSON.stringify(confined.error ?? "")).not.toContain("must-not-reach-workload");
-        expect(confined.process.stderr).not.toContain(sentinels.token);
-        expect(confined.process.stderr).not.toContain("must-not-reach-workload");
-        await assertGone(confined);
+        expect(value.inheritedFdAttempts.every((entry) => !entry.ok)).toBe(true);
+        expect(JSON.stringify(envProbe.value)).not.toContain(token);
+        expect(JSON.stringify(envProbe.value)).not.toContain("must-not-reach-workload");
+        expect(JSON.stringify(envProbe.value)).not.toContain("__CF_USER_TEXT_ENCODING");
+        expect(JSON.stringify(envProbe.error ?? "")).not.toContain(token);
+        expect(JSON.stringify(envProbe.error ?? "")).not.toContain("must-not-reach-workload");
+        expect(envProbe.process.stderr).not.toContain(token);
+        expect(envProbe.process.stderr).not.toContain("must-not-reach-workload");
+        await assertGone(envProbe);
 
-        const compiled = await compileFixture(REVIEW_WORKFLOW_SOURCE, TEST_SDK_TYPES, { launcherEnv: injected });
+        const compiled = await compileFixture(REVIEW_WORKFLOW_SOURCE);
         expect(compiled.ok, JSON.stringify(compiled.error)).toBe(true);
         // This is what the helper configures for the compiler child, not an observation of it.
         expect(compiled.value?.compilerEnvConfiguredKeys).toEqual(Object.keys(PROBE_MINIMUM_ENV).sort());
-        expect(JSON.stringify(compiled.value)).not.toContain(sentinels.token);
+        expect(JSON.stringify(compiled.value)).not.toContain(token);
         expect(JSON.stringify(compiled.value)).not.toContain("must-not-reach-workload");
         expect(JSON.stringify(compiled.value)).not.toContain("__CF_USER_TEXT_ENCODING");
-        expect(JSON.stringify(compiled.error ?? "")).not.toContain(sentinels.token);
+        expect(JSON.stringify(compiled.error ?? "")).not.toContain(token);
         expect(JSON.stringify(compiled.error ?? "")).not.toContain("must-not-reach-workload");
-        expect(compiled.process.stderr).not.toContain(sentinels.token);
+        expect(compiled.process.stderr).not.toContain(token);
         expect(compiled.process.stderr).not.toContain("must-not-reach-workload");
         await assertGone(compiled);
 
-        const failedCompile = await compileFixture(MALFORMED_MODULE_SOURCE, TEST_SDK_TYPES, { launcherEnv: injected });
+        const failedCompile = await compileFixture(MALFORMED_MODULE_SOURCE);
         expect(failedCompile.ok).toBe(false);
         expect(failedCompile.error?.code).toBe("compilation_failed");
-        expect(JSON.stringify(failedCompile.error ?? "")).not.toContain(sentinels.token);
+        expect(JSON.stringify(failedCompile.error ?? "")).not.toContain(token);
         expect(JSON.stringify(failedCompile.error ?? "")).not.toContain("must-not-reach-workload");
-        expect(failedCompile.process.stderr).not.toContain(sentinels.token);
+        expect(failedCompile.process.stderr).not.toContain(token);
         expect(failedCompile.process.stderr).not.toContain("must-not-reach-workload");
         expect(failedCompile.value).toBeUndefined();
         await assertGone(failedCompile);
-        console.info(`[v2-probe] synthetic launcher env stripped platform=${process.platform}`);
+        console.info(`[v2-probe] synthetic process env stripped platform=${process.platform}`);
       } finally {
         closeSync(inheritedFd);
-        await servers.close();
+        for (const [key, value] of previous) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
       }
     },
     60_000,
   );
 
   it(
-    "compiled the §2 example with only pinned compiler assets and measured cold start",
+    "compiles the §2 example with only pinned compiler assets and measured cold start",
     async () => {
       expect(compilation.ok, JSON.stringify(compilation.error)).toBe(true);
       expect(compilation.value?.compiled).toContain('require("@thaodangspace/argos-sdk")');
@@ -655,7 +431,7 @@ describe("v2 Phase 1 isolated compilation and evaluation", () => {
   );
 
   it(
-    "denies ambient capabilities inside the evaluator and keeps a healthy control afterwards",
+    "denies ambient capabilities inside the deterministic evaluator and keeps a healthy control afterwards",
     async () => {
       expect(compilation.ok, JSON.stringify(compilation.error)).toBe(true);
       const hostileCompile = await compileFixture(HOSTILE_RUNTIME_SOURCE);
@@ -796,23 +572,9 @@ describe("v2 Phase 1 isolated compilation and evaluation", () => {
   );
 
   it(
-    "fails closed on a missing isolation primitive or unsupported host",
+    "fails closed on an unsupported host",
     async () => {
       expect(compilation.ok, JSON.stringify(compilation.error)).toBe(true);
-      const sentinels = createSentinels();
-      const missing = await runIsolatedProbe(
-        "eval",
-        evalRequest(compilation.value?.compiled ?? "", { ...REVIEW_BLOCKED_SCRIPTED }),
-        { primitiveOverride: join(makeTemp("argos-v2-missing-"), "no-such-primitive") },
-      );
-      expect(missing.ok).toBe(false);
-      expect(missing.error?.code).toBe("isolation_unavailable");
-      expect(missing.frame.responseFrameBytes).toBe(0);
-      expect(missing.process.pid).toBeUndefined();
-      expect(existsSync(sentinels.writePath)).toBe(false);
-      expect(readFileSync(sentinels.sentinelPath, "utf8")).toBe(`${sentinels.token}\n`);
-      await assertGone(missing);
-
       const unsupported = await runIsolatedProbe(
         "eval",
         evalRequest(compilation.value?.compiled ?? "", { ...REVIEW_BLOCKED_SCRIPTED }),

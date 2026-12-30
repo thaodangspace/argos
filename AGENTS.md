@@ -2,7 +2,7 @@
 
 Argos v2 is a durable TypeScript workflow engine for **herdr-core (`hc`)** workers. An author writes
 one TypeScript module importing only `@thaodangspace/argos-sdk`; the `argos` CLI submits it to one
-private local auto-daemon per v2 home; the daemon owns pi-durable SQLite, isolated compilation and
+private local auto-daemon per v2 home; the daemon owns pi-durable SQLite, supervised compilation and
 deterministic replay, and dispatches worker calls to `hc` terminals. The 2026-12-24 scope change
 makes `hc` the **only** v2 backend: Paseo and Rex ports (plan Phases 15–16) are **deferred, not
 completed**. There is no YAML engine, web UI, browser bundle, schedule daemon, TUI, cron or v1
@@ -17,8 +17,14 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
 
 ## Approved scope and platform invariants
 
-- **macOS and Linux only** (Windows refused). Refuse execution when the host cannot enforce the
-  required limits (`unsupported_platform`/`isolation_unavailable`); no unconfined fallback.
+- **macOS and Linux only** (Windows refused). Workflow source is trusted like `hc` workers and can
+  exercise operator authority; never run untrusted workflows. `node:vm` is used for deterministic
+  replay, not as a security boundary. Compile, schema and replay run in separate supervised Node
+  helpers without OS sandboxing or root/AppArmor system changes; retain minimal environment,
+  bounded protocol, CPU/wall/heap and sampled tree RSS limits, termination and fail-closed
+  monitoring. Refuse execution when required supervision assets, accounting or pinned tools are
+  unavailable (`unsupported_platform`/`isolation_unavailable`/`resource_monitor_unavailable`); no
+  optional sandbox mode or silent fallback.
 - **Node.js `>=22.19.0`** everywhere: root/workspace `engines.node`, version guard, contract floors
   and CI job. Keep exact dependency pins (`@earendil-works/*` 1.7.0, `typescript` 7.0.2,
   `zod` 4.6.7, etc.) and update `package-lock.json` with every manifest change.
@@ -88,15 +94,15 @@ No source lives outside `packages/*`. TypeScript ESM, strict, `NodeNext` (relati
 `.js`). Core exports are deliberately narrow: `.` identity plus `./v2/{contracts,errors,evaluator,
 rpc,daemon}`. The CLI imports only those subpaths. Core asset `assets/v2/native.c` is compiled at
 runtime (unprivileged temp dir, unlinked after load) for lock and sampled RSS monitor; missing
-compiler/headers/isolation primitives fail closed.
+compiler/headers/supervision assets or accounting fail closed.
 
 Key core modules:
 - `src/v2/{home,policy,limits,contracts,json,errors}.ts`: private home/identity, strict policy
   (six required keys plus optional `commands`), finite limits/ceilings, write-intent normalization, per-call grant/capability resolution,
   wire contracts/errors.
 - `src/v2/evaluator/{supervisor,compiler,bridge,artifact,captures}.ts`,
-  `src/v2/platform/{isolation,helper,lock,socket}.ts`, `assets/v2/helper.mjs` + runtime assets:
-  OS-confined compile/schema extraction and deterministic replay; no user code in CLI/daemon.
+  `src/v2/platform/{supervised,native,helper,lock,socket}.ts`, `assets/v2/helper.mjs` + runtime
+  assets: supervised compile/schema extraction and deterministic replay; no user code in CLI/daemon.
 - `src/v2/durable/{host,documents,admission,artifacts,receipts,root,history,transitions,budgets,
   events,worker,attempts,cancel,parallel,checkout,gates,sleep}.ts`: one pi-durable store/history,
   admission, fenced attempts, parallel branches, durable checkout keys/queue/leases/ownership,
@@ -178,6 +184,12 @@ fail if a required prerequisite is missing; no silent skip for required real evi
 
 ## Policy, limits and security details
 
+- **Trusted workflow source:** workflow source is trusted like `hc` workers and can exercise
+  operator authority; `node:vm` is deterministic replay, not a security boundary. Never run
+  untrusted workflows. Supervised helpers retain minimal environment (no RPC token), private work
+  directory, bounded frames, CPU/wall/heap/sampled RSS limits, termination/fail-closed monitoring,
+  import checks, `Math.random` rejection and `Date`/`Intl`/`performance` VM restrictions; frozen
+  artifacts/history/versions/budgets/resume and worker policy are unchanged.
 - `<v2-home>/policy.json`: strict JSON (`version: 1`, required `allowedProjectRoots`, `roles`,
   `workers`, `approvals`, `limits` plus optional `commands`), `0600` regular non-symlink <=64 KiB
   in a `0700` owned real home. Unknown/missing required keys fail `policy_invalid`; commands

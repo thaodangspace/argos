@@ -2,9 +2,17 @@
 
 Argos v2 is a durable TypeScript workflow engine for `hc` (herdr-core) workers. An author writes
 one TypeScript module that imports only `@thaodangspace/argos-sdk`; the v2 CLI submits it to a
-private local auto-daemon; the daemon compiles/evaluates it in an isolated helper and owns one
+private local auto-daemon; the daemon compiles/evaluates it in a supervised helper and owns one
 pi-durable SQLite history. **Approved scope 2026-12-24: `hc` is the only backend. Paseo and Rex
 ports are deferred; there is no v1 YAML engine, browser UI or schedule startup in the v2 packages.**
+
+**Trusted workflow source (#50, 2026-12-30).** Workflow source is trusted like `hc` workers and can
+exercise operator authority; never run untrusted workflows. `node:vm` is used for deterministic
+replay, not as a security boundary. Compile, schema extraction and replay run in separate
+supervised Node helper processes without OS sandboxing, root or AppArmor changes; minimal
+environment (no RPC token), bounded frames, CPU/wall/heap and sampled tree RSS limits, termination
+and fail-closed monitoring, determinism restrictions and frozen-artifact/history compatibility are
+retained. There is no optional sandbox mode or silent fallback.
 
 ## Processes
 
@@ -15,7 +23,7 @@ author / operator
 argos CLI (RPC/offline client) ── authenticated private Unix socket ──► v2 auto-daemon
                                                                           ├─ pi-durable + SQLite (one writer)
                                                                           │    argos.sqlite (0600 in 0700 home)
-                                                                          ├─ isolated compile/eval helper (OS-confined)
+                                                                          ├─ supervised compile/eval helper (trusted source)
                                                                           └─ durable worker tasks ──► hc terminals
                                                                                  (through shared src/hc transport)
 ```
@@ -24,7 +32,7 @@ argos CLI (RPC/offline client) ── authenticated private Unix socket ──�
 |---|---|---|
 | `argos` CLI | argument parsing, source read/stdin, local input/duration validation, RPC calls, stdout JSON/JSONL, stderr diagnostics, detached daemon spawn in `src/v2/spawn.ts` | open SQLite, import durable/adapter runtime, create sockets itself, run workflow source, store credentials on argv |
 | v2 daemon (`argos daemon __serve`) | the v2 home lock, SQLite, state transitions, authorization, budget reservations, work tasks, gates/timers, bounded event stream, private Unix socket, per-home token | let CLI or helper decide authority/transitions or open its database; start v1 commands or touch v1 state |
-| isolated helper | TypeScript compilation/schema extraction and deterministic `node:vm` evaluation inside an OS confinement profile; private pipes to one invocation | filesystem/network/environment/subprocess/real clock/randomness; hold the RPC token or database; decide run/task IDs |
+| supervised helper | TypeScript compilation/schema extraction and deterministic `node:vm` evaluation in a separate Node process with fixed minimal env, private work directory and bounded frames; private pipes to one invocation (`node:vm` is not a security boundary; workflow source is trusted) | hold the RPC token or database; decide run/task IDs; provide ambient filesystem/network/environment/subprocess/real clock/randomness inside the deterministic VM context |
 | `hc` worker | the operator's trusted work inside one terminal | enforce read-only or worktree isolation (`enforcesReadOnly: false`, `enforcesWorktreeIsolation: false`; `read-only`/`shared-checkout` are trusted intent only); receive credentials through Argos records |
 
 The v2 development entry is `packages/cli/dist/index.js` and is the public `argos` bin. `validate`
@@ -42,7 +50,7 @@ daemon is down.
 | Workspace | Package | Contents |
 |---|---|---|
 | `packages/sdk` | `@thaodangspace/argos-sdk` | `workflow`, restricted serializable `z` subset, `ctx.agent`/`ctx.parallel`/`ctx.gate`/`ctx.sleep`/`ctx.exec`, typed errors; zero runtime dependencies and no Node/daemon imports |
-| `packages/core` | `@thaodangspace/argos-core` | `src/v2/**` (contracts, home/policy/limits, durable admission/history/worker/parallel/gates/sleep, evaluator bridge/compiler/supervisor/captures, platform confinement/lock/socket/helper, daemon owner/server/auth/lifecycle, RPC protocol/client/summary/stream/wait, hc and local-command adapters) plus reviewed shared `src/hc/{port,client,catalog}.ts`; stripped v1 trees are absent |
+| `packages/core` | `@thaodangspace/argos-core` | `src/v2/**` (contracts, home/policy/limits, durable admission/history/worker/parallel/gates/sleep, evaluator bridge/compiler/supervisor/captures, platform supervision/native/helper/lock/socket, daemon owner/server/auth/lifecycle, RPC protocol/client/summary/stream/wait, hc and local-command adapters) plus reviewed shared `src/hc/{port,client,catalog}.ts`; stripped v1 trees are absent |
 | `packages/cli` | `@thaodangspace/argos` | `src/index.ts` public entry, `src/v2/**` dispatcher/connect/run/inspect/control/wait/watch/gates/validate/output/source/spawn; no v1 commands, templates or UI |
 
 Core publishes only the package identity (`PACKAGE_NAME`) and five explicit v2 subpaths:
@@ -95,20 +103,27 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    ID and the caller's resolved real cwd. The daemon re-reads `<v2-home>/policy.json` (version 1;
    six required keys plus optional `commands`, `0600`, <=64 KiB); `hc` is the only accepted executor
    and `hc/<template>` the only target; approved commands freeze their `argv`/`timeoutMs`/`write`/
-   `allowArgs` definitions. Role lookup is own-key on a null-prototype map. It validates input JSON locally and
-   against the isolated input schema, checks source/input/schema/event limits and `requireCostCap`
+   `allowArgs` definitions. Role and command lookup are own-key on a null-prototype map. It validates
+   input JSON locally and against the validated input schema, checks source/input/schema/event limits
+   and `requireCostCap`
    refusal, computes a home-scoped request digest over source digest + real project + canonical
    input + normalized options (never compiler output or policy revision), and returns an existing
    receipt only after authenticating and reauthorizing the project. Same request ID + changed payload
    is `request_conflict`.
-2. **Isolated compile/schema extraction:** the helper never runs in CLI or daemon process. It
-   resolves only the pinned SDK/compiler assets (no project modules/tsconfig/plugins), enforces the
-   restricted syntax/import/schema/await/capture policy, fixes locale/timezone, and is confined by a
-   macOS Seatbelt profile or Linux user/mount/PID/network namespaces + minimal chroot + seccomp
-   process-creation filter, with OS CPU (`evalCpuMs`), wall (`evalWallMs`), compile timeout, I/O
-   frame bounds and a sampled 256 MiB aggregate workload-tree RSS monitor (operator decision B; not
-   a hard cap, fail closed when accounting is unavailable). Validation/schema extraction cannot
-   perform effects.
+2. **Supervised compile/schema extraction:** the helper never runs in CLI or daemon process, and
+   workflow source is trusted like `hc` workers (`node:vm` is deterministic replay, not a security
+   boundary; never run untrusted workflows). It resolves only the pinned SDK/compiler assets (no
+   project modules/tsconfig/plugins), enforces the restricted syntax/import/schema/await/capture
+   policy, fixes locale/timezone, and runs as a separate supervised Node process with fixed minimal
+   environment (no RPC token), private per-run work/tool directory, bounded single-use frames,
+   OS CPU (`evalCpuMs` via `/bin/sh` `ulimit -t` for evaluation), wall (`evalWallMs`) and compile
+   timeouts, V8 heap limits, a sampled 256 MiB aggregate workload-tree RSS monitor behind a
+   pre-execution barrier (operator decision B; not a hard cap, fail closed when accounting is
+   unavailable) and fail-closed termination. No OS sandbox, namespaces/chroot/mounts/seccomp,
+   root or AppArmor changes are used, and there is no optional sandbox mode or silent fallback. A C
+   compiler and Node-API headers are required at runtime for the shipped `assets/v2/native.c`
+   lock/RSS-monitor addon (compiled in an unprivileged private temp dir and unlinked after load).
+   Validation/schema extraction cannot perform effects.
 3. **Atomic commit:** one pi-durable commit writes the transactional artifact document keyed by
    canonical artifact digest, root task, run document (frozen input/options/project/versions/policy
    snapshot/role mapping/effective limits), initial event/cursor, run-index entry and request
@@ -224,6 +239,12 @@ event 8 KiB/500 queued (terminal reserve reserved before dispatch), 100 operatio
 3 concurrent workers/run, 6/home, 2 attempts/call, 16 pending gates, 30 min/attempt, 24 h run
 deadline, 2 s CPU/5 s eval wall/30 s compile, and sampled 256 MiB workload-tree RSS. Oversized
 values are rejected, never truncated.
+
+Workflow source is trusted like `hc` workers and can exercise operator authority; `node:vm` is for
+deterministic replay, not a security boundary, and supervised helper limits are resource/robustness
+controls rather than host confinement. Never run untrusted workflows; there is no optional sandbox
+mode or silent fallback. Retained import checks, `Math.random` rejection and `Date`/`Intl`/
+`performance` VM restrictions remain deterministic-replay controls, not an isolation claim.
 
 Private data (source, compiled artifact, input schema/input/options, prompts, results, history,
 failed-attempt details, receipts, gate records) remains in the private SQLite store; public

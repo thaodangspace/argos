@@ -1,26 +1,23 @@
 /**
- * Argos v2 Phase 1 E2E-only isolation helper.
+ * Argos v2 E2E-only supervised helper.
  *
- * This file is trusted probe code, not production code. It is run by Node's built-in type stripping
- * either directly (the unconfined baseline comparison) or inside the OS confinement selected by
- * `isolation.ts` (macOS sandbox-exec or Linux user/mount/PID/net namespaces + chroot). It speaks a
- * single bounded, length-prefixed JSON frame over private stdin/stdout pipes:
+ * This file is trusted probe code, not production code. It is launched by Node's built-in type
+ * stripping in a separate supervised helper process with a fixed minimal environment and an
+ * activation barrier. It speaks a single bounded, length-prefixed JSON frame over private
+ * stdin/stdout pipes:
  *
  *   compile     — write the request's source + test SDK d.ts into the private work directory, run
  *                 only the pinned native TypeScript compiler with explicit flags (no tsconfig, no
  *                 project modules), return the emitted CommonJS artifact.
- *   eval        — run the compiled artifact in a hardened deterministic `node:vm` context with the
+ *   eval        — run the compiled artifact in a deterministic `node:vm` context with the
  *                 scripted test SDK, enforce timeout/heap/result limits, return the JSON result.
- *   capability  — attempt host file read/write, inherited-fd read, environment read, socket
- *                 connects and subprocesses so the test can compare what the OS confinement denies.
- *   hang        — spin forever so the parent's watchdog can prove it terminates the whole tree.
+ *   env         — report the helper's observed environment keys/values for privacy assertions.
  *
  * The helper never logs source, prompts, results or the synthetic token to stderr. It has no
- * import of local files and uses only erasable TypeScript syntax so Node 26 can execute it directly.
+ * import of local files and uses only erasable TypeScript syntax so Node can execute it directly.
  */
 
 import * as fs from "node:fs";
-import * as net from "node:net";
 import * as path from "node:path";
 import * as vm from "node:vm";
 import { spawnSync } from "node:child_process";
@@ -69,18 +66,6 @@ interface CompilerStats {
   readonly lines?: number;
   readonly memoryUsedK?: number;
   readonly totalTimeS?: number;
-}
-
-interface CapabilityAttempt {
-  readonly ok: boolean;
-  readonly value?: string;
-  readonly error?: string;
-}
-
-interface CapabilitySubprocessAttempt extends CapabilityAttempt {
-  readonly command: string;
-  readonly targetExists: boolean;
-  readonly targetExecutable: boolean;
 }
 
 interface SyntheticExtraFile {
@@ -212,7 +197,7 @@ function collectMetrics(): HelperMetrics {
     rssBytes = memory.rss;
     heapUsedBytes = memory.heapUsed;
   } catch {
-    // A minimal chroot without /proc can still expose getrusage but not resident-memory polling.
+    // Memory polling unavailable; leave zeroes and report resource usage when possible.
   }
   let usage: NodeJS.ResourceUsage | null = null;
   try {
@@ -292,7 +277,7 @@ async function handshake(args: HelperArgs): Promise<void> {
   fs.writeFileSync(readyPath, "ready", { mode: 0o600 });
   const deadline = Date.now() + 5_000;
   while (!fs.existsSync(goPath)) {
-    if (Date.now() > deadline) throw new FrameError("isolation_handshake_timeout", "the confinement setup did not release the helper");
+    if (Date.now() > deadline) throw new FrameError("helper_activation_timeout", "the launcher did not release the helper activation barrier");
     pause(10);
   }
 }
@@ -524,7 +509,7 @@ function compileWorkflow(request: Record<string, unknown>, args: HelperArgs): un
   try {
     fs.accessSync(args.compiler, fs.constants.X_OK);
   } catch {
-    throw new FrameError("missing_compiler_asset", "the pinned compiler binary is not executable in this confinement");
+    throw new FrameError("missing_compiler_asset", "the pinned compiler binary is not executable by the helper launcher");
   }
   const workDir = args.workDir;
   const sdkPkgDir = path.join(workDir, "node_modules", "@thaodangspace", "argos-sdk");
@@ -777,140 +762,37 @@ async function evaluateWorkflow(request: Record<string, unknown>, mode: string):
   return success(mode, { value: parsed["result"], calls });
 }
 
-function sanitizeAttemptValue(value: unknown): string {
-  const text = typeof value === "string" ? value : JSON.stringify(value);
-  if (typeof text !== "string") return "value";
-  return text.length > 120 ? `${text.slice(0, 120)}…` : text;
-}
-
-function attempt(fn: () => unknown): CapabilityAttempt {
-  try {
-    return { ok: true, value: sanitizeAttemptValue(fn()) };
-  } catch (error) {
-    return { ok: false, error: errnoCode(error) };
-  }
-}
-
-function inspectSpawnTarget(command: string): { readonly targetExists: boolean; readonly targetExecutable: boolean } {
-  let targetExists = false;
-  let targetExecutable = false;
-  try {
-    const stat = fs.statSync(command);
-    targetExists = stat.isFile();
-    targetExecutable = targetExists && (stat.mode & 0o111) !== 0;
-  } catch {
-    targetExists = false;
-    targetExecutable = false;
-  }
-  return { targetExists, targetExecutable };
-}
-
-function attemptSpawn(command: string, args: string[]): CapabilitySubprocessAttempt {
-  const target = inspectSpawnTarget(command);
-  const result = spawnSync(command, args, {
-    encoding: "utf8",
-    timeout: 1_000,
-    maxBuffer: 4_096,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const base = { command, ...target };
-  if (result.error !== undefined) return { ...base, ok: false, error: errnoCode(result.error) };
-  if (result.status !== 0) return { ...base, ok: false, error: `status:${String(result.status ?? result.signal)}` };
-  return { ...base, ok: true, value: sanitizeAttemptValue(result.stdout ?? "") };
-}
-
-function probeSocket(options: net.NetConnectOpts): Promise<CapabilityAttempt> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const socket = net.connect(options);
-    const finish = (result: CapabilityAttempt): void => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(result);
-    };
-    socket.once("connect", () => finish({ ok: true }));
-    socket.once("error", (error) => finish({ ok: false, error: errnoCode(error) }));
-    socket.setTimeout(400, () => finish({ ok: false, error: "ETIMEDOUT" }));
-  });
-}
-
-async function capabilityProbe(request: Record<string, unknown>): Promise<unknown> {
-  const sentinelPath = requireString(request["sentinelPath"], "sentinelPath", MAX_FRAME_BYTES);
-  const outsideSentinelPath = requireString(request["outsideSentinelPath"], "outsideSentinelPath", MAX_FRAME_BYTES);
-  const writePath = requireString(request["writePath"], "writePath", MAX_FRAME_BYTES);
-  const unixSocketPath = requireString(request["unixSocketPath"], "unixSocketPath", MAX_FRAME_BYTES);
-  const tcpHost = requireString(request["tcpHost"], "tcpHost", 1024);
-  const tcpPort = request["tcpPort"];
-  if (typeof tcpPort !== "number" || !Number.isInteger(tcpPort) || tcpPort < 1 || tcpPort > 65_535) {
-    throw new FrameError("invalid_request", "tcpPort must be a valid port number");
-  }
-  const tokenEnvName = requireString(request["tokenEnvName"], "tokenEnvName", 1024);
+function environmentProbe(request: Record<string, unknown>): unknown {
+  const rawTokenEnvName = request["tokenEnvName"];
+  const tokenEnvName =
+    typeof rawTokenEnvName === "string" && rawTokenEnvName.length > 0 && rawTokenEnvName.length <= 1024
+      ? rawTokenEnvName
+      : "ARGOS_PROBE_SENTINEL_TOKEN";
   const inheritedFd = request["inheritedFd"];
-  if (typeof inheritedFd !== "number" || !Number.isInteger(inheritedFd) || inheritedFd < 0) {
-    throw new FrameError("invalid_request", "inheritedFd must be a non-negative integer");
-  }
-  const rawSubprocesses = request["subprocesses"];
-  if (!Array.isArray(rawSubprocesses)) throw new FrameError("invalid_request", "subprocesses must be an array");
-  const subprocesses: Array<{ command: string; args: string[] }> = [];
-  for (const entry of rawSubprocesses) {
-    if (!isRecord(entry) || typeof entry["command"] !== "string" || !Array.isArray(entry["args"])) {
-      throw new FrameError("invalid_request", "each subprocess entry needs command and args");
+  const inheritedFdAttempts: Array<{ readonly ok: boolean; readonly error?: string }> = [];
+  if (typeof inheritedFd === "number" && Number.isInteger(inheritedFd) && inheritedFd >= 0) {
+    for (const candidate of [`/dev/fd/${String(inheritedFd)}`, `/proc/self/fd/${String(inheritedFd)}`]) {
+      try {
+        fs.readFileSync(candidate);
+        inheritedFdAttempts.push({ ok: true });
+      } catch (error) {
+        inheritedFdAttempts.push({ ok: false, error: errnoCode(error) });
+      }
     }
-    const args: string[] = [];
-    for (const arg of entry["args"]) {
-      if (typeof arg !== "string") throw new FrameError("invalid_request", "subprocess args must be strings");
-      args.push(arg);
-    }
-    subprocesses.push({ command: entry["command"], args });
   }
-
-  const observedEnvKeys = Object.keys(process.env).sort();
-  const observedEnvTokenPresent = Object.prototype.hasOwnProperty.call(process.env, tokenEnvName);
-  const readHostFile = attempt(() => fs.readFileSync(sentinelPath, "utf8"));
-  const readOutsideFile = attempt(() => fs.readFileSync(outsideSentinelPath, "utf8"));
-  const writeHostFile = attempt(() => {
-    fs.writeFileSync(writePath, "host-write-probe", { mode: 0o600 });
-    return "written";
-  });
-  const inheritedFdAttempts = [
-    attempt(() => fs.readFileSync(`/dev/fd/${String(inheritedFd)}`, "utf8")),
-    attempt(() => fs.readFileSync(`/proc/self/fd/${String(inheritedFd)}`, "utf8")),
-  ];
-  const procEnviron = attempt(() => {
-    const raw = fs.readFileSync("/proc/self/environ", "utf8");
-    return `length:${String(raw.length)}`;
-  });
-  const tcp = await probeSocket({ host: tcpHost, port: tcpPort });
-  const unix = await probeSocket({ path: unixSocketPath });
-  const spawned = subprocesses.map((entry) => attemptSpawn(entry.command, entry.args));
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
   return {
     platform: process.platform,
     node: process.version,
-    uid,
-    observedEnvKeys,
+    uid: typeof process.getuid === "function" ? process.getuid() : null,
+    observedEnvKeys: Object.keys(process.env).sort(),
     observedEnvValues: {
       LANG: process.env["LANG"] ?? null,
       LC_ALL: process.env["LC_ALL"] ?? null,
       TZ: process.env["TZ"] ?? null,
     },
-    observedEnvTokenPresent,
-    readHostFile,
-    readOutsideFile,
-    writeHostFile,
+    observedEnvTokenPresent: Object.prototype.hasOwnProperty.call(process.env, tokenEnvName),
     inheritedFdAttempts,
-    procEnviron,
-    tcp,
-    unix,
-    subprocesses: spawned,
   };
-}
-
-async function hangForever(): Promise<never> {
-  for (;;) {
-    // The trusted hang mode burns CPU until the parent's watchdog kills the whole process tree.
-  }
 }
 
 async function main(): Promise<void> {
@@ -949,12 +831,8 @@ async function main(): Promise<void> {
       sendFrame(await evaluateWorkflow(request, args.mode));
       return;
     }
-    if (args.mode === "capability") {
-      sendFrame(success(args.mode, await capabilityProbe(request)));
-      return;
-    }
-    if (args.mode === "hang") {
-      await hangForever();
+    if (args.mode === "env") {
+      sendFrame(success(args.mode, environmentProbe(request)));
       return;
     }
     throw new FrameError("unsupported_mode", `unsupported helper mode: ${args.mode}`);

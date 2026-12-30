@@ -1,5 +1,5 @@
 /**
- * Phase 9 end-to-end history tests with the real isolated replay helper and real SIGKILL.
+ * Phase 9 end-to-end history tests with the real supervised replay helper and real SIGKILL.
  *
  * One owner process is killed at named durable barriers (before intent, after intent and after
  * settlement); a fresh host resumes the same home, replays committed values without relaunching
@@ -14,12 +14,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { ArtifactVersions } from "../../../src/v2/contracts.js";
+import {
+  validateArtifactEnvelope,
+  type ArtifactVersions,
+} from "../../../src/v2/contracts.js";
 import type { WorkerPortResult } from "../../../src/v2/adapters/port.js";
+import { createArtifactEnvelope } from "../../../src/v2/evaluator/artifact.js";
 import { V2Host, type V2HostOptions } from "../../../src/v2/durable/host.js";
+import { validateHistoryDocument } from "../../../src/v2/durable/history.js";
+import { canonicalJsonDigest } from "../../../src/v2/json.js";
 import { V2_PROPOSED_LIMITS } from "../../../src/v2/limits.js";
-import { cleanupNativeMonitorCache } from "../../../src/v2/platform/isolation.js";
+import { cleanupNativeMonitorCache } from "../../../src/v2/platform/native.js";
 import { createTestWorkerPort } from "../../v2/fakes/worker.js";
+import { preSandboxRemovalFixture } from "./fixtures/pre-sandbox-removal.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
 const hostModuleUrl = pathToFileURL(join(repoRoot, "packages/core/dist/v2/durable/host.js")).href;
@@ -329,6 +336,34 @@ function testRespond(request: { readonly role: string; readonly args: unknown })
     return { status: "settled", value: { blocked: false, summary: "clear" } };
   }
   return { status: "failed", failure: { code: "operation_failed", message: "unknown role" } };
+}
+
+async function waitForGateFrontier(host: V2Host, runId: string): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const history = await host.getHistory(runId);
+    if (
+      history !== undefined &&
+      history.entries.length === 2 &&
+      history.entries[0]?.status === "settled" &&
+      history.entries[1]?.kind === "gate" &&
+      history.entries[1]?.status === "pending"
+    ) {
+      return;
+    }
+    if (Date.now() > deadline) throw new Error(`timed out waiting for gate frontier of ${runId}`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+async function waitForHistoryDigest(host: V2Host, runId: string, digest: string): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const history = await host.getHistory(runId);
+    if (history !== undefined && canonicalJsonDigest(history) === digest) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for resumed history digest of ${runId}`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 async function waitForDone(host: V2Host, runId: string): Promise<NonNullable<Awaited<ReturnType<V2Host["getRunState"]>>>> {
@@ -709,4 +744,131 @@ describe("v2 Phase 9 real-helper history across SIGKILL", () => {
     120_000,
   );
 
+  it(
+    "resumes the frozen pre-sandbox-removal artifact across reopen without relaunching the settled operation",
+    async () => {
+      const fixture = makeFixture({ planner: { executor: "hc", target: "hc/planner" } });
+      const capturedArtifact = validateArtifactEnvelope(
+        JSON.parse(JSON.stringify(preSandboxRemovalFixture.artifact)) as never,
+      );
+      expect(canonicalJsonDigest(capturedArtifact)).toBe(preSandboxRemovalFixture.artifactDigest);
+      expect(capturedArtifact.source.content).toBe(preSandboxRemovalFixture.source);
+      expect(capturedArtifact.compiled.content).toBe(preSandboxRemovalFixture.artifact.compiled.content);
+      const capturedHistory = validateHistoryDocument(
+        JSON.parse(JSON.stringify(preSandboxRemovalFixture.completedHistory)) as unknown,
+        preSandboxRemovalFixture.runId,
+      );
+      expect(canonicalJsonDigest(capturedHistory)).toBe(
+        preSandboxRemovalFixture.provenance.completedHistoryDigest,
+      );
+      const derivedArtifact = createArtifactEnvelope({
+        source: capturedArtifact.source.content,
+        compiled: capturedArtifact.compiled.content,
+        inputSchema: capturedArtifact.inputSchema,
+        versions: { ...capturedArtifact.versions, runtime: process.version },
+      });
+      const plannerPort = createTestWorkerPort({
+        executor: "hc",
+        ledgerPath: fixture.ledgerPath,
+        respond: async (request) => {
+          if (request.role === "planner") return { status: "settled", value: { area: "auth" } };
+          return { status: "failed", failure: { code: "operation_failed", message: "unknown role" } };
+        },
+      });
+      const firstHost = await V2Host.open({
+        home: fixture.home,
+        clock: { now: () => NOW },
+        authenticate: () => undefined,
+        adapters: { hc: plannerPort },
+        artifactProvider: async (source) => {
+          expect(source).toBe(preSandboxRemovalFixture.source);
+          return JSON.parse(JSON.stringify(derivedArtifact)) as typeof derivedArtifact;
+        },
+        workerPollMs: 1,
+      });
+      let runId = "";
+      let waitingHistoryDigest = "";
+      let waitingArtifactDigest = "";
+      try {
+        const admitted = await firstHost.admit({
+          requestId: preSandboxRemovalFixture.requestId,
+          source: preSandboxRemovalFixture.source,
+          cwd: fixture.project,
+          input: preSandboxRemovalFixture.input,
+        });
+        runId = admitted.runId;
+        await waitForGateFrontier(firstHost, runId);
+        expect(plannerPort.calls.map((call) => call.role)).toEqual(["planner"]);
+        const waitingHistory = await firstHost.getHistory(runId);
+        expect(waitingHistory?.entries.map((entry) => [entry.kind, entry.status])).toEqual([
+          ["agent", "settled"],
+          ["gate", "pending"],
+        ]);
+        expect(waitingHistory).toBeDefined();
+        if (waitingHistory === undefined) return;
+        waitingHistoryDigest = canonicalJsonDigest(waitingHistory);
+        const run = await firstHost.getRun(runId);
+        waitingArtifactDigest = run?.artifactDigest ?? "";
+        const artifact = await firstHost.getArtifact(waitingArtifactDigest);
+        expect(artifact?.source.content).toBe(preSandboxRemovalFixture.source);
+        expect(artifact?.compiled.content).toBe(capturedArtifact.compiled.content);
+        expect(artifact?.versions).toEqual({
+          ...capturedArtifact.versions,
+          runtime: process.version,
+        });
+        const gates = await firstHost.listRunGates(runId);
+        expect(gates).toHaveLength(1);
+        expect(gates[0]?.status).toBe("pending");
+      } finally {
+        await firstHost.close();
+      }
+
+      // Edit the source while parked; reopening must replay the frozen artifact without compiling.
+      writeFileSync(fixture.sourceFile, EDITED_SOURCE, { mode: 0o600 });
+      const reopenPort = createTestWorkerPort({
+        executor: "hc",
+        ledgerPath: fixture.ledgerPath,
+        respond: async () => ({
+          status: "failed",
+          failure: { code: "operation_failed", message: "settled operation must not relaunch" },
+        }),
+      });
+      const reopened = await V2Host.open({
+        home: fixture.home,
+        clock: { now: () => NOW + 100_000 },
+        authenticate: () => undefined,
+        adapters: { hc: reopenPort },
+        artifactProvider: async () => {
+          throw new Error("resume must not recompile the frozen artifact");
+        },
+        workerPollMs: 1,
+      });
+      openHosts.add(reopened);
+      try {
+        await waitForHistoryDigest(reopened, runId, waitingHistoryDigest);
+        expect(reopenPort.calls).toEqual([]);
+        expect(ledgerRecords(fixture.ledgerPath)).toHaveLength(1);
+        const gates = await reopened.listRunGates(runId);
+        expect(gates).toHaveLength(1);
+        expect(gates[0]?.status).toBe("pending");
+        const run = await reopened.getRun(runId);
+        expect(run?.artifactDigest).toBe(waitingArtifactDigest);
+        const artifact = await reopened.getArtifact(run?.artifactDigest ?? "");
+        expect(artifact?.source.content).toBe(preSandboxRemovalFixture.source);
+        expect(artifact?.compiled.content).toBe(capturedArtifact.compiled.content);
+        await reopened.decideGate(runId, gates[0]?.gateId ?? "", "accept");
+        const terminal = await waitForDone(reopened, runId);
+        expect(terminal.status).toBe("completed");
+        expect(terminal.result?.value).toEqual({
+          plan: { area: "auth" },
+          decision: "accept",
+        });
+        expect(reopenPort.calls).toEqual([]);
+        expect(ledgerRecords(fixture.ledgerPath)).toHaveLength(1);
+      } finally {
+        await closeHost(reopened);
+      }
+    },
+    120_000,
+  );
 });

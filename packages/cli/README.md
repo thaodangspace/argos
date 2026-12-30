@@ -2,8 +2,8 @@
 
 Argos v2 turns one TypeScript workflow module into a durable run. An agent writes a program that
 imports only `@thaodangspace/argos-sdk`, submits it with one CLI call (`argos run`), and exits.
-A private local auto-daemon owns the run in SQLite, evaluates the frozen artifact through an
-isolated helper, and dispatches worker calls to **herdr-core (`hc`)** terminals. A different agent
+A private local auto-daemon owns the run in SQLite, evaluates the frozen artifact through a
+supervised helper, and dispatches worker calls to **herdr-core (`hc`)** terminals. A different agent
 or a human can inspect the same run later with `argos status`, `argos wait`, `argos watch`,
 `argos gates` and `argos decide`.
 
@@ -13,15 +13,29 @@ layer in the v2 packages. v1 state (`~/.argos/argos.sqlite`, `token`, `serve.pid
 schedules) is never read, migrated, repaired, chmodded or deleted by v2; a v1 installation must be
 drained or stopped separately. No release of these packages is authorized by this checkout.
 
+**Trusted workflow source (#50, 2026-12-30):** workflow source is trusted like `hc` workers and
+can exercise the operator's authority; never run untrusted workflows. `node:vm` is used for
+deterministic replay, not as a security boundary. Compilation, schema extraction and replay run
+in separate supervised Node helper processes with a minimal environment, a private work directory,
+bounded frames, CPU/wall/heap and sampled tree RSS limits, termination and fail-closed monitoring;
+there is no optional sandbox mode or silent fallback.
+
 ## Requirements
 
 - **Node.js `>=22.19.0`** (`package.json`, every workspace manifest, the version guard and the
   contracts share this floor).
-- **macOS or Linux** (Windows is refused). Workflow compilation and evaluation run in an
-  OS-confined helper: macOS uses a Seatbelt/sandbox-exec profile; Linux uses user/mount/PID/network
-  namespaces plus a minimal chroot and seccomp process-creation filter. A C compiler and Node-API
-  headers are needed at runtime for the shipped native monitor/lock addon. Unsupported hosts fail
-  closed (`unsupported_platform`/`isolation_unavailable`); there is no unconfined fallback.
+- **macOS or Linux** (Windows is refused). Workflow source is trusted like `hc` workers and can
+  exercise operator authority; never run untrusted workflows. `node:vm` is for deterministic
+  replay, not a security boundary. Compilation, schema extraction and replay run in separate
+  supervised Node helper processes with a fixed minimal environment (no RPC token), a private work
+  directory, bounded frames, CPU/wall/heap limits, a sampled workload-tree RSS monitor,
+  termination and fail-closed monitoring. There is no OS sandbox, optional sandbox mode or silent
+  fallback, and no root, AppArmor or other system changes are needed. A C compiler and Node-API
+  headers are needed at runtime for the shipped native lock/RSS-monitor addon (`assets/v2/native.c`,
+  compiled in a private temp directory and unlinked after load). Import checks, `Math.random`
+  rejection and VM restrictions including `Date`, `Intl` and `performance` are preserved.
+  Unsupported hosts, missing pinned assets or unavailable accounting fail closed
+  (`unsupported_platform`/`isolation_unavailable`/`resource_monitor_unavailable`).
 - **herdr-core (`hc`) 0.1.23** for real worker calls, with one deterministic or operator template
   installed. `hc` workers run with the operator's local authority; `read-only` and
   `shared-checkout` are trusted-worker intents, not enforced sandboxes, and `isolated-worktree` is
@@ -251,7 +265,7 @@ read-only enforcement. See [`docs/v2-clean-start.md`](docs/v2-clean-start.md),
 1. `argos run` reads the source once, resolves the caller's real `cwd`, and sends source, input
    and request ID over the authenticated private Unix socket to one auto-daemon per v2 home.
 2. The daemon authorizes the real project and roles against the current operator policy, compiles
-   and schema-extracts the source in the isolated helper, and commits the frozen artifact, input,
+   and schema-extracts the source in the supervised helper, and commits the frozen artifact, input,
    versions, policy snapshot, run, root task, index entry, first event and request receipt in one
    pi-durable SQLite transaction. Identical request payloads replay the original run; changed
    payloads fail `request_conflict`.
@@ -269,11 +283,16 @@ read-only enforcement. See [`docs/v2-clean-start.md`](docs/v2-clean-start.md),
 
 - **hc only:** roles deserialize only with `"executor": "hc"` and canonical `hc/<template>`
   targets. Runtime target validation repeats the same rule before any external call.
-- **Trusted workers only:** `workers.trust` is `"trusted"`; `write` is `"read-only"`,
-  `"shared-checkout"` or `"isolated-worktree"`. `hc` accepts read-only and (candidate) exclusive
-  shared-checkout under an admitted matching owner; both enforcement flags remain false and
-  isolated-worktree is refused. A Git worktree separates checkouts; it is not a sandbox. `hc`
-  workers run with the operator's local authority, so only run trusted workflows.
+- **Trusted workflow source and workers:** workflow source is trusted like `hc` workers and can
+  exercise the operator's authority; never run untrusted workflows. `node:vm` is for deterministic
+  replay, not a security boundary. The supervised helper withholds ambient APIs for determinism and
+  bounds CPU, wall time, heap, sampled tree RSS and frames with fail-closed monitoring, but it is
+  not an OS sandbox and there is no optional sandbox mode or silent fallback. `workers.trust` is
+  `"trusted"`; `write` is `"read-only"`, `"shared-checkout"` or `"isolated-worktree"`. `hc`
+  accepts read-only and (candidate) exclusive shared-checkout under an admitted matching owner;
+  both enforcement flags remain false and isolated-worktree is refused. A Git worktree separates
+  checkouts; it is not a sandbox. `hc` workers run with the operator's local authority, so only run
+  trusted workflows.
 - **Voluntary gates only:** mandatory human approval is refused because a shared local account
   and token cannot prove human identity.
 - **Finite limits:** every limit is a positive integer at or below the approved ceiling; request
@@ -324,7 +343,7 @@ for a separately authorized v2 release is SDK → core → CLI behind the versio
 | Workspace | Package | Role |
 |---|---|---|
 | `packages/sdk` | `@thaodangspace/argos-sdk` | author SDK (`workflow`, restricted serializable `z`, `ctx.parallel`, `ctx.agent`, `ctx.gate`, `ctx.sleep`, `ctx.exec`, typed errors); no Node/adapter/runtime imports |
-| `packages/core` | `@thaodangspace/argos-core` | isolated evaluator assets/helper, policy/home, pi-durable v2 store and replay host, auto-daemon owner, RPC protocol/client, hc worker adapter, local command adapter and shared hc transport/catalog; exports only identity and five narrow v2 subpaths |
+| `packages/core` | `@thaodangspace/argos-core` | supervised evaluator assets/helper, policy/home, pi-durable v2 store and replay host, auto-daemon owner, RPC protocol/client, hc worker adapter, local command adapter and shared hc transport/catalog; exports only identity and five narrow v2 subpaths |
 | `packages/cli` | `@thaodangspace/argos` | `argos` RPC/detached-client executable; the only `node:child_process` user is `src/v2/spawn.ts`; never opens SQLite or network sockets |
 
 Architecture and invariants: [`docs/architecture.md`](docs/architecture.md) ·

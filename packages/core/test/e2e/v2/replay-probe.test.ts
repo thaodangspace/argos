@@ -5,7 +5,7 @@
  *   npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/replay-probe.test.ts
  *
  * Every run uses an isolated temporary home. The workflow is really compiled by the Phase 1 pinned
- * TypeScript compiler and really evaluated inside the Phase 1 OS-confined helper from frozen bytes
+ * TypeScript compiler and really evaluated inside the Phase 1 supervised helper from frozen bytes
  * at every durable wait; no simulated operation trace substitutes for that evaluation. No v1 state,
  * real credential or external executor is used, and every owner/helper/tree and temp home is cleaned.
  */
@@ -46,7 +46,7 @@ import {
   reviewScript,
   validateReplaySource,
 } from "./probes/branch-cases.js";
-import { runIsolatedProbe, type CompileValue, type EvalValue } from "./probes/isolation.js";
+import { runIsolatedProbe, type CompileValue, type EvalValue } from "./probes/supervised.js";
 import {
   type ReplayAdmitInput,
   type ReplayEvaluator,
@@ -189,12 +189,12 @@ function ownerEnvironment(home: string): NodeJS.ProcessEnv {
 function writeOwnerBootstrap(home: string): string {
   const bootstrapPath = join(home, "owner-bootstrap.mjs");
   const replayUrl = pathToFileURL(join(probesDir, "replay.ts")).href;
-  const isolationUrl = pathToFileURL(join(probesDir, "isolation.ts")).href;
+  const supervisedUrl = pathToFileURL(join(probesDir, "supervised.ts")).href;
   writeFileSync(
     bootstrapPath,
     [
       `import { runReplayOwnerMain } from ${JSON.stringify(replayUrl)};`,
-      `import { runIsolatedProbe } from ${JSON.stringify(isolationUrl)};`,
+      `import { runIsolatedProbe } from ${JSON.stringify(supervisedUrl)};`,
       "const evaluator = async (request) => {",
       '  const result = await runIsolatedProbe("eval", request);',
       "  if (!result.ok) return { ok: false, error: result.error };",

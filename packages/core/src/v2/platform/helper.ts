@@ -3,11 +3,12 @@
  *
  * This is the only production module allowed to create operating-system processes. It owns the
  * private pipe lifecycle, bounded output capture, process-group teardown and the sampled
- * workload-tree RSS monitor for one helper launch. The platform confinement code in `isolation.ts`
- * builds the command/args and calls these primitives; no shell, command string or inherited host
- * descriptor is used.
+ * workload-tree RSS monitor for one helper launch. The platform supervisor in `supervised.ts`
+ * builds the command/args and calls these primitives with a fixed minimal environment and no
+ * inherited host descriptors beyond the single request pipe.
  */
 
+import { writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 
 import { V2_LIMITS } from "../contracts.js";
@@ -66,10 +67,15 @@ export interface ManagedChildOptions {
   readonly cwd?: string;
   /** Exactly one length-prefixed request frame written to `requestFd`. */
   readonly requestFrame: Uint8Array;
-  /** 0 (macOS sandbox-exec launcher stdin) or 3 (Linux namespace launcher private fd). */
+  /** 0 (helper stdin pipe) or 3 (private pipe fd). */
   readonly requestFd: 0 | 3;
   readonly timeoutMs: number;
   readonly monitor: ManagedChildMonitorOptions;
+  /**
+   * Optional activation barrier file. Created only after the first valid monitor sample so a
+   * waiting helper (`--handshake`) cannot read its request before accounting is active.
+   */
+  readonly release?: { readonly path: string };
   /** Optional cancellation; aborts the whole process group and reports `aborted`. */
   readonly signal?: AbortSignal;
 }
@@ -132,6 +138,7 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
     let monitorDecisionTimer: ReturnType<typeof setTimeout> | undefined;
     let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
     const state = monitorStateFrom(options.monitor);
+    let released = options.release === undefined;
 
     const clearTimers = (): void => {
       if (watchdogTimer !== undefined) {
@@ -313,6 +320,15 @@ export function spawnManagedChild(options: ManagedChildOptions): Promise<Managed
         state.memoryLimitTriggered = true;
         stopMonitor();
         killGroup();
+        return;
+      }
+      if (!released && options.release !== undefined) {
+        try {
+          writeFileSync(options.release.path, "go\n", { mode: 0o600 });
+          released = true;
+        } catch {
+          failMonitor("helper activation barrier could not be released");
+        }
       }
     };
     if (!aborted) {
