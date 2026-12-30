@@ -50,7 +50,7 @@ export const V2_LIMITS = Object.freeze({
   evalCpuMs: 2_000,
   evalWallMs: 5_000,
   compileMs: 30_000,
-  attemptMs: 1_800_000,
+  attemptMs: 28_800_000,
 } as const);
 
 export type V2LimitKey = keyof typeof V2_LIMITS;
@@ -84,6 +84,11 @@ export function isBoundedCwdPath(value: unknown): value is string {
   );
 }
 
+/** Whether a value is a positive safe-integer per-call attempt timeout in milliseconds. */
+export function isCallTimeoutMs(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
 /** Operator-approved local command (`ctx.exec`) bounds. */
 export const EXEC_COMMAND_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/u;
 export const EXEC_ARGS_LIMIT = 64;
@@ -104,6 +109,13 @@ export const CwdPathSchema = z.string().refine(
     noNul(value),
   { message: "cwd must be a bounded absolute NUL-free path" },
 );
+
+/** Strict schema for an optional per-call attempt timeout in integer milliseconds. */
+export const CallTimeoutMsSchema = z
+  .number()
+  .refine((value) => Number.isSafeInteger(value) && value >= 1, {
+    message: "timeoutMs must be a positive safe integer in milliseconds",
+  });
 
 const ProtocolMajorSchema = z.literal(V2_PROTOCOL_MAJOR);
 const ContractVersionSchema = z.literal(V2_CONTRACT_VERSION);
@@ -409,15 +421,15 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
   const keys = Object.getOwnPropertyNames(value).sort();
   if (
     keys.length < 2 ||
-    keys.length > 4 ||
+    keys.length > 5 ||
     !keys.includes("prompt") ||
     !keys.includes("role")
   ) {
-    invalidAgentArgs("agent arguments must contain only role, prompt and optional write and cwd");
+    invalidAgentArgs("agent arguments must contain only role, prompt and optional write, cwd and timeoutMs");
   }
   for (const key of keys) {
-    if (key !== "role" && key !== "prompt" && key !== "write" && key !== "cwd") {
-      invalidAgentArgs("agent arguments must contain only role, prompt and optional write and cwd");
+    if (key !== "role" && key !== "prompt" && key !== "write" && key !== "cwd" && key !== "timeoutMs") {
+      invalidAgentArgs("agent arguments must contain only role, prompt and optional write, cwd and timeoutMs");
     }
   }
   const prompt = ownAgentArgument(value, "prompt");
@@ -428,8 +440,15 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
   if (typeof prompt !== "string") invalidAgentArgs("agent prompt must be a string");
   const hasWrite = keys.includes("write");
   const hasCwd = keys.includes("cwd");
-  if (!hasWrite && !hasCwd) return { role, prompt };
-  const args: { role: string; prompt: string; write?: AgentWriteIntent; cwd?: string } = { role, prompt };
+  const hasTimeoutMs = keys.includes("timeoutMs");
+  if (!hasWrite && !hasCwd && !hasTimeoutMs) return { role, prompt };
+  const args: {
+    role: string;
+    prompt: string;
+    write?: AgentWriteIntent;
+    cwd?: string;
+    timeoutMs?: number;
+  } = { role, prompt };
   if (hasWrite) {
     const write = ownAgentArgument(value, "write");
     if (!isAgentWriteMode(write)) {
@@ -444,6 +463,13 @@ export function normalizeAgentCommandArgs(value: unknown): AgentCommandArgs {
     }
     args.cwd = cwd;
   }
+  if (hasTimeoutMs) {
+    const timeoutMs = ownAgentArgument(value, "timeoutMs");
+    if (!isCallTimeoutMs(timeoutMs)) {
+      invalidAgentArgs("agent timeoutMs must be a positive safe integer in milliseconds");
+    }
+    args.timeoutMs = timeoutMs;
+  }
   return args;
 }
 
@@ -457,6 +483,7 @@ const AgentArgsSchema = z.strictObject({
   prompt: z.string(),
   write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
   cwd: CwdPathSchema.optional(),
+  timeoutMs: CallTimeoutMsSchema.optional(),
 });
 
 const GateQuestionSchema = z
@@ -494,6 +521,7 @@ export interface ExecCommandArgs {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd?: string;
+  readonly timeoutMs?: number;
 }
 
 function invalidExecArgs(message: string): never {
@@ -509,13 +537,14 @@ export function normalizeExecCommandArgs(value: unknown): ExecCommandArgs {
   const keys = Object.getOwnPropertyNames(value).sort();
   const hasArgs = keys.includes("args");
   const hasCwd = keys.includes("cwd");
-  const expectedLength = 1 + (hasArgs ? 1 : 0) + (hasCwd ? 1 : 0);
+  const hasTimeoutMs = keys.includes("timeoutMs");
+  const expectedLength = 1 + (hasArgs ? 1 : 0) + (hasCwd ? 1 : 0) + (hasTimeoutMs ? 1 : 0);
   if (
     keys.length !== expectedLength ||
     !keys.includes("command") ||
-    keys.some((key) => key !== "command" && key !== "args" && key !== "cwd")
+    keys.some((key) => key !== "command" && key !== "args" && key !== "cwd" && key !== "timeoutMs")
   ) {
-    invalidExecArgs("exec arguments must contain only command and optional args and cwd");
+    invalidExecArgs("exec arguments must contain only command and optional args, cwd and timeoutMs");
   }
   const descriptor = Object.getOwnPropertyDescriptor(value, "command");
   if (descriptor === undefined || !("value" in descriptor)) {
@@ -554,22 +583,41 @@ export function normalizeExecCommandArgs(value: unknown): ExecCommandArgs {
     }
     args = Object.freeze(normalizedArgs) as readonly string[];
   }
-  if (!hasCwd) return Object.freeze({ command, args });
-  const cwdDescriptor = Object.getOwnPropertyDescriptor(value, "cwd");
-  if (cwdDescriptor === undefined || !("value" in cwdDescriptor)) {
-    invalidExecArgs("exec cwd must be an own data property");
+  if (!hasCwd && !hasTimeoutMs) return Object.freeze({ command, args });
+  const normalized: { command: string; args: readonly string[]; cwd?: string; timeoutMs?: number } = {
+    command,
+    args,
+  };
+  if (hasCwd) {
+    const cwdDescriptor = Object.getOwnPropertyDescriptor(value, "cwd");
+    if (cwdDescriptor === undefined || !("value" in cwdDescriptor)) {
+      invalidExecArgs("exec cwd must be an own data property");
+    }
+    const cwd = cwdDescriptor.value;
+    if (!isBoundedCwdPath(cwd)) {
+      invalidExecArgs("exec cwd must be a bounded absolute NUL-free path");
+    }
+    normalized.cwd = cwd;
   }
-  const cwd = cwdDescriptor.value;
-  if (!isBoundedCwdPath(cwd)) {
-    invalidExecArgs("exec cwd must be a bounded absolute NUL-free path");
+  if (hasTimeoutMs) {
+    const timeoutDescriptor = Object.getOwnPropertyDescriptor(value, "timeoutMs");
+    if (timeoutDescriptor === undefined || !("value" in timeoutDescriptor)) {
+      invalidExecArgs("exec timeoutMs must be an own data property");
+    }
+    const timeoutMs = timeoutDescriptor.value;
+    if (!isCallTimeoutMs(timeoutMs)) {
+      invalidExecArgs("exec timeoutMs must be a positive safe integer in milliseconds");
+    }
+    normalized.timeoutMs = timeoutMs;
   }
-  return Object.freeze({ command, args, cwd });
+  return Object.freeze(normalized);
 }
 
 const ExecArgsSchema = z.strictObject({
   command: z.string().regex(EXEC_COMMAND_NAME_PATTERN),
   args: z.array(z.string().max(EXEC_ARG_LENGTH_LIMIT).refine(noNul)).max(EXEC_ARGS_LIMIT).optional(),
   cwd: CwdPathSchema.optional(),
+  timeoutMs: CallTimeoutMsSchema.optional(),
 });
 
 export interface ExecResult {
@@ -724,6 +772,7 @@ export interface AgentCommandArgs {
   readonly prompt: string;
   readonly write?: AgentWriteIntent;
   readonly cwd?: string;
+  readonly timeoutMs?: number;
 }
 export interface GateCommandArgs {
   readonly question: string;
@@ -969,6 +1018,7 @@ const ArtifactVersionsSchema = z.strictObject({
 
 const ArtifactFeaturesSchema = z.strictObject({
   agentOptionsCwd: z.literal(1),
+  agentOptionsTimeoutMs: z.literal(1).optional(),
 });
 
 export const ArtifactEnvelopeSchema = z.strictObject({
@@ -998,6 +1048,8 @@ export interface ArtifactVersions {
 export interface ArtifactFeatures {
   /** Legacy artifacts without this marker keep pre-issue-#52 agent option parsing. */
   readonly agentOptionsCwd: 1;
+  /** Legacy artifacts without this marker keep pre-issue-#53 `timeoutMs` parsing. */
+  readonly agentOptionsTimeoutMs?: 1;
 }
 
 export interface ArtifactEnvelope {

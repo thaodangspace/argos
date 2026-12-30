@@ -1092,7 +1092,7 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
   );
 
   it(
-    "keeps legacy agent options cwd ignored through the real isolated runtime for pre-#52 artifacts",
+    "keeps legacy agent options cwd and timeoutMs ignored through the real isolated runtime for pre-#52 artifacts",
     async () => {
       const base = makeTempRoot("argos-v2-cwd-legacy-e2e-");
       const home = join(base, "v2home");
@@ -1118,7 +1118,7 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         "export default workflow({",
         "  input: z.object({ target: z.string() }),",
         "  async run(ctx, { target }) {",
-        "    const options = { role: 'worker', prompt: 'First', output: z.object({ ok: z.boolean() }), cwd: target };",
+        "    const options = { role: 'worker', prompt: 'First', output: z.object({ ok: z.boolean() }), cwd: target, timeoutMs: 2700000 };",
         "    const first = await ctx.agent(options);",
         "    const second = await ctx.agent({ ...options, prompt: 'Second' });",
         "    return { first, second };",
@@ -1127,7 +1127,7 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         "",
       ].join("\n");
       const current = await validateWorkflowSource(source);
-      expect(current.features).toEqual({ agentOptionsCwd: 1 });
+      expect(current.features).toEqual({ agentOptionsCwd: 1, agentOptionsTimeoutMs: 1 });
       const legacyArtifact = createArtifactEnvelope({
         source: current.source.content,
         compiled: current.compiled.content,

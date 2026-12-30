@@ -214,9 +214,13 @@ retained. There is no optional sandbox mode or silent fallback.
   source 256 KiB, JSON value 64 KiB, IPC/RPC frame 1 MiB, result 64 KiB, replay 16 MiB per run,
   schema depth 16/nodes 256/bytes 16 KiB, event 8 KiB/500 queued (499 ordinary + 1 terminal
   reserve), 100 SDK operations, 12 fan-out, 3 concurrent workers per run, 6 per home, 2 total
-  attempts per call, 16 pending gates, 30 min per attempt, 24 h absolute run deadline including
-  waits, 2 s OS eval CPU, 5 s eval wall, 30 s compile, sampled 256 MiB aggregate workload-tree RSS
-  threshold. `TERMINAL_FAILURE_RESERVE_BYTES` = 4,096 and `TERMINAL_FAILURE_RESERVE_EVENTS` = 1
+  attempts per call, 16 pending gates, 8 h per attempt ceiling (30 min documented example), 24 h
+  absolute run deadline including waits, 2 s OS eval CPU, 5 s eval wall, 30 s compile, sampled
+  256 MiB aggregate workload-tree RSS threshold. Per-call `timeoutMs` can only narrow the policy
+  `attemptMs` (`limit_broadening` above policy, before launch); the run deadline still wins when it
+  comes first, and a durable attempt retains its original start time and frozen limit across
+  restart. Pre-#53 artifacts lack `features.agentOptionsTimeoutMs` and ignore an extra `timeoutMs`
+  agent option property (legacy histories replay unchanged). `TERMINAL_FAILURE_RESERVE_BYTES` = 4,096 and `TERMINAL_FAILURE_RESERVE_EVENTS` = 1
   are reserved before dispatch so the terminal failure can always be recorded. Event retention
   is bounded independently of complete history; a long-lived run replays and completes after
   old events expire (`cursor_expired` requires an explicit fresh snapshot).

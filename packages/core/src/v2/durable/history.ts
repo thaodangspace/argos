@@ -792,6 +792,11 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
   const cleanupReasonRaw = raw["cleanupReason"] ?? null;
   const cleanupReason =
     cleanupReasonRaw === null ? null : requireString(cleanupReasonRaw, `${label}.cleanupReason`, 500);
+  const attemptMsRaw = raw["attemptMs"];
+  let attemptMs: number | undefined;
+  if (attemptMsRaw !== undefined) {
+    attemptMs = requireNumber(attemptMsRaw, `${label}.attemptMs`, 1);
+  }
   const startedAt = requireNumber(raw["startedAt"], `${label}.startedAt`, 0);
   const updatedAt = requireNumber(raw["updatedAt"], `${label}.updatedAt`, 0);
   if (updatedAt < startedAt) invalid(`${label}.updatedAt precedes startedAt`);
@@ -827,6 +832,7 @@ function validateWorkerAttemptState(raw: unknown, index: number): V2WorkerAttemp
     retryEligible,
     cleanup: cleanup as V2WorkerCleanupState,
     cleanupReason,
+    ...(attemptMs === undefined ? {} : { attemptMs }),
     startedAt,
     updatedAt,
   };

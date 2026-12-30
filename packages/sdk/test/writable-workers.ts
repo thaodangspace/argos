@@ -56,6 +56,25 @@ const badExecCwd: ExecOptions = {
   // @ts-expect-error exec cwd must be a string path
   cwd: false,
 };
+const withTimeout: AgentOptions<{ ok: boolean }> = {
+  role: "implementer",
+  prompt: "Implement",
+  output: z.object({ ok: z.boolean() }),
+  timeoutMs: 2_700_000,
+};
+const badTimeout: AgentOptions<{ ok: boolean }> = {
+  role: "implementer",
+  prompt: "Implement",
+  output: z.object({ ok: z.boolean() }),
+  // @ts-expect-error timeoutMs is a number in milliseconds
+  timeoutMs: "45m",
+};
+const execWithTimeout: ExecOptions = { command: "test", timeoutMs: 2_700_000 };
+const badExecTimeout: ExecOptions = {
+  command: "test",
+  // @ts-expect-error exec timeoutMs is a number in milliseconds
+  timeoutMs: null,
+};
 void explicitReadOnly;
 void explicitShared;
 void explicitIsolated;
@@ -63,6 +82,10 @@ void withCwd;
 void badCwd;
 void execWithCwd;
 void badExecCwd;
+void withTimeout;
+void badTimeout;
+void execWithTimeout;
+void badExecTimeout;
 
 const unknownMode: AgentOptions<{ ok: boolean }> = {
   role: "implementer",

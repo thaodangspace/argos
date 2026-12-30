@@ -63,7 +63,7 @@ export const LIMIT_CEILINGS = {
   evalCpuMs: 2_000,
   evalWallMs: 5_000,
   compileMs: COMPILE_TIMEOUT_MS,
-  attemptMs: 30 * 60 * 1000,
+  attemptMs: 8 * 60 * 60 * 1000,
 } as const;
 
 export type LimitKey = keyof typeof LIMIT_CEILINGS;

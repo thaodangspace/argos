@@ -207,13 +207,17 @@ fail if a required prerequisite is missing; no silent skip for required real evi
   `isolated-worktree` (a home-wide maximum for all roles/roots; calls opt in separately). All
   limits required positive finite ints <= ceilings.
   Defaults/ceilings: 100 operations, 12 fan-out, 3 concurrent/run, 6/home, 2 attempts/call, 24 h
-  deadline, 30 min/attempt, 2 s eval CPU, 5 s eval wall, 30 s compile, 256 KiB source, 64 KiB JSON/
+  deadline, 8 h/attempt ceiling (30 min documented example), 2 s eval CPU, 5 s eval wall, 30 s
+  compile, 256 KiB source, 64 KiB JSON/
   result, 1 MiB frame, 16 MiB replay/run, schema 16/256/16 KiB, event 8 KiB/500 (terminal reserve 1),
   16 pending gates, sampled 256 MiB workload-tree RSS (decision B; not hard cap; unavailable/incomplete
   accounting fails closed; explicit hard cap refused `hard_tree_rss_cap_unsupported`). Reserve
   `TERMINAL_FAILURE_RESERVE_BYTES` 4096 and `TERMINAL_FAILURE_RESERVE_EVENTS` 1 before dispatch.
-  Program options may only narrow (`limit_broadening`). Required cost cap refused
-  `resource_limit_unavailable`; `hc` reports no usage/cost.
+  Program options and per-call `timeoutMs` (`ctx.agent`/`ctx.exec`) may only narrow
+  (`limit_broadening` above policy before launch); the run deadline still wins and durable attempts
+  keep original `startedAt`/frozen `attemptMs` across restart. Artifacts carry
+  `features.agentOptionsTimeoutMs` so pre-#53 histories ignore extra agent `timeoutMs` (legacy
+  replay). Required cost cap refused `resource_limit_unavailable`; `hc` reports no usage/cost.
 - Stable codes live in `src/v2/errors.ts` and `docs/v2-policy.md`/`docs/v2-security.md`; callers
   match `code`, never message. Exit mapping in `packages/cli/src/v2/output.ts` (0 success, 1 runtime/
   terminal, 2 usage/validation, 3 daemon/auth, 4 wait timeout; `daemon.ts` maps home_invalid/home_

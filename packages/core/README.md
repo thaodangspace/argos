@@ -94,8 +94,10 @@ An operator writes one strict `<v2-home>/policy.json` (default `~/.argos/v2/`, o
 }
 ```
 
-The policy file must be a `0600` regular file inside a `0700` v2 home; a project cannot grant
-itself roles, roots, targets, write access, approvals or limits. See
+The example uses a 30-minute `attemptMs`; the policy ceiling is 8 hours. Calls may narrow one
+attempt with an optional `timeoutMs` in `ctx.agent`/`ctx.exec`. The policy file must be a `0600`
+regular file inside a `0700` v2 home; a project cannot grant itself roles, roots, targets, write
+access, approvals or limits. See
 [`docs/v2-policy.md`](docs/v2-policy.md) for every field and refusal code. Then submit the SDK
 example:
 

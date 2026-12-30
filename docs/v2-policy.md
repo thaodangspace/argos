@@ -121,8 +121,9 @@ approved defaults and the operator-approved decision-B sampled monitoring policy
 }
 ```
 
-All `limits` keys are required; the values shown are the proposed Phase 4 ceilings (see
-`docs/v2-feasibility.md` for measurements, units and the terminal failure reserve). Only the
+All `limits` keys are required; the values shown form a valid example (including the documented
+30-minute `attemptMs`). The policy ceiling for `attemptMs` is `28,800,000` ms (8 hours); see
+`docs/v2-feasibility.md` for measurements, units and the terminal failure reserve. Only the
 approved defaults `maxOperations=100`, `maxFanout=12`, `maxConcurrentWorkersPerRun=3`,
 `maxAttemptsPerCall=2` and `runDeadlineMs=86400000` are already approved by the plan, plus the
 operator's round 4 decision B that `helperMemoryBytes` is the sampled total-RSS threshold across
@@ -325,6 +326,19 @@ const review = await ctx.agent({
   limits, never increase them above the ceiling. There is no "unlimited" sentinel.
 - Program options may narrow the effective limits only; a request above the policy limit fails
   `limit_broadening`, and an unknown limit key is `policy_invalid`.
+- **Per-call `timeoutMs` (issue #53):** `ctx.agent` and `ctx.exec` accept an optional own data
+  property `timeoutMs` (positive safe integer milliseconds). It can only narrow that call: the
+  effective attempt limit is the minimum of the frozen/current policy `attemptMs`, the call
+  `timeoutMs`, and (for `ctx.exec`) the policy command `timeoutMs`; the absolute run deadline still
+  ends the attempt first when it comes earlier. A call value above the frozen policy `attemptMs` is
+  refused `limit_broadening` before launch (never clamped); malformed SDK options fail workflow
+  evaluation with `policy_violation` and malformed command/replay arguments are `invalid_command`.
+  `timeoutMs` is part of canonical replay arguments; legacy histories without it replay unchanged.
+  Artifacts admitted before issue #53 lack `features.agentOptionsTimeoutMs` and keep legacy option
+  parsing: an extra `timeoutMs` property on an agent options variable stays ignored, while pre-#53
+  `ctx.exec` keeps its strict option keys and rejects it. Each durable worker attempt freezes its
+  original `startedAt` and effective `attemptMs`; after a daemon restart the attempt keeps that
+  original start time and limit, while new attempts use the current tightened policy.
 - Counted bytes/queues are bounded explicitly and oversized replay values are rejected, never
   truncated. `maxReplayBytesPerRun` includes `TERMINAL_FAILURE_RESERVE_BYTES = 4096` (and the event
   queue reserves one of its `queuedEvents` slots) so a terminal failure can always be recorded at
@@ -334,8 +348,10 @@ const review = await ctx.agent({
   document, task, receipt or external call rather than estimated. Usage/cost is absent for `hc`
   steps (and would be absent for the deferred adapters).
 - `runDeadlineMs` is an absolute run deadline including gates and waits; waits never reset or extend
-  it. `attemptMs` bounds each attempt; `compileMs`, `evalCpuMs`, `evalWallMs`, `helperMemoryBytes`
-  bound the supervised helper. `maxWorkersPerHome` is shared by every run on the daemon.
+  it. `attemptMs` bounds each attempt (ceiling 8 hours; the 30-minute example above is a valid
+  narrower value) and may be narrowed per call by `timeoutMs`; `compileMs`, `evalCpuMs`,
+  `evalWallMs`, `helperMemoryBytes` bound the supervised helper. `maxWorkersPerHome` is shared by
+  every run on the daemon.
 - **`helperMemoryBytes` is the operator-approved sampled total workload-tree RSS threshold (decision
   B), not heap and not a hard cap.** The monitored helper/evaluator is a separate supervised Node
   process running trusted workflow source with operator authority (`node:vm` is deterministic
@@ -411,7 +427,7 @@ const review = await ctx.agent({
 | `worker_isolation_unsupported` | policy requests untrusted/isolated workers without enforced isolation |
 | `write_mode_unsupported` | policy requests a write mode outside read-only/shared-checkout/isolated-worktree, or an adapter capability refuses the resolved mode (for example `hc` isolation) |
 | `limit_exceeds_ceiling` | policy limit above the approved/proposed ceiling |
-| `limit_broadening` | program options try to exceed the policy limit |
+| `limit_broadening` | program options or a per-call `timeoutMs` try to exceed the policy limit |
 | `hard_tree_rss_cap_unsupported` | an explicit hard-only requirement (`requireHardTreeRssCap`) cannot be met because no proven unprivileged kernel hard aggregate-RSS mechanism exists; refused before any launch, no sampling substitute |
 | `resource_monitor_unavailable` | workload-tree RSS accounting unavailable before launch (refused with zero launches) or incomplete/missing/zero-process accounting while active (aborts the tree) |
 | `memory_limit_exceeded` | observed aggregate workload-tree RSS exceeded the sampled threshold; kills the entire workload tree |
@@ -493,8 +509,9 @@ and `packages/core/test/e2e/v2/admission.test.ts` (real supervised compiler, tem
   acknowledgement are specified in `docs/argos-v2.md`, `docs/architecture.md` and
   `docs/v2-security.md`. `createPolicySnapshot` freezes
   normalized roots, roles, workers, approvals and effective limits as plain JSON provenance.
-- `validatePolicyLimits`, `narrowLimits` (narrow only; `limit_broadening` above a policy value) and
-  `tightenLimits` (dispatch rechecks take the minimum of frozen and current values) bound all limit
+- `validatePolicyLimits`, `narrowLimits` (narrow only; `limit_broadening` above a policy value),
+  `tightenLimits` (dispatch rechecks take the minimum of frozen and current values) and
+  `narrowCallAttemptLimit` (per-call `timeoutMs` narrows attemptMs only) bound all limit
   handling. A submitted unknown limit key is refused with a bounded generic `policy_invalid`
   diagnostic that never echoes the arbitrary key. `enforceSchemaLimits` checks the policy's schema
   depth/node/byte caps in addition to the wire-contract ceilings. `assertCostCapSupported` refuses

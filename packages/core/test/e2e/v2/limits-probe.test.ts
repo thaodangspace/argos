@@ -1013,7 +1013,7 @@ describe("v2 Phase 4 sampled resource-limit evidence at actual boundaries (appro
     expect(expired.ok).toBe(false);
     if (!expired.ok) expect(expired.error.code).toBe("run_deadline_exceeded");
 
-    // Attempt timeout 30 min boundary +1.
+    // Attempt timeout ceiling (8 h; the 30 min lower example remains valid) boundary +1.
     const attemptClock = limits.createFakeClock(2_000_000);
     const timeoutBudget = limits.createRunBudget({ runId: "run-attempt", limits: limits.PROPOSED_LIMITS, clock: attemptClock });
     const attemptStarted = attemptClock.now();

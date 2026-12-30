@@ -384,6 +384,8 @@ export type V2WorkerAttemptState = {
   retryEligible: boolean;
   cleanup: V2WorkerCleanupState;
   cleanupReason: string | null;
+  /** Frozen effective attempt limit in milliseconds for this attempt; absent only on legacy attempts. */
+  attemptMs?: number;
   startedAt: number;
   updatedAt: number;
 };
@@ -562,6 +564,7 @@ function cloneWorkerAttempt(attempt: V2WorkerAttemptState): V2WorkerAttemptState
     retryEligible: attempt.retryEligible,
     cleanup: attempt.cleanup,
     cleanupReason: attempt.cleanupReason,
+    ...(attempt.attemptMs === undefined ? {} : { attemptMs: attempt.attemptMs }),
     startedAt: attempt.startedAt,
     updatedAt: attempt.updatedAt,
   };

@@ -23,6 +23,7 @@ import {
   EXEC_ARG_LENGTH_LIMIT,
   EXEC_ARGS_LIMIT,
   EXEC_COMMAND_NAME_PATTERN,
+  CallTimeoutMsSchema,
   CwdPathSchema,
   normalizeAgentCommandArgs,
   normalizeExecCommandArgs,
@@ -159,6 +160,7 @@ const ReplayAgentArgsSchema = z.strictObject({
   prompt: z.string(),
   write: z.enum(["read-only", "shared-checkout", "isolated-worktree"]).optional(),
   cwd: CwdPathSchema.optional(),
+  timeoutMs: CallTimeoutMsSchema.optional(),
 });
 const ReplayGateArgsSchema = z.strictObject({
   question: z
@@ -189,6 +191,7 @@ const ReplayExecArgsSchema = z.strictObject({
     .array(z.string().max(EXEC_ARG_LENGTH_LIMIT).refine((value) => !value.includes("\0"), { message: "must not contain NUL" }))
     .max(EXEC_ARGS_LIMIT),
   cwd: CwdPathSchema.optional(),
+  timeoutMs: CallTimeoutMsSchema.optional(),
 });
 const ReplayParallelArgsSchema = z.strictObject({
   items: z.array(z.unknown()).max(V2_LIMITS.maxFanout),
@@ -382,6 +385,7 @@ export const HelperReplayRequestSchema = z.strictObject({
   maxFanout: z.number().int().min(1).max(V2_LIMITS.maxFanout),
   maxConcurrentWorkersPerRun: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun),
   agentOptionsCwd: z.boolean().optional(),
+  agentOptionsTimeoutMs: z.boolean().optional(),
 });
 
 export interface HelperReplayRequest {
@@ -400,6 +404,7 @@ export interface HelperReplayRequest {
   readonly maxFanout: number;
   readonly maxConcurrentWorkersPerRun: number;
   readonly agentOptionsCwd?: boolean;
+  readonly agentOptionsTimeoutMs?: boolean;
 }
 
 export const HelperRequestSchema = z.union([

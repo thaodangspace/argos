@@ -246,6 +246,7 @@
         ? Math.floor(configuredLimits.maxConcurrentWorkersPerRun)
         : 3;
     var agentOptionsCwd = !(config && config.agentOptionsCwd === false);
+    var agentOptionsTimeoutMs = !(config && config.agentOptionsTimeoutMs === false);
     var consumedOrder = [];
     var consumedTrace = [];
     var consumedSet = Object.create(null);
@@ -583,7 +584,26 @@
       return cwd;
     }
 
-    function parseAgentOptions(options, allowCwd) {
+    function parseTimeoutOption(options) {
+      if (!Object.prototype.hasOwnProperty.call(options, "timeoutMs")) return undefined;
+      var descriptor = Object.getOwnPropertyDescriptor(options, "timeoutMs");
+      if (descriptor === undefined || !("value" in descriptor)) {
+        throw new Error("timeoutMs must be an own data property");
+      }
+      var timeoutMs = descriptor.value;
+      if (
+        typeof timeoutMs !== "number" ||
+        !Number.isFinite(timeoutMs) ||
+        Math.floor(timeoutMs) !== timeoutMs ||
+        !Number.isSafeInteger(timeoutMs) ||
+        timeoutMs < 1
+      ) {
+        throw new Error("timeoutMs must be a positive safe integer in milliseconds");
+      }
+      return timeoutMs;
+    }
+
+    function parseAgentOptions(options, allowCwd, allowTimeoutMs) {
       if (!isPlainRecord(options)) throw new Error("options must be an object");
       var role = ownData(options, "role");
       var prompt = ownData(options, "prompt");
@@ -606,6 +626,10 @@
         var cwd = parseCwdOption(options);
         if (cwd !== undefined) args.cwd = cwd;
       }
+      if (allowTimeoutMs) {
+        var timeoutMs = parseTimeoutOption(options);
+        if (timeoutMs !== undefined) args.timeoutMs = timeoutMs;
+      }
       return { args: args, schema: schema };
     }
 
@@ -620,7 +644,7 @@
       branch.ordinal = ordinal + 1;
       var parsed;
       try {
-        parsed = parseAgentOptions(options, agentOptionsCwd);
+        parsed = parseAgentOptions(options, agentOptionsCwd, agentOptionsTimeoutMs);
       } catch (error) {
         setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
         return neverCall(branch);
@@ -703,25 +727,20 @@
       return neverCall(branch);
     }
 
-    function parseExecOptions(options, allowCwd) {
+    function parseExecOptions(options, allowCwd, allowTimeoutMs) {
       if (!isPlainRecord(options)) throw new Error("exec options must be an object");
       var keys = ownKeys(options);
-      var hasArgs;
-      if (allowCwd) {
-        hasArgs = keys.indexOf("args") !== -1;
-        var hasCwd = keys.indexOf("cwd") !== -1;
-        var expected = ["command"];
-        if (hasArgs) expected.push("args");
-        if (hasCwd) expected.push("cwd");
-        expected.sort();
-        if (keys.length !== expected.length || keys.some(function (key, index) { return key !== expected[index]; })) {
-          throw new Error("exec options must contain only command, optional args and optional cwd");
+      var hasArgs = keys.indexOf("args") !== -1;
+      var expected = ["command"];
+      if (hasArgs) expected.push("args");
+      if (allowCwd && keys.indexOf("cwd") !== -1) expected.push("cwd");
+      if (allowTimeoutMs && keys.indexOf("timeoutMs") !== -1) expected.push("timeoutMs");
+      expected.sort();
+      if (keys.length !== expected.length || keys.some(function (key, index) { return key !== expected[index]; })) {
+        if (allowCwd || allowTimeoutMs) {
+          throw new Error("exec options must contain only command, optional args, optional cwd and optional timeoutMs");
         }
-      } else {
-        hasArgs = keys.length === 2 && keys[0] === "args" && keys[1] === "command";
-        if (!(keys.length === 1 || hasArgs) || keys[keys.length - 1] !== "command") {
-          throw new Error("exec options must contain only command and optional args");
-        }
+        throw new Error("exec options must contain only command and optional args");
       }
       var command = ownData(options, "command");
       if (typeof command !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(command)) {
@@ -745,6 +764,10 @@
       if (allowCwd) {
         var cwd = parseCwdOption(options);
         if (cwd !== undefined) execArgs.cwd = cwd;
+      }
+      if (allowTimeoutMs) {
+        var timeoutMs = parseTimeoutOption(options);
+        if (timeoutMs !== undefined) execArgs.timeoutMs = timeoutMs;
       }
       return { args: execArgs, schema: null };
     }
@@ -973,7 +996,7 @@
       branch.ordinal = ordinal + 1;
       var parsed;
       try {
-        parsed = parseExecOptions(options, agentOptionsCwd);
+        parsed = parseExecOptions(options, agentOptionsCwd, agentOptionsTimeoutMs);
       } catch (error) {
         setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
         return neverCall(branch);

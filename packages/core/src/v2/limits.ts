@@ -145,6 +145,33 @@ export function tightenLimits(frozen: V2PolicyLimits, current: V2PolicyLimits): 
 }
 
 /**
+ * Apply an optional per-call attempt timeout to already-tightened effective limits. A call may
+ * only narrow the frozen policy `attemptMs`; a larger request is `limit_broadening`. Current
+ * policy tightening still wins, so the resulting attempt limit is the minimum of both.
+ */
+export function narrowCallAttemptLimit(
+  frozen: V2PolicyLimits,
+  effective: V2PolicyLimits,
+  timeoutMs: number | undefined,
+): V2PolicyLimits {
+  if (timeoutMs === undefined) return effective;
+  if (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+    throw new ArgosV2Error(
+      "invalid_command",
+      "call timeoutMs must be a positive safe integer in milliseconds",
+    );
+  }
+  if (timeoutMs > frozen.attemptMs) {
+    throw new ArgosV2Error(
+      "limit_broadening",
+      `call timeoutMs=${String(timeoutMs)} exceeds the policy attemptMs ${String(frozen.attemptMs)}`,
+    );
+  }
+  if (timeoutMs >= effective.attemptMs) return effective;
+  return Object.freeze({ ...effective, attemptMs: timeoutMs });
+}
+
+/**
  * A required dollar/cost cap is unenforceable because adapters do not report usage; refuse it
  * rather than estimating usage. A non-boolean request is malformed.
  */

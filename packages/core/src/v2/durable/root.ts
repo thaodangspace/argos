@@ -225,6 +225,8 @@ export interface V2EvaluateRequest {
   readonly maxConcurrentWorkersPerRun?: number;
   /** Whether the frozen artifact admits per-call agent options `cwd` (post-#52). */
   readonly agentOptionsCwd?: boolean;
+  /** Whether the frozen artifact admits per-call agent options `timeoutMs` (post-#53). */
+  readonly agentOptionsTimeoutMs?: boolean;
   /** Cancellation signal; the isolated helper process group is killed when aborted. */
   readonly signal?: AbortSignal;
 }
@@ -1645,6 +1647,7 @@ export function createWorkflowRootTaskDefinition(
           maxFanout: limits.maxFanout,
           maxConcurrentWorkersPerRun: limits.maxConcurrentWorkersPerRun,
           agentOptionsCwd: artifact.features?.agentOptionsCwd === 1,
+          agentOptionsTimeoutMs: artifact.features?.agentOptionsTimeoutMs === 1,
           signal: runtime.signal,
         };
         let evalResult: V2EvaluateResult;
@@ -4140,6 +4143,9 @@ export function createIsolatedWorkflowEvaluator(options: {
       ...(request.agentOptionsCwd === undefined
         ? {}
         : { agentOptionsCwd: request.agentOptionsCwd }),
+      ...(request.agentOptionsTimeoutMs === undefined
+        ? {}
+        : { agentOptionsTimeoutMs: request.agentOptionsTimeoutMs }),
       history: request.history.map((entry) => ({
         key: entry.key,
         branchPath: entry.branchPath,
