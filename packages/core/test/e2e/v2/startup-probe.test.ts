@@ -30,7 +30,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { spawnOwnerProcess, type OwnerProcess } from "./probes/barrier.js";
 import * as clients from "./probes/clients.js";
 import * as owner from "./probes/owner.js";
-import { buildNativeProbeAddon, cleanupNativeProbeAddonCache } from "./probes/isolation.js";
+import { buildNativeProbeAddon, cleanupNativeProbeAddonCache } from "./probes/supervised.js";
 
 const probesDir = resolve(fileURLToPath(new URL(".", import.meta.url)), "probes");
 const ownerEntry = join(probesDir, "owner.ts");

@@ -1,5 +1,5 @@
 /**
- * Phase 17 E2E security evidence: sentinel privacy through the real isolated compiler/replay
+ * Phase 17 E2E security evidence: sentinel privacy through the real supervised compiler/replay
  * helper and the authenticated v2 CLI/daemon, hostile source/evaluation refusals with a healthy
  * control, helper cancellation, bounded frames and private filesystem permissions. Every home,
  * socket, child and temp root is fresh and private under /tmp and cleaned in afterEach; no real
@@ -414,7 +414,7 @@ function assertNoSentinels(text: string, label: string, allowResult = false): vo
   }
 }
 
-describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () => {
+describe("Argos v2 Phase 17 E2E sentinel privacy and hostile refusals", () => {
   it(
     "keeps sentinels private in CLI output, events, errors, temporary helper files and private SQLite only",
     async () => {
@@ -592,6 +592,7 @@ describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () =>
           ],
           [validBody("return { token: process.env.ARGOS_PASEO_PASSWORD };"), ["direct_async_api"]],
           [validBody("return { now: Date.now() };"), ["direct_async_api"]],
+          [validBody("return { value: Math.random() };"), ["direct_async_api"]],
           [
             `import { workflow, z } from '@thaodangspace/argos-sdk';\nlet n = 0; while (true) { n += 1; }\nexport default workflow({ input: z.object({}), async run() { return { n }; } });\n`,
             ["evaluation_timeout", "evaluation_cpu_limit"],
@@ -634,7 +635,7 @@ describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () =>
         );
         expect(malformed.ok).toBe(false);
 
-        // Cancellation aborts a live isolated replay helper looping before its first effect.
+        // Cancellation aborts a live supervised replay helper looping before its first effect.
         const loopingSource = validBody("while (true) { void goal; }");
         const artifact = await validateWorkflowSource(loopingSource);
         const evaluator = createIsolatedWorkflowEvaluator();

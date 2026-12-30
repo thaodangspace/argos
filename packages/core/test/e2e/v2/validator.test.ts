@@ -1,5 +1,5 @@
 /**
- * Phase 6 E2E verification: isolated offline validation and artifact creation.
+ * Phase 6 E2E verification: supervised offline validation and artifact creation.
  *
  * Runs only through the separate E2E project after a build:
  *   npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/validator.test.ts
@@ -107,7 +107,7 @@ afterEach(() => {
   for (const path of tempPaths.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
-describe("isolated workflow validation and artifact creation", () => {
+describe("supervised workflow validation and artifact creation", () => {
   it(
     "produces a frozen artifact with source/compiled digests, versions and schema metadata",
     async () => {
