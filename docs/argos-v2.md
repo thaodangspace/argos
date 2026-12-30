@@ -27,6 +27,14 @@ while writers in one worktree (including aliases and subdirectories) serialize; 
 lost reply, cleanup and inspection holds/acknowledgement use the call's `cwd`. `isolated-worktree`
 remains refused and no worktrees are created automatically.
 
+**Per-call `timeoutMs` (issue #53).** `ctx.agent` and `ctx.exec` accept an optional
+`timeoutMs` in milliseconds that can only narrow the policy `attemptMs` for that call (the policy
+ceiling is 8 hours; 30 minutes remains a valid documented example). A value above the policy is
+refused `limit_broadening` before launch; the run deadline still ends the attempt first when it
+comes earlier. The durable attempt keeps its original start time and effective limit across a
+daemon restart, and pre-#53 artifacts lacking `features.agentOptionsTimeoutMs` ignore an extra
+agent `timeoutMs` option property for legacy replay.
+
 **Operator-approved commands (`ctx.exec`, issue #51).** The operator may declare
 `commands` in `policy.json` (`argv`, `timeoutMs`, `write`, optional `allowArgs` default false).
 The daemon spawns the frozen `argv` directly without a shell from the run's project root (or the
@@ -161,7 +169,7 @@ Use pi-durable for task ownership, atomic commits, child waits, checkpoints and 
 
 Workflow source is trusted like `hc` workers and can exercise the operator's authority; never run untrusted workflows. `node:vm` is used for deterministic replay, not as a security boundary. Evaluate and validate source out of process in separate supervised Node helper processes (macOS and Linux; no OS sandbox, namespaces, chroot, mounts, seccomp, root or sysctl/AppArmor changes) with a fixed minimal environment (no RPC token), private per-run work/tool directory, bounded message frames, evaluation CPU/wall-time/heap limits, a sampled 256 MiB aggregate workload-tree RSS monitor, termination and fail-closed monitoring; there is no optional sandbox mode or silent fallback. A C compiler and Node-API headers are needed at runtime for the shipped native lock/RSS-monitor addon (`assets/v2/native.c`). Import checks, `Math.random` rejection and VM restrictions including `Date`, `Intl` and `performance` are preserved. Unsupported hosts or missing pinned assets/accounting fail closed (`unsupported_platform`/`isolation_unavailable`/`resource_monitor_unavailable`). Frozen artifacts, history, versions, budgets, resume and worker policy are compatible and unchanged. The daemon validates every command independently. The evaluator never receives the RPC token or direct database access.
 
-The operator configures allowed project roots, roles, `hc` executor targets, write access, mandatory approvals, maximum operations, parallel workers, attempts, run deadline and stored bytes. Require finite limits. Count reservations atomically before dispatch across all branches. Program options may narrow limits only. Current operator revocations override frozen grants. Deny missing grants. Dollar caps are not enforceable when adapters do not report usage; reject a required unsupported cap rather than estimate it.
+The operator configures allowed project roots, roles, `hc` executor targets, write access, mandatory approvals, maximum operations, parallel workers, attempts, run deadline and stored bytes. Require finite limits. Count reservations atomically before dispatch across all branches. Program options and per-call `timeoutMs` may narrow limits only. Current operator revocations override frozen grants. Deny missing grants. Dollar caps are not enforceable when adapters do not report usage; reject a required unsupported cap rather than estimate it.
 
 A worker launched through `hc` (the only enabled backend) has the operator's local authority. A git worktree is not a security sandbox, and readers are trusted cooperating intent rather than confinement. Do not claim that role names, prompts, post-run git checks or the shared-checkout queue restrict that authority. The operator's `workers.write` grant applies to every authorized role/root in the home, so pilots use a dedicated narrow home with trusted templates; tests, generators and formatters that write count as writers. `enforcesReadOnly` and `enforcesWorktreeIsolation` are false and surfaced in diagnostics. Only trusted workers may run without separate worker isolation. Do not grant the author or worker an approval capability for a mandatory human gate. A shared local account and token cannot prove human identity: require separately controlled approval credentials or refuse that policy. A voluntary SDK gate is not a security control.
 

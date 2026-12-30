@@ -157,7 +157,9 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    identity/template/name/labels/cwd/target, and suspends `launch_uncertain` on an unreadable or
    ambiguous scan rather than blind-relaunching. A confirmed failure may consume the remaining
    attempt budget (two total attempts by default) on the same frozen target; there is no implicit
-   handover to another executor.
+   handover to another executor. Optional per-call `timeoutMs` narrows the policy `attemptMs` for
+   one call only (`limit_broadening` above policy before launch), the run deadline still wins, and
+   the durable attempt keeps its original start time and frozen attempt limit across restart.
 7. **Operator-approved commands:** `ctx.exec` duplicates the operation/attempt lifecycle and
    checkout queue for a built-in local command adapter: frozen/current command definitions must
    match, the optional per-call `cwd` is resolved/authorized and used as the spawn/checkout scope,
@@ -240,9 +242,10 @@ and a later grant never widens that run. Effective limits are the per-key minimu
 current values; request options may only narrow. Enforced ceilings include source 256 KiB, JSON
 value 64 KiB, IPC/RPC frame 1 MiB, result 64 KiB, replay 16 MiB/run, schema depth/nodes/bytes,
 event 8 KiB/500 queued (terminal reserve reserved before dispatch), 100 operations, 12 fan-out,
-3 concurrent workers/run, 6/home, 2 attempts/call, 16 pending gates, 30 min/attempt, 24 h run
-deadline, 2 s CPU/5 s eval wall/30 s compile, and sampled 256 MiB workload-tree RSS. Oversized
-values are rejected, never truncated.
+3 concurrent workers/run, 6/home, 2 attempts/call, 16 pending gates, 8 h/attempt ceiling
+(30 min documented example; per-call `timeoutMs` narrows only), 24 h run deadline, 2 s CPU/5 s eval
+wall/30 s compile, and sampled 256 MiB workload-tree RSS. Oversized values are rejected, never
+truncated.
 
 Workflow source is trusted like `hc` workers and can exercise operator authority; `node:vm` is for
 deterministic replay, not a security boundary, and supervised helper limits are resource/robustness

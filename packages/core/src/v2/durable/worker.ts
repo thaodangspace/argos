@@ -318,8 +318,8 @@ export async function commitWorkerAttemptIntent(
 
 /**
  * Commit the crossing marker inside the launch serializer, rechecking the cancellation fence,
- * attempt identity, attempt budget and replay capacity atomically. Only after this resolves may
- * the caller invoke the adapter's launch call.
+ * attempt identity, attempt budget, absolute attempt deadline and replay capacity atomically.
+ * Only after this resolves may the caller invoke the adapter's launch call.
  */
 export async function commitWorkerAttemptCrossed(
   environment: WorkerAttemptEnvironment,
@@ -332,12 +332,14 @@ export async function commitWorkerAttemptCrossed(
   | { readonly kind: "authorized"; readonly state: V2WorkerAttemptState }
   | { readonly kind: "aborted" }
   | { readonly kind: "blocked" }
+  | { readonly kind: "attempt_timeout" }
   | { readonly kind: "fatal"; readonly failure: Failure }
 > {
   let outcome:
     | { readonly kind: "authorized"; readonly state: V2WorkerAttemptState }
     | { readonly kind: "aborted" }
     | { readonly kind: "blocked" }
+    | { readonly kind: "attempt_timeout" }
     | { readonly kind: "fatal"; readonly failure: Failure }
     | undefined;
   await environment.harness.commit(async (tx: Tx) => {
@@ -523,6 +525,16 @@ export async function commitWorkerAttemptCrossed(
           "shared-checkout launch requires its admitted checkout owner",
         ),
       };
+      return;
+    }
+    const crossingNow = environment.now();
+    if (crossingNow >= history.deadlineAt) {
+      outcome = { kind: "fatal", failure: failure("run_deadline_exceeded", "the run deadline elapsed") };
+      return;
+    }
+    const attemptLimitMs = attempt.attemptMs ?? effectiveLimits.attemptMs;
+    if (crossingNow >= attempt.startedAt + attemptLimitMs) {
+      outcome = { kind: "attempt_timeout" };
       return;
     }
     const priorPhase = attempt.phase;
@@ -1031,9 +1043,16 @@ export async function driveWorkerAttempt(
   if (state.phase === "settled" || state.phase === "failed" || state.phase === "abandoned") {
     return { kind: "fatal", failure: failure("invalid_run_state", "worker attempt already reached a terminal state") };
   }
+  const attemptLimitMs = state.attemptMs ?? request.limits.attemptMs;
+  if (state.attemptMs !== undefined && request.limits.attemptMs !== state.attemptMs) {
+    request = {
+      ...request,
+      limits: Object.freeze({ ...request.limits, attemptMs: state.attemptMs }),
+    };
+  }
   const attemptDeadlineAt = Math.min(
     request.deadlineAt,
-    state.startedAt + request.limits.attemptMs,
+    state.startedAt + attemptLimitMs,
   );
 
   async function safeAdopt(): Promise<WorkerAdoptionResult> {
@@ -1146,7 +1165,8 @@ export async function driveWorkerAttempt(
       | FenceOutcome
       | WorkerLaunchRecheck
       | { readonly kind: "blocked" }
-      | { readonly kind: "aborted" };
+      | { readonly kind: "aborted" }
+      | { readonly kind: "attempt_timeout"; readonly message: string };
 
     const fenceOutcome: FenceResult = await input.withLaunchFence(runId, async (): Promise<FenceResult> => {
       const rechecked = await input.recheck();
@@ -1154,7 +1174,7 @@ export async function driveWorkerAttempt(
       request = rechecked.request;
       let effectiveLimits: V2PolicyLimits;
       try {
-            assertWorkerAdapterCapabilities(adapter, request, {
+        assertWorkerAdapterCapabilities(adapter, request, {
           ...(input.allowedExecutors === undefined
             ? {}
             : { allowedExecutors: input.allowedExecutors }),
@@ -1192,11 +1212,24 @@ export async function driveWorkerAttempt(
       );
       if (crossed.kind !== "authorized") {
         if (crossed.kind === "blocked") return { kind: "blocked" };
+        if (crossed.kind === "attempt_timeout") {
+          return { kind: "attempt_timeout", message: "worker attempt deadline elapsed before launch crossing" };
+        }
         return crossed.kind === "aborted"
           ? { kind: "aborted" }
           : { kind: "fatal", failure: crossed.failure };
       }
       state = crossed.state;
+      const launchNow = environment.now();
+      if (launchNow >= request.deadlineAt) {
+        await commitWorkerAttemptLaunchImpossible(environment, runId, request.launchId);
+        return { kind: "fatal", failure: failure("run_deadline_exceeded", "the run deadline elapsed") };
+      }
+      const launchAttemptLimitMs = state.attemptMs ?? request.limits.attemptMs;
+      if (launchNow >= state.startedAt + launchAttemptLimitMs) {
+        await commitWorkerAttemptLaunchImpossible(environment, runId, request.launchId);
+        return { kind: "attempt_timeout", message: "worker attempt deadline elapsed before launch" };
+      }
       launchInvocations += 1;
       let launch: Promise<WorkerLaunchResult>;
       try {
@@ -1220,6 +1253,9 @@ export async function driveWorkerAttempt(
       return { kind: "launched", launch };
     });
     if (fenceOutcome.kind === "aborted") return { kind: "aborted" };
+    if (fenceOutcome.kind === "attempt_timeout") {
+      return attemptTimeoutResult(fenceOutcome.message, true);
+    }
     if (fenceOutcome.kind === "blocked") {
       const waitMs = Math.max(1, Math.min(pollMs, Math.max(1, request.deadlineAt - environment.now())));
       try {

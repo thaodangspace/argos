@@ -60,6 +60,7 @@ import {
   type V2HomeIdentity,
 } from "../home.js";
 import {
+  narrowCallAttemptLimit,
   tightenLimits,
   validatePolicyLimits,
   type V2PolicyLimits,
@@ -486,6 +487,44 @@ function callCwdOfArgs(kind: "agent" | "exec", args: unknown): string | undefine
   }
 }
 
+function callLimitFailure(error: unknown, fallback: string): Failure {
+  if (error instanceof ArgosV2Error) {
+    const code = isV2ErrorCode(error.code) ? error.code : "invalid_command";
+    const message = error.message.replaceAll("\0", " ").slice(0, 500);
+    return { code, message: message.length === 0 ? code : message };
+  }
+  return { code: "invalid_command", message: fallback };
+}
+
+type CallLimitsResolution =
+  | { readonly ok: true; readonly limits: V2PolicyLimits }
+  | { readonly ok: false; readonly failure: Failure };
+
+/** Resolve an optional per-call `timeoutMs` against frozen/effective policy limits. */
+function resolveAgentCallLimits(
+  argsRaw: unknown,
+  frozenLimits: V2PolicyLimits,
+  effectiveLimits: V2PolicyLimits,
+): CallLimitsResolution {
+  let timeoutMs: number | undefined;
+  try {
+    timeoutMs = normalizeAgentCommandArgs(argsRaw).timeoutMs;
+  } catch {
+    return {
+      ok: false,
+      failure: { code: "invalid_command", message: "agent command arguments are invalid" },
+    };
+  }
+  try {
+    return {
+      ok: true,
+      limits: narrowCallAttemptLimit(frozenLimits, effectiveLimits, timeoutMs),
+    };
+  } catch (error) {
+    return { ok: false, failure: callLimitFailure(error, "agent timeoutMs is invalid") };
+  }
+}
+
 /** SDK operations supported by the Phase 13 workflow evaluator. */
 const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "exec", "parallel", "gate", "sleep"] as const;
 
@@ -514,6 +553,7 @@ function resolveCommandPolicy(
   currentPolicy: V2PolicyValue,
   branchConcurrent: boolean,
   effectiveLimits: V2PolicyLimits,
+  frozenLimits: V2PolicyLimits,
 ): CommandPolicyResolution {
   let args;
   try {
@@ -572,6 +612,12 @@ function resolveCommandPolicy(
       failure: { code: "policy_denied", message: "this command does not permit workflow-supplied arguments" },
     };
   }
+  let callLimits: V2PolicyLimits;
+  try {
+    callLimits = narrowCallAttemptLimit(frozenLimits, effectiveLimits, args.timeoutMs);
+  } catch (error) {
+    return { ok: false, suspend: false, failure: callLimitFailure(error, "exec timeoutMs is invalid") };
+  }
   const access = resolveWorkerAccess({
     callWriteMode: frozen.write,
     frozenWorkerWriteGrant: snapshot.workers?.write,
@@ -593,8 +639,8 @@ function resolveCommandPolicy(
   }
   const argv = [...frozen.argv, ...(frozen.allowArgs ? args.args : [])];
   const limits: V2PolicyLimits = Object.freeze({
-    ...effectiveLimits,
-    attemptMs: Math.max(1, Math.min(effectiveLimits.attemptMs, frozen.timeoutMs)),
+    ...callLimits,
+    attemptMs: Math.max(1, Math.min(callLimits.attemptMs, frozen.timeoutMs)),
   });
   return {
     ok: true,
@@ -2160,6 +2206,7 @@ export class V2Host {
           currentPolicy,
           entry.branchPath !== "",
           effectiveLimits,
+          frozenLimits,
         );
         if (!resolved.ok) {
           return resolved.suspend
@@ -2235,6 +2282,10 @@ export class V2Host {
             code: "invalid_run_state",
           },
         };
+      }
+      const entryCallLimits = resolveAgentCallLimits(entry.args, frozenLimits, effectiveLimits);
+      if (!entryCallLimits.ok) {
+        return { ok: false, fatal: entryCallLimits.failure };
       }
       const entryAccess = resolveAccessFor(entryCallMode, entry.executor, entry.branchPath !== "");
       if (!entryAccess.ok) {
@@ -2373,6 +2424,7 @@ export class V2Host {
           currentPolicy,
           command.branchPath !== "",
           effectiveLimits,
+          frozenLimits,
         );
         if (!resolved.ok) {
           return resolved.suspend
@@ -2525,6 +2577,10 @@ export class V2Host {
           fatal: { code: "invalid_command", message: "agent command write intent is invalid" },
         };
       }
+      const commandCallLimits = resolveAgentCallLimits(command.args, frozenLimits, effectiveLimits);
+      if (!commandCallLimits.ok) {
+        return { ok: false, fatal: commandCallLimits.failure };
+      }
       const branchConcurrent = command.branchPath !== "";
       const access = resolveAccessFor(callWriteMode, executor, branchConcurrent);
       if (!access.ok) {
@@ -2612,7 +2668,7 @@ export class V2Host {
         role,
         executor,
         target: frozenGrant.target,
-        limits: effectiveLimits,
+        limits: commandCallLimits.limits,
         workerWriteMode,
         maxConcurrentWorkers: access.maxConcurrentWorkers,
         exclusiveCheckout: access.exclusiveCheckout,
@@ -2793,6 +2849,17 @@ export class V2Host {
       );
     }
     let effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const callLimitsResolution = resolveAgentCallLimits(entry.args, frozenLimits, effectiveLimits);
+    if (!callLimitsResolution.ok) {
+      return fatal(silentFailure(callLimitsResolution.failure.code, callLimitsResolution.failure.message));
+    }
+    let callLimits = callLimitsResolution.limits;
+    const initialLaunchId =
+      entry.launchIds[entry.launchIds.length - 1] ?? `${entry.key}#${String(entry.attempt)}`;
+    const existingAttempt = findWorkerAttempt(history, initialLaunchId);
+    if (existingAttempt?.attemptMs !== undefined) {
+      callLimits = Object.freeze({ ...callLimits, attemptMs: existingAttempt.attemptMs });
+    }
     const executor = entry.executor as PolicyExecutorId;
     const port = resolveWorkerAdapter(this.#adapters, executor);
     if (port === undefined) {
@@ -2885,7 +2952,7 @@ export class V2Host {
       ordinal: entry.ordinal,
       kind: entry.kind,
       attempt: entry.attempt,
-      launchId: entry.launchIds[entry.launchIds.length - 1] ?? `${entry.key}#${String(entry.attempt)}`,
+      launchId: initialLaunchId,
       executor,
       target: entry.target,
       role,
@@ -2898,7 +2965,7 @@ export class V2Host {
       checkout: copyCheckoutIdentity(callTarget.checkout),
       workerWriteMode,
       exclusiveCheckout: entry.exclusiveCheckout === true || access.exclusiveCheckout,
-      limits: effectiveLimits,
+      limits: callLimits,
       deadlineAt: history.deadlineAt,
       requireCostCap: requireCostCapOf(run),
     };
@@ -2930,16 +2997,19 @@ export class V2Host {
       launchRequest,
       identity,
       port,
-      effectiveLimits,
+      callLimits,
     );
     if (queued.kind === "aborted") return { kind: "aborted" };
     if (queued.kind === "fatal") return fatal(queued.failure);
     if (queued.kind === "suspend") {
       return suspend(queued.suspension.reason, queued.suspension.code as V2ErrorCode);
     }
-    if (queued.limits !== effectiveLimits) {
-      effectiveLimits = queued.limits;
-      launchRequest = { ...launchRequest, limits: effectiveLimits };
+    if (queued.limits !== callLimits) {
+      callLimits = queued.limits;
+      if (existingAttempt?.attemptMs !== undefined) {
+        callLimits = Object.freeze({ ...callLimits, attemptMs: existingAttempt.attemptMs });
+      }
+      launchRequest = { ...launchRequest, limits: callLimits };
       if (identity !== null) {
         identity = freezeWorkerAttemptIdentity(launchRequest, {
           requireCostCap: requireCostCapOf(run),
@@ -3094,7 +3164,7 @@ export class V2Host {
     identity: WorkerAttemptIdentity,
     params: V2OperationTaskParams,
   ): Promise<WorkerLaunchRecheck> {
-    const { entry, run } = params;
+    const { entry, run, history } = params;
     const suspend = (reason: string, code: string): WorkerLaunchRecheck => ({
       kind: "suspend",
       suspension: { reason: reason.replaceAll("\0", " ").slice(0, 500), code },
@@ -3139,6 +3209,7 @@ export class V2Host {
       currentPolicy,
       entry.branchPath !== "",
       effectiveLimits,
+      frozenLimits,
     );
     if (!resolved.ok) {
       const reason = `${resolved.failure.code}: ${resolved.failure.message}`;
@@ -3147,6 +3218,11 @@ export class V2Host {
         : fatal(resolved.failure.code, resolved.failure.message);
     }
     const command = resolved.resolved;
+    let commandLimits = command.limits;
+    const priorAttempt = findWorkerAttempt(history, identity.launchId);
+    if (priorAttempt?.attemptMs !== undefined) {
+      commandLimits = Object.freeze({ ...commandLimits, attemptMs: priorAttempt.attemptMs });
+    }
     if (command.workerWriteMode !== identity.workerWriteMode) {
       return suspend(
         "policy_denied: the frozen operation write mode is no longer authorized",
@@ -3213,7 +3289,7 @@ export class V2Host {
       checkout: copyCheckoutIdentity(callTarget.checkout),
       workerWriteMode: command.workerWriteMode,
       exclusiveCheckout: identity.exclusiveCheckout === true || command.exclusiveCheckout,
-      limits: command.limits,
+      limits: commandLimits,
       command: { argv: command.argv, timeoutMs: command.command.timeoutMs },
       requireCostCap: identity.requireCostCap,
     } as WorkerAttemptIdentity & { readonly checkout: CheckoutIdentitySnapshot };
@@ -3439,6 +3515,7 @@ export class V2Host {
       currentPolicy,
       entry.branchPath !== "",
       effectiveLimits,
+      frozenLimits,
     );
     if (!resolved.ok) {
       const reason = `${resolved.failure.code}: ${resolved.failure.message}`;
@@ -3488,6 +3565,11 @@ export class V2Host {
       }
     }
     const launchId = entry.launchIds[entry.launchIds.length - 1] ?? `${entry.key}#${String(entry.attempt)}`;
+    let commandLimits = command.limits;
+    const existingAttempt = findWorkerAttempt(history, launchId);
+    if (existingAttempt?.attemptMs !== undefined) {
+      commandLimits = Object.freeze({ ...commandLimits, attemptMs: existingAttempt.attemptMs });
+    }
     let identity: WorkerAttemptIdentity;
     try {
       const launchRequest: WorkerLaunchRequest & { readonly checkout: CheckoutIdentitySnapshot } = {
@@ -3511,7 +3593,7 @@ export class V2Host {
         checkout: copyCheckoutIdentity(callTarget.checkout),
         workerWriteMode: command.workerWriteMode,
         exclusiveCheckout: entry.exclusiveCheckout === true || command.exclusiveCheckout,
-        limits: command.limits,
+        limits: commandLimits,
         deadlineAt: history.deadlineAt,
         requireCostCap: false,
         command: { argv: command.argv, timeoutMs: command.command.timeoutMs },
@@ -3738,6 +3820,11 @@ export class V2Host {
       );
     }
     const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const callLimitsResolution = resolveAgentCallLimits(entry.args, frozenLimits, effectiveLimits);
+    if (!callLimitsResolution.ok) {
+      return failure(callLimitsResolution.failure.code, callLimitsResolution.failure.message);
+    }
+    const callLimits = callLimitsResolution.limits;
     let callWriteMode: unknown;
     try {
       callWriteMode = agentWriteModeOfArgs(entry.args);
@@ -3783,7 +3870,7 @@ export class V2Host {
         ? failure(resolution.failure.code, resolution.failure.message)
         : suspend(resolution.suspension.reason, resolution.suspension.code);
     }
-    return { ok: true, effectiveLimits, target: resolution.target };
+    return { ok: true, effectiveLimits: callLimits, target: resolution.target };
   }
 
   async #commitAdmittedOperationCheckout(
@@ -4194,6 +4281,15 @@ export class V2Host {
       );
     }
     const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const callLimitsResolution = resolveAgentCallLimits(identity.args, frozenLimits, effectiveLimits);
+    if (!callLimitsResolution.ok) {
+      return fatal(callLimitsResolution.failure.code, callLimitsResolution.failure.message);
+    }
+    let callLimits = callLimitsResolution.limits;
+    const priorAttempt = findWorkerAttempt(history, identity.launchId);
+    if (priorAttempt?.attemptMs !== undefined) {
+      callLimits = Object.freeze({ ...callLimits, attemptMs: priorAttempt.attemptMs });
+    }
     const access = resolveWorkerAccess({
       callWriteMode,
       frozenWorkerWriteGrant: snapshot.workers?.write,
@@ -4295,7 +4391,7 @@ export class V2Host {
       checkout: copyCheckoutIdentity(callTarget.checkout),
       workerWriteMode,
       exclusiveCheckout: identity.exclusiveCheckout === true || access.exclusiveCheckout,
-      limits: effectiveLimits,
+      limits: callLimits,
       requireCostCap: requireCostCapOf(run),
     } as WorkerAttemptIdentity;
     try {

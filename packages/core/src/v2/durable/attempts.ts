@@ -12,12 +12,13 @@
 import {
   EXEC_RESULT_SCHEMA,
   isAgentWriteMode,
+  normalizeAgentCommandArgs,
   normalizeExecCommandArgs,
   validateSchemaDescriptor,
   type SchemaDescriptor,
 } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
-import { validatePolicyLimits, type V2PolicyLimits } from "../limits.js";
+import { narrowCallAttemptLimit, validatePolicyLimits, type V2PolicyLimits } from "../limits.js";
 import { requireFrozenCommandGrant, type PolicySnapshotValue } from "../policy.js";
 import type { WorkerAttemptIdentity, WorkerHandle } from "../adapters/port.js";
 import type {
@@ -163,6 +164,7 @@ export function recordWorkerAttemptIntent(
     retryEligible: false,
     cleanup: "none",
     cleanupReason: null,
+    attemptMs: request.limits.attemptMs,
     startedAt: now,
     updatedAt: now,
   };
@@ -374,9 +376,27 @@ export function workerAttemptRequestFromHistory(
 ): WorkerAttemptIdentity | null {
   const entry = history.entries.find((candidate) => candidate.key === attempt.operationKey);
   if (entry === undefined) return null;
+  let frozenLimits: V2PolicyLimits;
+  try {
+    frozenLimits = validatePolicyLimits(run.policy.limits);
+  } catch {
+    return null;
+  }
+  let timeoutMs: number | undefined;
+  try {
+    if (entry.kind === "agent") {
+      timeoutMs = normalizeAgentCommandArgs(entry.args).timeoutMs;
+    } else if (entry.kind === "exec") {
+      timeoutMs = normalizeExecCommandArgs(entry.args).timeoutMs;
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
   let limits: V2PolicyLimits;
   try {
-    limits = validatePolicyLimits(run.policy.limits);
+    limits = narrowCallAttemptLimit(frozenLimits, frozenLimits, timeoutMs);
   } catch {
     return null;
   }
@@ -402,6 +422,15 @@ export function workerAttemptRequestFromHistory(
     } catch {
       command = undefined;
     }
+  }
+  if (command !== undefined) {
+    limits = Object.freeze({
+      ...limits,
+      attemptMs: Math.max(1, Math.min(limits.attemptMs, command.timeoutMs)),
+    });
+  }
+  if (attempt.attemptMs !== undefined) {
+    limits = Object.freeze({ ...limits, attemptMs: attempt.attemptMs });
   }
   const labels: Record<string, string> = {};
   for (const key of Object.keys(attempt.labels).sort()) {

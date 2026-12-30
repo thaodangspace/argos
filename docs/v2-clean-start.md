@@ -121,8 +121,9 @@ Policy semantics (`docs/v2-policy.md`):
 - `approvals.mode` must be `"voluntary"`; mandatory human approval is refused
   (`mandatory_approval_unsupported`) because a shared account/token cannot prove identity.
 - Every limit is a positive integer at/below its ceiling; you can lower them, not raise them.
-  Program options may only narrow (`limit_broadening`). A required unsupported cost cap is refused
-  (`resource_limit_unavailable`); `hc` reports no usage/cost.
+  The example policy uses a 30-minute `attemptMs`; the ceiling is 8 hours. Program options and an
+  optional per-call `timeoutMs` on `ctx.agent`/`ctx.exec` may only narrow (`limit_broadening`).
+  A required unsupported cost cap is refused (`resource_limit_unavailable`); `hc` reports no usage/cost.
 - Policy edits are re-read at every admission/dispatch; revoking a role/project denies new work
   immediately. Restore a valid policy to resume checks against the original frozen artifact.
 

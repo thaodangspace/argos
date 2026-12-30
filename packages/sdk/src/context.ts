@@ -33,6 +33,8 @@ export interface AgentOptions<O> {
   readonly write?: AgentWriteMode;
   /** Optional absolute working directory resolved and authorized against allowedProjectRoots. */
   readonly cwd?: string;
+  /** Optional per-call attempt timeout in milliseconds; may only narrow the policy attemptMs. */
+  readonly timeoutMs?: number;
 }
 
 export interface ParallelOptions {
@@ -45,6 +47,8 @@ export interface ExecOptions {
   readonly args?: readonly string[];
   /** Optional absolute working directory resolved and authorized against allowedProjectRoots. */
   readonly cwd?: string;
+  /** Optional per-call attempt timeout in milliseconds; may only narrow the policy attemptMs. */
+  readonly timeoutMs?: number;
 }
 
 /** Result of one completed command; a nonzero exit code is an ordinary result. */

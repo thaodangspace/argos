@@ -2442,6 +2442,9 @@ async function replayMode(request) {
   if (request.agentOptionsCwd !== undefined && typeof request.agentOptionsCwd !== "boolean") {
     throw new HelperError("invalid_request", "agentOptionsCwd must be a boolean");
   }
+  if (request.agentOptionsTimeoutMs !== undefined && typeof request.agentOptionsTimeoutMs !== "boolean") {
+    throw new HelperError("invalid_request", "agentOptionsTimeoutMs must be a boolean");
+  }
   const timeoutMs = request.wallMs;
   const context = vm.createContext(Object.create(null), {
     name: "argos-v2-replay",
@@ -2459,7 +2462,7 @@ async function replayMode(request) {
     `  const __branchContext = Object.freeze({ run: function (branch, fn) { return ${branchBinding}.run(branch, fn); }, get: function () { return ${branchBinding}.get(); } });`,
     "  try {",
     `    const __base = (${request.sdkRuntime});`,
-    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)}, limits: ${JSON.stringify({ maxFanout: request.maxFanout, maxConcurrentWorkersPerRun: request.maxConcurrentWorkersPerRun })}, agentOptionsCwd: ${request.agentOptionsCwd === false ? "false" : "true"}, branchContext: __branchContext });`,
+    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)}, limits: ${JSON.stringify({ maxFanout: request.maxFanout, maxConcurrentWorkersPerRun: request.maxConcurrentWorkersPerRun })}, agentOptionsCwd: ${request.agentOptionsCwd === false ? "false" : "true"}, agentOptionsTimeoutMs: ${request.agentOptionsTimeoutMs === false ? "false" : "true"}, branchContext: __branchContext });`,
     "    const __sdk = __runtime.sdk;",
     "    const __module = { exports: {} };",
     "    const __require = function (id) {",
@@ -2585,7 +2588,7 @@ function validateRequestShape(request, args) {
     }
   } else {
     const requiredKeys = ["channelId", "compiled", "history", "input", "invocationId", "maxConcurrentWorkersPerRun", "maxFanout", "mode", "protocol", "runId", "sdkRuntime", "type", "version", "wallMs"];
-    const optionalKeys = new Set(["agentOptionsCwd"]);
+    const optionalKeys = new Set(["agentOptionsCwd", "agentOptionsTimeoutMs"]);
     if (
       requiredKeys.some((key) => !Object.prototype.hasOwnProperty.call(request, key)) ||
       actualKeys.some((key) => !requiredKeys.includes(key) && !optionalKeys.has(key))
