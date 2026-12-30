@@ -18,7 +18,7 @@ import type { ArtifactVersions } from "../../../src/v2/contracts.js";
 import type { WorkerPortResult } from "../../../src/v2/adapters/port.js";
 import { V2Host, type V2HostOptions } from "../../../src/v2/durable/host.js";
 import { V2_PROPOSED_LIMITS } from "../../../src/v2/limits.js";
-import { cleanupNativeMonitorCache } from "../../../src/v2/platform/isolation.js";
+import { cleanupNativeMonitorCache } from "../../../src/v2/platform/native.js";
 import { createTestWorkerPort } from "../../v2/fakes/worker.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));

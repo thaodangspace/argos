@@ -1,10 +1,12 @@
 /**
- * Argos v2 isolated helper asset (selected helper asset executed inside the OS confinement).
+ * Argos v2 supervised helper asset (workflow source is trusted; node:vm is only for deterministic
+ * replay, not a security boundary).
  *
  * The trusted supervisor copies this file into a fresh per-run tool/work directory and launches it
- * under the macOS sandbox-exec profile or the Linux user/mount/PID/net namespace + chroot +
- * seccomp confinement. It receives exactly one bounded length-prefixed JSON request over a private
- * pipe and writes exactly one bounded response frame to stdout.
+ * as a separate Node helper process with a fixed minimal environment and sampled workload-tree
+ * resource monitor. The helper waits for the launcher's activation barrier before reading exactly
+ * one bounded length-prefixed JSON request over a private pipe, then writes exactly one bounded
+ * response frame to stdout.
  *
  * Modes:
  *  - compile: validate the workflow source policy (only the pinned SDK import, one default export,
@@ -224,7 +226,7 @@ function handshake(args) {
   const deadline = Date.now() + 5_000;
   while (!fs.existsSync(goPath)) {
     if (Date.now() > deadline) {
-      throw new HelperError("isolation_unavailable", "the confinement setup did not release the helper");
+      throw new HelperError("isolation_unavailable", "the launcher did not release the helper activation barrier");
     }
     pause(10);
   }
@@ -2108,7 +2110,7 @@ function compileMode(request, args) {
   try {
     fs.accessSync(args.compiler, fs.constants.X_OK);
   } catch {
-    throw new HelperError("isolation_unavailable", "the pinned compiler binary is not executable in this confinement");
+    throw new HelperError("isolation_unavailable", "the pinned compiler binary is not executable by the helper launcher");
   }
   const workDir = args.workDir;
   const sdkDir = path.join(workDir, "node_modules", "@thaodangspace", "argos-sdk");
@@ -2156,7 +2158,7 @@ function compileMode(request, args) {
       throw new HelperError("compilation_failed", "compiler diagnostics exceeded the bounded buffer");
     }
     if (code === "ENOENT" || code === "EACCES") {
-      throw new HelperError("isolation_unavailable", "the pinned compiler could not be executed in this confinement");
+      throw new HelperError("isolation_unavailable", "the pinned compiler could not be executed by the helper launcher");
     }
     throw new HelperError("compilation_failed", "the pinned compiler failed to start");
   }

@@ -5,8 +5,8 @@
  *   npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/validator.test.ts
  *
  * Every test uses temp roots/homes only; no real executor/worker, v1 state, credential or socket
- * leaves the loopback test process. The production helper is launched through the real macOS or
- * Linux OS confinement with the sampled workload-tree RSS monitor.
+ * leaves the loopback test process. The production helper is launched as a supervised macOS or
+ * Linux Node helper process with the sampled workload-tree RSS monitor.
  */
 
 import { spawnSync } from "node:child_process";
@@ -41,11 +41,11 @@ import {
   PINNED_SDK_VERSION,
 } from "../../../src/v2/evaluator/compiler.js";
 import { decodeHelperResponseFrame, decodeHelperResponseOrThrow } from "../../../src/v2/evaluator/bridge.js";
+import { cleanupNativeMonitorCache } from "../../../src/v2/platform/native.js";
 import {
-  cleanupNativeMonitorCache,
   interpretManagedChildResult,
   runIsolatedHelper,
-} from "../../../src/v2/platform/isolation.js";
+} from "../../../src/v2/platform/supervised.js";
 import { spawnManagedChild } from "../../../src/v2/platform/helper.js";
 
 const repoRoot = fileURLToPath(new URL("../../../../..", import.meta.url));
