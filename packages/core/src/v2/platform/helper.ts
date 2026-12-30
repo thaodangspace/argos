@@ -498,3 +498,181 @@ export function spawnSyncCommand(options: SyncCommandOptions): SyncCommandResult
   }
   return out;
 }
+
+// ------------------------------------------------------------------ operator-approved local commands
+
+export interface LocalCommandExitInfo {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly spawnError: boolean;
+  /** Wall-clock time the process exited and its stdio closed (or the spawn failed). */
+  readonly completedAt: number;
+}
+
+export interface LocalCommandReadiness {
+  readonly ok: boolean;
+  readonly pid?: number;
+}
+
+/**
+ * One directly spawned (no shell) local command process with a bounded end-of-output tail. The
+ * process runs in its own process group so timeout/cancel cleanup can terminate its children;
+ * only the tail bytes are retained in memory and no host descriptors leak into it.
+ */
+export interface LocalCommandProcess {
+  readonly ready: Promise<LocalCommandReadiness>;
+  readonly closed: Promise<LocalCommandExitInfo>;
+  kill(): void;
+  isExited(): boolean;
+  exitInfo(): LocalCommandExitInfo | null;
+  snapshotTail(maxBytes: number): { readonly text: string; readonly truncated: boolean };
+}
+
+export interface SpawnLocalCommandOptions {
+  readonly argv: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly maxTailBytes: number;
+  /** Clock used to record actual completion time; defaults to `Date.now`. */
+  readonly now?: () => number;
+}
+
+export function spawnLocalCommand(options: SpawnLocalCommandOptions): LocalCommandProcess {
+  const executable = options.argv[0] ?? "";
+  const args = options.argv.slice(1);
+  const maxTail = Math.max(1, Math.floor(options.maxTailBytes));
+  const now = options.now ?? (() => Date.now());
+  let chunks: Buffer[] = [];
+  let retainedBytes = 0;
+  let totalBytes = 0;
+  let exited = false;
+  let rootExited = false;
+  let exitState: LocalCommandExitInfo | null = null;
+  let spawnReady = false;
+  let resolveReady: ((value: LocalCommandReadiness) => void) | undefined;
+  let resolveClosed: ((value: LocalCommandExitInfo) => void) | undefined;
+  const ready = new Promise<LocalCommandReadiness>((resolve) => {
+    resolveReady = resolve;
+  });
+  const closed = new Promise<LocalCommandExitInfo>((resolve) => {
+    resolveClosed = resolve;
+  });
+  let pid: number | undefined;
+
+  const settleReady = (value: LocalCommandReadiness): void => {
+    if (spawnReady) return;
+    spawnReady = true;
+    resolveReady?.(value);
+  };
+  const settleClosed = (value: Omit<LocalCommandExitInfo, "completedAt">): void => {
+    if (exitState !== null) return;
+    exitState = { ...value, completedAt: now() };
+    exited = true;
+    settleReady(
+      exitState.spawnError ? { ok: false } : { ok: true, ...(pid === undefined ? {} : { pid }) },
+    );
+    resolveClosed?.(exitState);
+  };
+  const append = (chunk: Buffer): void => {
+    totalBytes += chunk.length;
+    if (chunk.length >= maxTail) {
+      chunks = [Buffer.from(chunk.subarray(chunk.length - maxTail))];
+      retainedBytes = maxTail;
+      return;
+    }
+    chunks.push(Buffer.from(chunk));
+    retainedBytes += chunk.length;
+    while (retainedBytes > maxTail && chunks.length > 0) {
+      const excess = retainedBytes - maxTail;
+      const first = chunks[0] as Buffer;
+      if (first.length <= excess) {
+        chunks.shift();
+        retainedBytes -= first.length;
+      } else {
+        chunks[0] = first.subarray(excess);
+        retainedBytes -= excess;
+      }
+    }
+  };
+  const kill = (): void => {
+    // Never signal the numeric PID/PGID after the root exits: the OS may already have recycled
+    // either identifier. Cleanup still waits for `closed` before releasing a checkout.
+    if (rootExited || exitState !== null) return;
+    if (typeof pid === "number" && pid > 0) {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        // The process group may already be gone.
+      }
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // The child may already be gone.
+      }
+    }
+  };
+
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(executable, args, {
+      cwd: options.cwd,
+      env: { ...options.env },
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+      shell: false,
+    });
+  } catch {
+    settleReady({ ok: false });
+    settleClosed({ code: null, signal: null, spawnError: true });
+    return {
+      ready,
+      closed,
+      kill,
+      isExited: () => true,
+      exitInfo: () => exitState,
+      snapshotTail: () => ({ text: "", truncated: false }),
+    };
+  }
+  pid = child.pid;
+  // The child is detached and may outlive a graceful daemon stop; never keep the daemon's event
+  // loop alive solely because a long-running approved command is still on its stdio pipes.
+  child.unref();
+  (child.stdout as unknown as { unref?: () => void } | null)?.unref?.();
+  (child.stderr as unknown as { unref?: () => void } | null)?.unref?.();
+  child.once("spawn", () => {
+    settleReady({ ok: true, ...(pid === undefined ? {} : { pid }) });
+  });
+  child.once("exit", () => {
+    rootExited = true;
+  });
+  child.stdout?.on("data", (chunk: Buffer) => append(chunk));
+  child.stderr?.on("data", (chunk: Buffer) => append(chunk));
+  child.once("error", () => {
+    kill();
+    settleClosed({ code: null, signal: null, spawnError: true });
+  });
+  child.once("close", (code, signal) => {
+    settleClosed({ code, signal, spawnError: false });
+  });
+
+  return {
+    ready,
+    closed,
+    kill,
+    isExited: () => exited,
+    exitInfo: () => exitState,
+    snapshotTail(maxBytes: number): { readonly text: string; readonly truncated: boolean } {
+      const joined = Buffer.concat(chunks, retainedBytes);
+      const limit = Math.max(0, Math.min(Math.floor(maxBytes), maxTail));
+      const slice = joined.length > limit ? joined.subarray(joined.length - limit) : joined;
+      let start = 0;
+      while (start < slice.length && start < 3 && ((slice[start] as number) & 0xc0) === 0x80) {
+        start += 1;
+      }
+      return {
+        text: slice.subarray(start).toString("utf8"),
+        truncated: totalBytes > limit,
+      };
+    },
+  };
+}

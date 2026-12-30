@@ -70,6 +70,15 @@ export const GATE_CHOICE_LIMIT = 64;
 export const GATE_CHOICES_LIMIT = 16;
 export const VERSION_LABEL_LIMIT = 64;
 
+/** Operator-approved local command (`ctx.exec`) bounds. */
+export const EXEC_COMMAND_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/u;
+export const EXEC_ARGS_LIMIT = 64;
+export const EXEC_ARG_LENGTH_LIMIT = 4_096;
+export const EXEC_ARGS_TOTAL_LIMIT = 16_384;
+export const EXEC_OUTPUT_TAIL_BYTES = 8_192;
+export const EXEC_TIMEOUT_MAX_MS = V2_LIMITS.runDeadlineMs;
+export const EXEC_TIMEOUT_MIN_MS = 1;
+
 const noNul = (value: string): boolean => !value.includes("\0");
 
 const ProtocolMajorSchema = z.literal(V2_PROTOCOL_MAJOR);
@@ -116,7 +125,7 @@ export function operationKey(identity: OperationIdentity): string {
   return `${identity.runId}:${identity.branchPath}:${String(identity.ordinal)}`;
 }
 
-export const OperationKindSchema = z.enum(["agent", "gate", "parallel", "sleep"]);
+export const OperationKindSchema = z.enum(["agent", "exec", "gate", "parallel", "sleep"]);
 export type OperationKind = z.infer<typeof OperationKindSchema>;
 
 // ------------------------------------------------------------------ schema subset
@@ -438,6 +447,146 @@ const ParallelArgsSchema = z.strictObject({
   concurrency: z.number().int().min(0).max(V2_LIMITS.maxConcurrentWorkersPerRun),
 });
 
+export interface ExecCommandArgs {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+function invalidExecArgs(message: string): never {
+  throw new ArgosV2Error("invalid_command", message);
+}
+
+/** Validate and normalize one `ctx.exec` argument object (`args` always defaults to `[]`). */
+export function normalizeExecCommandArgs(value: unknown): ExecCommandArgs {
+  if (!isPlainRecord(value)) invalidExecArgs("exec arguments must be a plain object");
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    invalidExecArgs("exec arguments must not use symbol keys");
+  }
+  const keys = Object.getOwnPropertyNames(value).sort();
+  const hasArgs = keys.length === 2 && keys[0] === "args" && keys[1] === "command";
+  if (!(keys.length === 1 || hasArgs) || keys[keys.length - 1] !== "command") {
+    invalidExecArgs("exec arguments must contain only command and optional args");
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(value, "command");
+  if (descriptor === undefined || !("value" in descriptor)) {
+    invalidExecArgs("exec command must be an own data property");
+  }
+  const command = descriptor.value;
+  if (typeof command !== "string" || !EXEC_COMMAND_NAME_PATTERN.test(command)) {
+    invalidExecArgs("exec command must match ^[a-z][a-z0-9_-]{0,63}$");
+  }
+  if (!hasArgs) return Object.freeze({ command, args: Object.freeze([]) as readonly string[] });
+  const argsDescriptor = Object.getOwnPropertyDescriptor(value, "args");
+  if (argsDescriptor === undefined || !("value" in argsDescriptor)) {
+    invalidExecArgs("exec args must be an own data property");
+  }
+  const rawArgs = argsDescriptor.value;
+  if (!Array.isArray(rawArgs) || rawArgs.length > EXEC_ARGS_LIMIT) {
+    invalidExecArgs(`exec args must be an array of at most ${String(EXEC_ARGS_LIMIT)} strings`);
+  }
+  let total = 0;
+  const args: string[] = [];
+  for (let index = 0; index < rawArgs.length; index += 1) {
+    const entry = rawArgs[index];
+    if (
+      typeof entry !== "string" ||
+      entry.length > EXEC_ARG_LENGTH_LIMIT ||
+      entry.includes("\0")
+    ) {
+      invalidExecArgs("each exec argument must be a bounded NUL-free string");
+    }
+    total += encodeUtf8(entry).byteLength;
+    if (total > EXEC_ARGS_TOTAL_LIMIT) {
+      invalidExecArgs(`exec arguments exceed ${String(EXEC_ARGS_TOTAL_LIMIT)} bytes`);
+    }
+    args.push(entry);
+  }
+  return Object.freeze({ command, args: Object.freeze(args) as readonly string[] });
+}
+
+const ExecArgsSchema = z.strictObject({
+  command: z.string().regex(EXEC_COMMAND_NAME_PATTERN),
+  args: z.array(z.string().max(EXEC_ARG_LENGTH_LIMIT).refine(noNul)).max(EXEC_ARGS_LIMIT).optional(),
+});
+
+export interface ExecResult {
+  readonly exitCode: number;
+  readonly outputTail: string;
+  readonly outputTruncated: boolean;
+}
+
+/** Frozen internal result schema for the built-in command adapter (never authored). */
+export const EXEC_RESULT_SCHEMA: SchemaDescriptor = Object.freeze({
+  kind: "object",
+  shape: Object.freeze({
+    exitCode: Object.freeze({ kind: "number" }),
+    outputTail: Object.freeze({ kind: "string" }),
+    outputTruncated: Object.freeze({ kind: "boolean" }),
+  }),
+});
+
+const ExecResultSchema = z.strictObject({
+  exitCode: z.number().int().min(0).max(255),
+  outputTail: z.string(),
+  outputTruncated: z.boolean(),
+});
+
+/** Validate one bounded command result value (nonzero exits are ordinary results). */
+export function validateExecResultValue(
+  value: unknown,
+  maxBytes: number = V2_LIMITS.maxResultBytes,
+): ExecResult {
+  const parsed = parseStrict(ExecResultSchema, value, "invalid_result", "exec result");
+  let bytes: number;
+  try {
+    bytes = canonicalJsonByteLength(parsed, { maxDepth: JSON_MAX_DEPTH });
+  } catch {
+    throw new ArgosV2Error("invalid_result", "exec result is not finite JSON");
+  }
+  if (bytes > maxBytes) {
+    throw new ArgosV2Error(
+      "result_too_large",
+      `exec result is ${String(bytes)} bytes; cap is ${String(maxBytes)}`,
+    );
+  }
+  return { exitCode: parsed.exitCode, outputTail: parsed.outputTail, outputTruncated: parsed.outputTruncated };
+}
+
+/**
+ * Build one bounded command result from the retained end of its combined output. When escaping
+ * would exceed the frozen result cap, keep the largest suffix that fits and mark it truncated.
+ */
+export function buildExecResult(
+  exitCode: number,
+  outputTail: string,
+  outputTruncated: boolean,
+  maxBytes: number = V2_LIMITS.maxResultBytes,
+): ExecResult {
+  const code = Math.max(0, Math.min(255, Math.trunc(exitCode)));
+  const text = outputTail.replaceAll("\0", "");
+  const measure = (candidate: string, truncated: boolean): number =>
+    canonicalJsonByteLength(
+      { exitCode: code, outputTail: candidate, outputTruncated: truncated },
+      { maxDepth: JSON_MAX_DEPTH },
+    );
+  let kept = text;
+  let truncated = outputTruncated;
+  if (measure(kept, truncated) > maxBytes) {
+    truncated = true;
+    const points = Array.from(kept);
+    let low = 0;
+    let high = points.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      const candidate = points.slice(points.length - mid).join("");
+      if (measure(candidate, true) <= maxBytes) low = mid;
+      else high = mid - 1;
+    }
+    kept = low === 0 ? "" : points.slice(points.length - low).join("");
+  }
+  return { exitCode: code, outputTail: kept, outputTruncated: truncated };
+}
+
 const CommandBaseFields = {
   protocol: ProtocolMajorSchema,
   version: ContractVersionSchema,
@@ -479,6 +628,16 @@ export const SleepCommandEnvelopeSchema = z.strictObject({
   concurrency: z.null(),
 });
 
+export const ExecCommandEnvelopeSchema = z.strictObject({
+  ...CommandBaseFields,
+  kind: z.literal("exec"),
+  args: ExecArgsSchema,
+  schema: z.null(),
+  schemaDigest: z.null(),
+  branchCount: z.null(),
+  concurrency: z.null(),
+});
+
 export const ParallelCommandEnvelopeSchema = z.strictObject({
   ...CommandBaseFields,
   kind: z.literal("parallel"),
@@ -491,6 +650,7 @@ export const ParallelCommandEnvelopeSchema = z.strictObject({
 
 export const CommandEnvelopeSchema = z.discriminatedUnion("kind", [
   AgentCommandEnvelopeSchema,
+  ExecCommandEnvelopeSchema,
   GateCommandEnvelopeSchema,
   SleepCommandEnvelopeSchema,
   ParallelCommandEnvelopeSchema,
@@ -505,6 +665,7 @@ export interface GateCommandArgs {
   readonly question: string;
   readonly choices: readonly string[];
 }
+export type { ExecCommandArgs as ExecArgs };
 export interface SleepCommandArgs {
   readonly ms: number;
 }
@@ -535,6 +696,14 @@ export interface AgentCommandEnvelope extends CommandBaseEnvelope {
   readonly branchCount: null;
   readonly concurrency: null;
 }
+export interface ExecCommandEnvelope extends CommandBaseEnvelope {
+  readonly kind: "exec";
+  readonly args: ExecCommandArgs;
+  readonly schema: null;
+  readonly schemaDigest: null;
+  readonly branchCount: null;
+  readonly concurrency: null;
+}
 export interface GateCommandEnvelope extends CommandBaseEnvelope {
   readonly kind: "gate";
   readonly args: GateCommandArgs;
@@ -562,6 +731,7 @@ export interface ParallelCommandEnvelope extends CommandBaseEnvelope {
 
 export type CommandEnvelope =
   | AgentCommandEnvelope
+  | ExecCommandEnvelope
   | GateCommandEnvelope
   | SleepCommandEnvelope
   | ParallelCommandEnvelope;
@@ -602,6 +772,12 @@ export function validateCommandEnvelope(value: unknown): CommandEnvelope {
     const schema = validateSchemaDescriptor(parsed.schema);
     assertDigest(parsed.schemaDigest, schemaDigest(schema), "command schema");
     return { ...parsed, args, schema } as unknown as AgentCommandEnvelope;
+  }
+  if (parsed.kind === "exec") {
+    const args = normalizeExecCommandArgs(parsed.args);
+    const argDigest = canonicalJsonDigest(args, { maxDepth: JSON_MAX_DEPTH });
+    assertDigest(parsed.argDigest, argDigest, "command argument");
+    return { ...parsed, args } as unknown as ExecCommandEnvelope;
   }
   const argDigest = canonicalJsonDigest(parsed.args, { maxDepth: JSON_MAX_DEPTH });
   assertDigest(parsed.argDigest, argDigest, "command argument");
@@ -692,6 +868,9 @@ export function validateResultEnvelope(value: unknown): ResultEnvelope {
     }
   } else if (parsed.schemaDigest !== null) {
     throw new ArgosV2Error("invalid_result", "non-agent results must carry a null schemaDigest");
+  }
+  if (parsed.kind === "exec" && parsed.status === "settled") {
+    validateExecResultValue(parsed.value);
   }
   if (parsed.status === "settled") {
     const valueBytes = canonicalJsonByteLength(parsed.value, { maxDepth: JSON_MAX_DEPTH });
@@ -911,12 +1090,17 @@ export const EventPayloadSchema = z.discriminatedUnion("kind", [
     branchPath: BranchPathSchema,
     ordinal: OrdinalSchema,
     operationKind: OperationKindSchema,
+    command: z.string().regex(EXEC_COMMAND_NAME_PATTERN).optional(),
   }),
   z.strictObject({
     kind: z.literal("operation_settled"),
     operationKey: OperationKeySchema,
     operationKind: OperationKindSchema,
     attempt: AttemptNumberSchema,
+    command: z.string().regex(EXEC_COMMAND_NAME_PATTERN).optional(),
+    exitCode: z.number().int().min(0).max(255).optional(),
+    startedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    durationMs: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   }),
   z.strictObject({
     kind: z.literal("operation_failed"),
@@ -924,6 +1108,9 @@ export const EventPayloadSchema = z.discriminatedUnion("kind", [
     operationKind: OperationKindSchema,
     code: ErrorCodeSchema,
     attempt: AttemptNumberSchema,
+    command: z.string().regex(EXEC_COMMAND_NAME_PATTERN).optional(),
+    startedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    durationMs: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   }),
   z.strictObject({
     kind: z.literal("gate_pending"),

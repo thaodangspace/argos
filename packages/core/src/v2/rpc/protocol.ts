@@ -331,6 +331,8 @@ export const RunOperationSummarySchema = z.strictObject({
   concurrency: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   gateId: z.string().min(1).max(GATE_ID_LIMIT).refine(noNul, { message: "must not contain NUL" }).optional(),
   wakeAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  command: z.string().min(1).max(64).regex(/^[a-z][a-z0-9_-]{0,63}$/u).optional(),
+  exitCode: z.number().int().min(0).max(255).nullable().optional(),
 });
 export type RunOperationSummary = z.infer<typeof RunOperationSummarySchema>;
 

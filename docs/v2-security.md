@@ -17,10 +17,28 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   v1 state (`$ARGOS_HOME/argos.sqlite`, `token`, `serve.pid`, `worktrees/`, schedules) is never
   read, migrated, repaired, chmodded or deleted by v2; a v1 home or unsafe path supplied as the
   v2 home is refused before storage is touched.
-- **Operator policy is the only authority.** `<v2-home>/policy.json` (strict six-key version 1)
-  supplies allowed real project roots, roles, worker trust/write intent, voluntary-only approvals
-  and finite limits. No project file, workflow source, input or request option can grant
-  authority. Role lookup is own-key on a null-prototype map; inherited names are denied.
+- **Operator policy is the only authority.** `<v2-home>/policy.json` (version 1; six required keys
+  plus optional `commands`) supplies allowed real project roots, roles/commands, worker
+  trust/write intent, voluntary-only approvals and finite limits. No project file, workflow
+  source, input or request option can grant authority. Role and command lookup are own-key on
+  null-prototype maps; inherited names are denied.
+- **Approved local commands (`ctx.exec`).** The operator names every permitted command with a
+  frozen `argv`, `timeoutMs`, `write` mode and optional `allowArgs` (default false). The daemon
+  spawns the resolved argv directly (`shell: false`) in the run's project root; the workflow
+  cannot supply a program or shell syntax, only a policy command name and, when explicitly
+  allowed, bounded appended arguments. Frozen and current command definitions must match or the
+  command is refused `policy_denied` before launch; disallowed arguments, unknown commands and
+  removed definitions never launch. Commands run with the operator's local authority in the
+  daemon's sanctioned environment with every `ARGOS_*` variable stripped and no sandbox beyond
+  an ordinary process; only approve trusted commands. The retained end of combined output is
+  bounded (at most 8 KiB, further trimmed to the frozen result bound) and stored only in private
+  replay history; `status`/`watch`/events expose only command name, timing and exit code, never
+  output. `shared-checkout` commands use the same durable checkout queue/lease/generation as
+  writable workers; writer ownership is held through cleanup/restart. A daemon stop or crash while
+  a command may have started never silently relaunches it: restart suspends `launch_uncertain`
+  with an unresolved worker (a writer keeps its checkout ownership) until operator reconciliation.
+  Timeout/failed-start failures are typed operation failures with no automatic retry; nonzero
+  exits are ordinary settled results.
 - **`hc` only.** Public operator policy accepts `executor: "hc"` with a canonical
   `hc/<template>` target only; `paseo`/`rex`/unknown executors, mismatched target prefixes and
   unsafe templates are `policy_invalid`. Runtime validation (`validateWorkerTarget`,
@@ -58,7 +76,7 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
 
 | Data | Classification | Where it lives | Public/default handling |
 |---|---|---|---|
-| Workflow source, compiled artifact, input schema, parsed input/options, prompts, agent results, failed attempt details, gate decision records | **Private** | `argos.sqlite` (`0600`) inside `0700` home; artifact/run/history documents | Never in `run.status`, `run.list`, watch events, `daemon.json`, policy/identity marker, logs or error text. Only the explicit authorized `run.wait` result returns the terminal value |
+| Workflow source, compiled artifact, input schema, parsed input/options, prompts, agent results, command output tails, failed attempt details, gate decision records | **Private** | `argos.sqlite` (`0600`) inside `0700` home; artifact/run/history documents | Never in `run.status`, `run.list`, watch events, `daemon.json`, policy/identity marker, logs or error text. Only the explicit authorized `run.wait` result returns the terminal value |
 | Complete replay history, budget counters, attempt identities/handles, resolution mode, checkout identity/lease/generation/acknowledgement, unresolved workers | **Private** | History and capacity documents in `argos.sqlite` | Projected to bounded operations/attempts/targets/timing/counters/unresolved list plus resolved mode, waiting/held reason, blocking run/attempt when assigned, generation, opaque checkout reference and both enforcement flags; absolute paths, prompts/diffs/results, arguments/schemas omitted |
 | Receipts (request digest, ids), run index, gate documents, bounded event window | Mixed | `argos.sqlite` (`0600`) | Events carry only cursors, operation keys/kinds, attempts, targets, gate ids/choices, timings and terminal status/code. Gate questions/choices are public through `gates`/`status` |
 | Operator policy, home identity marker, token, daemon metadata | Operator/config | `0600` files in `0700` home | Policy/marker contain no workflow data or credentials; metadata has no token; token file is `0600` |
@@ -308,6 +326,10 @@ packages/core/test/e2e/v2/recovery.test.ts`; plus existing v2 suites (`policy`, 
   asset and builds it with the host C compiler at runtime (unprivileged temp path, unlinked after
   load); missing assets/primitives/accounting fail closed. A native escape inside the confined
   helper would still face file/network/subprocess denial but not clock/entropy syscall denial.
+- **Approved commands have operator authority.** `ctx.exec` runs operator-approved programs
+  directly without a shell but not in a sandbox; the workflow cannot choose the program yet the
+  approved program can modify the checkout or host accessible to the daemon user. `read-only` is a
+  scheduling declaration only, never enforcement. Only list trusted `argv` entries in `commands`.
 - **`hc` workers have operator authority.** `read-only` and candidate `shared-checkout` are
   trusted-worker intent; `hc` has no enforced read-only sandbox and no worktree isolation
   (`enforcesReadOnly: false`, `enforcesWorktreeIsolation: false`; `isolated-worktree` refused).
@@ -316,7 +338,10 @@ packages/core/test/e2e/v2/recovery.test.ts`; plus existing v2 suites (`policy`, 
   Only run trusted programs/templates on hosts where that authority is acceptable.
 - **No exactly-once remote execution.** Adoption is label-verified unique; ambiguous/unreadable
   scans suspend `launch_uncertain` and record unresolved workers. Cleanup is best effort after
-  durable settlement; unresolved remote terminals must be reconciled by the operator.
+  durable settlement; unresolved remote terminals must be reconciled by the operator. Local
+  `ctx.exec` commands have the same limit: a daemon crash/stop while a command may have started
+  suspends instead of relaunching, and a detached command may continue writing until the operator
+  stops it; only its bounded output tail is retained, not full output.
 - **Private data remains readable to the operator and copies.** `0600` files and SQLite are not
   encryption at rest; OS accounts, root/admin, backups, snapshots, memory/core dumps and swap can
   expose private replay data. Ordinary deletion is not secure erasure.

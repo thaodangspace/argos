@@ -10,13 +10,15 @@
  */
 
 import {
+  EXEC_RESULT_SCHEMA,
   isAgentWriteMode,
+  normalizeExecCommandArgs,
   validateSchemaDescriptor,
   type SchemaDescriptor,
 } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import { validatePolicyLimits, type V2PolicyLimits } from "../limits.js";
-import type { PolicySnapshotValue } from "../policy.js";
+import { requireFrozenCommandGrant, type PolicySnapshotValue } from "../policy.js";
 import type { WorkerAttemptIdentity, WorkerHandle } from "../adapters/port.js";
 import type {
   V2HistoryDocumentValue,
@@ -379,10 +381,27 @@ export function workerAttemptRequestFromHistory(
     return null;
   }
   let schema: SchemaDescriptor;
-  try {
-    schema = validateSchemaDescriptor(entry.schema);
-  } catch {
-    return null;
+  if (entry.kind === "exec") {
+    schema = EXEC_RESULT_SCHEMA;
+  } else {
+    try {
+      schema = validateSchemaDescriptor(entry.schema);
+    } catch {
+      return null;
+    }
+  }
+  let command: { readonly argv: readonly string[]; readonly timeoutMs: number } | undefined;
+  if (entry.kind === "exec") {
+    try {
+      const args = normalizeExecCommandArgs(entry.args);
+      const frozen = requireFrozenCommandGrant(run.policy, args.command);
+      command = {
+        argv: [...frozen.argv, ...(frozen.allowArgs ? args.args : [])],
+        timeoutMs: frozen.timeoutMs,
+      };
+    } catch {
+      command = undefined;
+    }
   }
   const labels: Record<string, string> = {};
   for (const key of Object.keys(attempt.labels).sort()) {
@@ -431,5 +450,6 @@ export function workerAttemptRequestFromHistory(
     requireCostCap: options["requireCostCap"] === true,
     name: attempt.name,
     labels: Object.freeze(labels),
+    ...(command === undefined ? {} : { command }),
   };
 }

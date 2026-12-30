@@ -133,9 +133,15 @@ export async function runStatusCommand(
       for (const operation of run.operations ?? []) {
         const target = operation.target === null ? "-" : operation.target;
         const failure = operation.failureCode === null ? "" : ` failure=${operation.failureCode}`;
+        const exec =
+          operation.command === undefined
+            ? ""
+            : ` command=${operation.command} exitCode=${operation.exitCode === undefined || operation.exitCode === null ? "-" : String(operation.exitCode)}` +
+              ` startedAt=${operation.timing.startedAt === null ? "-" : String(operation.timing.startedAt)}` +
+              ` updatedAt=${operation.timing.updatedAt === null ? "-" : String(operation.timing.updatedAt)}`;
         io.stdout(
           `  ${operation.kind} ${operation.operationKey} ${operation.status} ` +
-            `attempt=${String(operation.attempt)}/${String(operation.attempts)} target=${target}${failure}\n`,
+            `attempt=${String(operation.attempt)}/${String(operation.attempts)} target=${target}${exec}${failure}\n`,
         );
       }
       for (const gate of run.gates ?? []) {

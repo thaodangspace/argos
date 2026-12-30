@@ -32,6 +32,7 @@ import type {
 } from "../contracts.js";
 import {
   BRANCH_PATH_LIMIT,
+  EXEC_RESULT_SCHEMA,
   OPERATION_KEY_LIMIT,
   V2_CONTRACT_VERSION,
   V2_LIMITS,
@@ -39,10 +40,12 @@ import {
   agentWriteModeOfArgs,
   isAgentWriteMode,
   normalizeAgentCommandArgs,
+  normalizeExecCommandArgs,
   operationKey,
   schemaDigest,
   validateCommandEnvelope,
   validateEventSequence,
+  validateExecResultValue,
   validateResultEnvelope,
   validateSchemaDescriptor,
 } from "../contracts.js";
@@ -821,7 +824,7 @@ function validateConsumedHistory(
     if (typeof ordinal !== "number" || !Number.isInteger(ordinal) || ordinal < 0) {
       return { ok: false, message: "consumed history trace ordinal is invalid" };
     }
-    if (typeof kind !== "string" || !["agent", "gate", "parallel", "sleep"].includes(kind)) {
+    if (typeof kind !== "string" || !["agent", "exec", "gate", "parallel", "sleep"].includes(kind)) {
       return { ok: false, message: "consumed history trace kind is invalid" };
     }
     if (seen.has(key)) return { ok: false, message: `operation consumed twice: ${key}` };
@@ -988,6 +991,27 @@ function buildReplayCommandEnvelope(
       concurrency: null,
     });
   }
+  if (draft.kind === "exec") {
+    const rawArgs = validateJsonValue(draft.args, { maxDepth: JSON_MAX_DEPTH });
+    const args = normalizeExecCommandArgs(rawArgs) as unknown as JsonValue;
+    const argDigest = canonicalJsonDigest(args, { maxDepth: JSON_MAX_DEPTH });
+    return validateCommandEnvelope({
+      protocol: V2_PROTOCOL_MAJOR,
+      version: V2_CONTRACT_VERSION,
+      type: "command",
+      invocationId,
+      runId,
+      branchPath: draft.branchPath,
+      ordinal: draft.ordinal,
+      kind: "exec",
+      args,
+      schema: null,
+      argDigest,
+      schemaDigest: null,
+      branchCount: null,
+      concurrency: null,
+    });
+  }
   if (draft.kind === "parallel") {
     if (!isPlainRecord(draft.args)) {
       throw new ArgosV2Error("invalid_command", "parallel arguments must be an object");
@@ -1101,6 +1125,14 @@ function validateEvaluatorOutcome(
   // blocked
   const pendingEntries = history.entries.filter((entry) => entry.status === "pending");
   for (const entry of pendingEntries) {
+    if (entry.kind === "exec") {
+      try {
+        normalizeExecCommandArgs(entry.args);
+      } catch {
+        return { ok: false, failure: failure("invalid_run_state", "pending exec intent is invalid") };
+      }
+      continue;
+    }
     if (entry.kind !== "agent") continue;
     try {
       agentWriteModeOfArgs(entry.args);
@@ -1288,9 +1320,19 @@ function versionMismatch(
   return null;
 }
 
+function isWorkerOperationKind(kind: OperationKind): kind is "agent" | "exec" {
+  return kind === "agent" || kind === "exec";
+}
+
+function execCommandNameOfArgs(args: JsonValue): string | undefined {
+  if (!isPlainRecord(args)) return undefined;
+  const command = args["command"];
+  return typeof command === "string" ? command : undefined;
+}
+
 function newOperationEntry(
   runId: string,
-  command: Extract<CommandEnvelope, { readonly kind: "agent" }>,
+  command: Extract<CommandEnvelope, { readonly kind: "agent" | "exec" }>,
   invocationId: string,
   childTaskId: string,
   authorization: V2DispatchAuthorizationEntry,
@@ -1298,7 +1340,7 @@ function newOperationEntry(
   if (!isAgentWriteMode(authorization.workerWriteMode)) {
     throw new ArgosV2Error(
       "invalid_run_state",
-      "agent dispatch authorization is missing its resolved write mode",
+      "worker dispatch authorization is missing its resolved write mode",
     );
   }
   const key = operationKey(command);
@@ -1307,11 +1349,11 @@ function newOperationEntry(
     invocationId,
     branchPath: command.branchPath,
     ordinal: command.ordinal,
-    kind: "agent",
+    kind: command.kind,
     args: command.args as unknown as JsonValue,
-    schema: command.schema as unknown as JsonValue,
+    schema: command.kind === "agent" ? (command.schema as unknown as JsonValue) : null,
     argDigest: command.argDigest,
-    schemaDigest: command.schemaDigest,
+    schemaDigest: command.kind === "agent" ? command.schemaDigest : null,
     executor: authorization.executor,
     target: authorization.target,
     workerWriteMode: authorization.workerWriteMode,
@@ -1375,6 +1417,13 @@ function parseResultEnvelopeFromOutcome(
         return { kind: "fatal", failure: failure("invalid_result", "sleep result must be null") };
       }
       return { kind: "settled", value: envelope.value };
+    }
+    if (entry.kind === "exec") {
+      try {
+        return { kind: "settled", value: validateExecResultValue(envelope.value) as unknown as JsonValue };
+      } catch {
+        return { kind: "fatal", failure: failure("invalid_result", "exec result is invalid") };
+      }
     }
     if (entry.kind !== "agent") {
       return { kind: "fatal", failure: failure("invalid_result", "operation result kind is not supported") };
@@ -2074,7 +2123,7 @@ export function createWorkflowRootTaskDefinition(
           const tentativeEntries = [...drafts.history.entries, ...placeholderEntries];
           const tentativeStatus = (() => {
             const pending = tentativeEntries.filter((entry) => entry.status === "pending");
-            if (pending.some((entry) => entry.kind === "agent")) return "running";
+            if (pending.some((entry) => isWorkerOperationKind(entry.kind))) return "running";
             if (pending.some((entry) => entry.kind === "gate" || entry.kind === "sleep")) return "waiting";
             return "running";
           })();
@@ -2127,8 +2176,8 @@ export function createWorkflowRootTaskDefinition(
               branchPath: command.branchPath,
               ordinal: command.ordinal,
               kind: command.kind,
-              attempt: command.kind === "agent" ? 1 : 0,
-              launchId: command.kind === "agent" ? `${key}#1` : "",
+              attempt: isWorkerOperationKind(command.kind) ? 1 : 0,
+              launchId: isWorkerOperationKind(command.kind) ? `${key}#1` : "",
               ...(gateId === null ? {} : { gateId }),
               ...(wakeAt === null ? {} : { wakeAt }),
             };
@@ -2187,6 +2236,9 @@ export function createWorkflowRootTaskDefinition(
                 branchPath: entry.branchPath,
                 ordinal: entry.ordinal,
                 operationKind: entry.kind,
+                ...(entry.kind === "exec"
+                  ? { command: execCommandNameOfArgs(entry.args) as string }
+                  : {}),
               },
               commitNow,
               effectiveLimits,
@@ -2213,26 +2265,26 @@ export function createWorkflowRootTaskDefinition(
           const checkoutKey = runCheckout?.key ?? drafts.run.projectRoot;
           const checkoutRootId = runCheckout?.rootId;
           const queuedAgents: Array<{
-            readonly command: Extract<CommandEnvelope, { readonly kind: "agent" }>;
+            readonly command: Extract<CommandEnvelope, { readonly kind: "agent" | "exec" }>;
             readonly authorization: V2DispatchAuthorizationEntry;
             readonly entry: V2HistoryEntryValue;
             readonly maxActive: number;
           }> = [];
           for (const item of admitted) {
-            if (item.command.kind !== "agent") continue;
+            if (!isWorkerOperationKind(item.command.kind)) continue;
             const entry = drafts.history.entries.find(
               (candidate) => candidate.key === operationKey(item.command),
             );
             if (entry === undefined) {
               return await failTerminalDispatch(
-                { code: "internal_error", message: "agent operation entry was not committed" },
+                { code: "internal_error", message: "worker operation entry was not committed" },
                 effectiveLimits,
               );
             }
             const auth = item.authorization;
             if (!isAgentWriteMode(auth.workerWriteMode)) {
               return await failTerminalDispatch(
-                { code: "invalid_run_state", message: "agent dispatch authorization is missing its resolved write mode" },
+                { code: "invalid_run_state", message: "worker dispatch authorization is missing its resolved write mode" },
                 effectiveLimits,
               );
             }
@@ -2251,7 +2303,12 @@ export function createWorkflowRootTaskDefinition(
               createdAt: commitNow,
               deadlineAt: drafts.history.deadlineAt,
             });
-            queuedAgents.push({ command: item.command, authorization: auth, entry, maxActive: Math.max(1, item.maxActive ?? effectiveLimits.maxConcurrentWorkersPerRun) });
+            queuedAgents.push({
+              command: item.command as Extract<CommandEnvelope, { readonly kind: "agent" | "exec" }>,
+              authorization: auth,
+              entry,
+              maxActive: Math.max(1, item.maxActive ?? effectiveLimits.maxConcurrentWorkersPerRun),
+            });
           }
           const submitted = drafts.run.submittedOptions;
           const requireCostCap =
@@ -2278,12 +2335,18 @@ export function createWorkflowRootTaskDefinition(
             const name = deriveWorkerName(launchId);
             let attemptRequest: (WorkerAttemptIdentity & { readonly checkout: CheckoutIdentitySnapshot }) | null = null;
             if (auth.attemptCapable === true && runCheckout !== undefined) {
-              const schema = storedSchemaDescriptor(entry.schema);
-              if (schema === null) {
-                return await failTerminalDispatch(
-                  { code: "invalid_run_state", message: "agent operation intent has no schema" },
-                  effectiveLimits,
-                );
+              let schema: SchemaDescriptor;
+              if (entry.kind === "exec") {
+                schema = EXEC_RESULT_SCHEMA;
+              } else {
+                const storedSchema = storedSchemaDescriptor(entry.schema);
+                if (storedSchema === null) {
+                  return await failTerminalDispatch(
+                    { code: "invalid_run_state", message: "agent operation intent has no schema" },
+                    effectiveLimits,
+                  );
+                }
+                schema = storedSchema;
               }
               attemptRequest = {
                 runId,
@@ -2291,7 +2354,7 @@ export function createWorkflowRootTaskDefinition(
                 invocationId: entry.invocationId,
                 branchPath: entry.branchPath,
                 ordinal: entry.ordinal,
-                kind: "agent",
+                kind: entry.kind,
                 attempt: entry.attempt,
                 launchId,
                 executor: auth.executor as WorkerAttemptIdentity["executor"],
@@ -2300,7 +2363,7 @@ export function createWorkflowRootTaskDefinition(
                 args: entry.args,
                 schema,
                 argDigest: entry.argDigest,
-                schemaDigest: entry.schemaDigest ?? "",
+                schemaDigest: entry.kind === "exec" ? schemaDigest(EXEC_RESULT_SCHEMA) : (entry.schemaDigest ?? ""),
                 projectRoot: drafts.run.projectRoot,
                 projectMatchedRoot: drafts.run.projectMatchedRoot,
                 checkout: copyCheckoutIdentity(runCheckout),
@@ -2659,14 +2722,14 @@ export function createWorkflowRootTaskDefinition(
           }
           const eventsNeeded = processed.length;
           const releasesReservation = (entry: V2HistoryEntryValue): boolean => {
-            if (entry.kind !== "agent") return true;
+            if (!isWorkerOperationKind(entry.kind)) return true;
             const launchId = entry.launchIds[entry.launchIds.length - 1];
             const attempt =
               launchId === undefined ? undefined : findWorkerAttempt(drafts.history, launchId);
             return attempt === undefined || attemptStopVerified(attempt);
           };
           const processedAgents = processed.filter(
-            (update) => update.entry.kind === "agent" && releasesReservation(update.entry),
+            (update) => isWorkerOperationKind(update.entry.kind) && releasesReservation(update.entry),
           ).length;
           const tentativeReservations = { ...drafts.history.reservations };
           tentativeReservations.activeWorkers = Math.max(
@@ -2724,7 +2787,28 @@ export function createWorkflowRootTaskDefinition(
             update.entry.result = update.result;
             update.entry.failure = update.failure;
             await releaseSettledEntryResources(tx, drafts.history, update.entry, commitNow);
+            const latestLaunchId = update.entry.launchIds[update.entry.launchIds.length - 1];
+            const settledAttempt =
+              latestLaunchId === undefined
+                ? undefined
+                : findWorkerAttempt(drafts.history, latestLaunchId);
+            const execEventBase =
+              update.entry.kind === "exec"
+                ? {
+                    command: execCommandNameOfArgs(update.entry.args) as string,
+                    ...(settledAttempt === undefined
+                      ? {}
+                      : {
+                          startedAt: settledAttempt.startedAt,
+                          durationMs: Math.max(0, commitNow - settledAttempt.startedAt),
+                        }),
+                  }
+                : {};
             if (update.status === "settled") {
+              const settledExitCode =
+                update.entry.kind === "exec" && isPlainRecord(update.result)
+                  ? (update.result["exitCode"] as number)
+                  : undefined;
               appendRunEvent(
                 drafts.history,
                 drafts.events,
@@ -2732,7 +2816,9 @@ export function createWorkflowRootTaskDefinition(
                   kind: "operation_settled",
                   operationKey: update.entry.key,
                   operationKind: update.entry.kind,
-                  attempt: update.entry.kind === "agent" ? update.entry.attempt : null,
+                  attempt: isWorkerOperationKind(update.entry.kind) ? update.entry.attempt : null,
+                  ...execEventBase,
+                  ...(settledExitCode === undefined ? {} : { exitCode: settledExitCode }),
                 },
                 commitNow,
                 limits,
@@ -2746,7 +2832,8 @@ export function createWorkflowRootTaskDefinition(
                   operationKey: update.entry.key,
                   operationKind: update.entry.kind,
                   code: (update.failure as Failure).code,
-                  attempt: update.entry.kind === "agent" ? update.entry.attempt : null,
+                  attempt: isWorkerOperationKind(update.entry.kind) ? update.entry.attempt : null,
+                  ...execEventBase,
                 },
                 commitNow,
                 limits,
@@ -3159,7 +3246,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
         const commitAborted = async (): Promise<void> => {
           await operationRuntime.commit(
             async (tx: Tx) => {
-              if (input.kind === "agent") {
+              if (isWorkerOperationKind(input.kind)) {
                 await removeCheckoutQueueRequest(tx, input.runId, input.operationKey, input.attempt);
               }
               return {
@@ -3276,7 +3363,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 );
               }
               const fatalEntry = historyDraft.entries.find((candidate) => candidate.key === input.operationKey);
-              if (input.kind === "agent" && fatalEntry !== undefined) {
+              if (isWorkerOperationKind(input.kind) && fatalEntry !== undefined) {
                 await releaseUnissuedEntryResources(tx, historyDraft, fatalEntry, commitNow);
               }
               await removeCheckoutQueueForRun(tx, input.runId);
@@ -3366,7 +3453,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   );
                 }
                 const deadlineEntry = historyDraft.entries.find((candidate) => candidate.key === input.operationKey);
-                if (input.kind === "agent" && deadlineEntry !== undefined) {
+                if (isWorkerOperationKind(input.kind) && deadlineEntry !== undefined) {
                   await releaseUnissuedEntryResources(tx, historyDraft, deadlineEntry, commitNow);
                 }
                 await removeCheckoutQueueForRun(tx, input.runId);
@@ -3391,7 +3478,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 };
               }
               const attempt = findWorkerAttempt(historyDraft, input.launchId);
-              if (input.kind === "agent") {
+              if (isWorkerOperationKind(input.kind)) {
                 await removeCheckoutQueueRequest(tx, input.runId, input.operationKey, input.attempt);
               }
               if (envelope.status === "settled") {
@@ -3465,7 +3552,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               }
               if (!isRecoverableOperationFailure(envelope.failure.code)) {
                 const fatalEntry = historyDraft.entries.find((candidate) => candidate.key === input.operationKey);
-                if (input.kind === "agent" && fatalEntry !== undefined) {
+                if (isWorkerOperationKind(input.kind) && fatalEntry !== undefined) {
                   await releaseUnissuedEntryResources(tx, historyDraft, fatalEntry, services.now());
                 }
                 await removeCheckoutQueueForRun(tx, input.runId);
@@ -3539,7 +3626,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
               const publicReason =
                 suspension.reason.replaceAll("\0", " ").slice(0, 500) || suspension.code;
-              if (input.kind === "agent") {
+              if (isWorkerOperationKind(input.kind)) {
                 await removeCheckoutQueueRequest(tx, input.runId, input.operationKey, input.attempt);
               }
               const suspendedAttempt = findWorkerAttempt(drafts.history, input.launchId);
@@ -3565,7 +3652,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   recordUnresolvedWorker(drafts.history, suspendedAttempt, publicReason, commitNow);
                 }
               }
-              if (input.kind === "agent") {
+              if (isWorkerOperationKind(input.kind)) {
                 const suspendedEntry = drafts.history.entries.find(
                   (candidate) => candidate.key === input.operationKey,
                 );
@@ -3820,6 +3907,14 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
         if (entry.kind === "agent") {
           try {
             agentWriteModeOfArgs(entry.args);
+          } catch {
+            await commitFatal(failure("invalid_run_state", "operation intent arguments are invalid"));
+            return;
+          }
+        }
+        if (entry.kind === "exec") {
+          try {
+            normalizeExecCommandArgs(entry.args);
           } catch {
             await commitFatal(failure("invalid_run_state", "operation intent arguments are invalid"));
             return;

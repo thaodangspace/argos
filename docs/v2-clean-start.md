@@ -57,7 +57,7 @@ before opening storage.
 
 The v2 state root must be a real directory owned by you with mode `0700`; existing homes are
 verified, never repaired. Its policy file `<v2-home>/policy.json` must be a regular non-symlink file
-mode `0600` (no group/other bits), at most 64 KiB, strict six-key JSON version 1. It is the only
+mode `0600` (no group/other bits), at most 64 KiB, strict version-1 JSON with six required keys plus optional `commands` for operator-approved `ctx.exec` commands. It is the only
 authority: workflow source, project files, inputs and request options cannot grant roots, roles,
 targets, write access, approvals or limits.
 

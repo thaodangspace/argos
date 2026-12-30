@@ -77,6 +77,29 @@ async function writeFrame(io: V2CliIo, jsonl: boolean, frame: WatchFrame): Promi
         `event cursor=${String(frame.cursor)} checkout_acknowledged operationKey=${event.operationKey} ` +
         `attempt=${event.attemptId} mode=${event.mode} generation=${String(event.generation)} ` +
         `checkout=${event.checkout}\n`;
+    } else if (
+      event.kind === "operation_intent" &&
+      event.command !== undefined
+    ) {
+      text =
+        `event cursor=${String(frame.cursor)} at=${String(frame.at)} operation_intent ` +
+        `command=${event.command} operationKey=${event.operationKey}\n`;
+    } else if (
+      (event.kind === "operation_settled" || event.kind === "operation_failed") &&
+      event.command !== undefined
+    ) {
+      const exit =
+        event.kind === "operation_settled" && event.exitCode !== undefined
+          ? ` exitCode=${String(event.exitCode)}`
+          : "";
+      const timing =
+        event.startedAt === undefined
+          ? ""
+          : ` startedAt=${String(event.startedAt)} durationMs=${String(event.durationMs ?? 0)}`;
+      const code = event.kind === "operation_failed" ? ` code=${event.code}` : "";
+      text =
+        `event cursor=${String(frame.cursor)} at=${String(frame.at)} ${event.kind} ` +
+        `command=${event.command} operationKey=${event.operationKey}${exit}${timing}${code}\n`;
     } else {
       const detail = frame.detail === undefined ? "" : ` detail=${JSON.stringify(frame.detail)}`;
       text = `event cursor=${String(frame.cursor)} ${event.kind}${detail}\n`;
@@ -96,6 +119,15 @@ async function writeFrame(io: V2CliIo, jsonl: boolean, frame: WatchFrame): Promi
       `operations=${String(run.operations?.length ?? 0)} gates=${String(run.gates?.length ?? 0)} ` +
       `attempts=${String(run.attempts?.length ?? 0)} waiting=${String(waiting)} held=${String(held)}` +
       `${enforcement}\n`;
+    for (const operation of run.operations ?? []) {
+      if (operation.command === undefined) continue;
+      const exit = operation.exitCode === undefined || operation.exitCode === null ? "-" : String(operation.exitCode);
+      const started = operation.timing.startedAt === null ? "-" : String(operation.timing.startedAt);
+      const updated = operation.timing.updatedAt === null ? "-" : String(operation.timing.updatedAt);
+      text +=
+        `  operation ${operation.kind} ${operation.operationKey} ${operation.status} ` +
+        `command=${operation.command} exitCode=${exit} startedAt=${started} updatedAt=${updated}\n`;
+    }
     for (const request of run.checkout?.requests ?? []) {
       const attempt = request.attemptId === undefined ? "-" : request.attemptId;
       const generation =

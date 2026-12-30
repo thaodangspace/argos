@@ -678,6 +678,34 @@
       return neverCall(branch);
     }
 
+    function parseExecOptions(options) {
+      if (!isPlainRecord(options)) throw new Error("exec options must be an object");
+      var keys = ownKeys(options);
+      var hasArgs = keys.length === 2 && keys[0] === "args" && keys[1] === "command";
+      if (!(keys.length === 1 || hasArgs) || keys[keys.length - 1] !== "command") {
+        throw new Error("exec options must contain only command and optional args");
+      }
+      var command = ownData(options, "command");
+      if (typeof command !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(command)) {
+        throw new Error("command must match ^[a-z][a-z0-9_-]{0,63}$");
+      }
+      var args = [];
+      if (hasArgs) {
+        var rawArgs = ownData(options, "args");
+        if (!Array.isArray(rawArgs) || rawArgs.length > 64) {
+          throw new Error("args must be an array of at most 64 strings");
+        }
+        for (var i = 0; i < rawArgs.length; i += 1) {
+          var entry = rawArgs[i];
+          if (typeof entry !== "string" || entry.length > 4096 || entry.indexOf("\0") !== -1) {
+            throw new Error("each argument must be a bounded NUL-free string");
+          }
+          args.push(entry);
+        }
+      }
+      return { args: { command: command, args: args }, schema: null };
+    }
+
     function parseGateOptions(options) {
       if (!isPlainRecord(options)) throw new Error("gate options must be an object");
       var keys = ownKeys(options);
@@ -889,6 +917,114 @@
         blockBranch(parentBranch);
         return await NEVER;
       }
+    }
+
+    function exec(options) {
+      if (fatal !== null || finalized) return neverCall(branchNow());
+      var branch = branchNow();
+      if (branch === null) {
+        setFatal("policy_violation", "no_branch", "operation outside workflow");
+        return neverCall(null);
+      }
+      var ordinal = branch.ordinal;
+      branch.ordinal = ordinal + 1;
+      var parsed;
+      try {
+        parsed = parseExecOptions(options);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", error && error.message ? error.message : "invalid arguments");
+        return neverCall(branch);
+      }
+      var argCanonical;
+      try {
+        argCanonical = canon(parsed.args);
+      } catch (error) {
+        setFatal("policy_violation", "invalid_arguments", "exec arguments are not finite JSON");
+        return neverCall(branch);
+      }
+      var key = runId + ":" + branch.branchPath + ":" + String(ordinal);
+      var historical = history[key];
+      if (historical !== undefined) {
+        if (historical.kind !== "exec") {
+          setFatal("nondeterministic_workflow", "kind", "operation " + key + " changed kind");
+          return neverCall(branch);
+        }
+        if (
+          (historical.schemaCanonical === null || historical.schemaCanonical === undefined
+            ? null
+            : historical.schemaCanonical) !== null
+        ) {
+          setFatal("nondeterministic_workflow", "output_schema", "operation " + key + " changed output schema");
+          return neverCall(branch);
+        }
+        if (historical.argCanonical !== argCanonical) {
+          setFatal("nondeterministic_workflow", "argument", "operation " + key + " changed arguments");
+          return neverCall(branch);
+        }
+        var traceArgs;
+        try {
+          traceArgs = cloneJson(parsed.args);
+        } catch (error) {
+          setFatal("policy_violation", "invalid_arguments", "exec arguments are not finite JSON");
+          return neverCall(branch);
+        }
+        recordConsumed(key, {
+          key: key,
+          branchPath: branch.branchPath,
+          ordinal: ordinal,
+          kind: "exec",
+          args: traceArgs,
+          schema: null,
+        });
+        if (fatal !== null) return neverCall(branch);
+        if (historical.status === "settled") {
+          var stored = historical.result;
+          if (
+            !isPlainRecord(stored) ||
+            typeof stored.exitCode !== "number" ||
+            Math.floor(stored.exitCode) !== stored.exitCode ||
+            stored.exitCode < 0 ||
+            stored.exitCode > 255 ||
+            typeof stored.outputTail !== "string" ||
+            typeof stored.outputTruncated !== "boolean" ||
+            Object.keys(stored).sort().join(",") !== "exitCode,outputTail,outputTruncated"
+          ) {
+            setFatal("policy_violation", "invalid_result", "stored exec result is invalid");
+            return neverCall(branch);
+          }
+          var resultValue;
+          try {
+            resultValue = deepFreeze(cloneJson({
+              exitCode: stored.exitCode,
+              outputTail: stored.outputTail,
+              outputTruncated: stored.outputTruncated,
+            }));
+          } catch (error) {
+            setFatal("policy_violation", "non_json_result", "stored exec result is not finite JSON");
+            return neverCall(branch);
+          }
+          return resolvedCall(resultValue, branch);
+        }
+        if (historical.status === "failed") {
+          return rejectedCall(operationError(historical.failure), branch);
+        }
+        addPending(key);
+        blockBranch(branch);
+        return neverCall(branch);
+      }
+      addCommand(
+        {
+          kind: "exec",
+          branchPath: branch.branchPath,
+          ordinal: ordinal,
+          args: parsed.args,
+          schema: null,
+        },
+        key,
+      );
+      if (fatal !== null) return neverCall(branch);
+      blockBranch(branch);
+      return neverCall(branch);
     }
 
     function gate(options) {
@@ -1328,6 +1464,9 @@
       },
       parallel: function (items, run, options) {
         return parallel(items, run, options);
+      },
+      exec: function (options) {
+        return exec(options);
       },
     };
 

@@ -33,11 +33,14 @@ import {
   GATE_CHOICE_LIMIT,
   GATE_ID_LIMIT,
   TERMINAL_FAILURE_RESERVE_BYTES,
+  EXEC_RESULT_SCHEMA,
   agentWriteModeOfArgs,
   isAgentWriteMode,
+  normalizeExecCommandArgs,
   operationKey,
   schemaDigest,
   validateEventSequence,
+  validateExecResultValue,
   validateResultEnvelope,
   validateRunStateEnvelope,
   type ArtifactEnvelope,
@@ -70,9 +73,13 @@ import {
   authorizeFrozenProject,
   createPolicySnapshot,
   loadV2Policy,
+  requireCurrentCommandGrant,
+  requireFrozenCommandGrant,
   requireFrozenRoleGrant,
   requireRoleGrant,
   resolveCallWorkerWriteMode,
+  samePolicyCommand,
+  type PolicyCommandValue,
   type PolicyExecutorId,
   type PolicySnapshotValue,
   type RoleGrantValue,
@@ -93,6 +100,12 @@ import {
   type WorkerPortRegistry,
 } from "../adapters/port.js";
 import { resolveWorkerAccess } from "../adapters/access.js";
+import {
+  COMMAND_ROUTING_IDENTITY,
+  COMMAND_WORKER_CAPABILITIES,
+  COMMAND_WORKER_EXECUTOR,
+  createCommandWorkerAdapter,
+} from "../adapters/command.js";
 import {
   assertWorkerAdapterCapabilities,
   deriveWorkerLabels,
@@ -293,6 +306,8 @@ export interface V2HostOptions {
   readonly onWorkChanged?: () => void;
   /** Poll interval for Phase 10 worker status checks; default `WORKER_POLL_MS_DEFAULT`. */
   readonly workerPollMs?: number;
+  /** Internal test seam for a deterministic command adapter; production uses the local runner. */
+  readonly commandAdapter?: WorkerAttemptAdapter;
   /**
    * Internal test-only seam for deterministic in-process checkout resolution. The production
    * daemon never sets this; it uses the trusted platform Git/worktree resolver.
@@ -445,7 +460,128 @@ function requireCostCapOf(run: { readonly submittedOptions?: unknown }): boolean
 }
 
 /** SDK operations supported by the Phase 13 workflow evaluator. */
-const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "parallel", "gate", "sleep"] as const;
+const WORKFLOW_SUPPORTED_OPERATIONS = ["agent", "exec", "parallel", "gate", "sleep"] as const;
+
+interface ResolvedCommandPolicy {
+  readonly commandName: string;
+  readonly command: PolicyCommandValue;
+  readonly argv: readonly string[];
+  readonly workerWriteMode: WorkerWriteMode;
+  readonly maxConcurrentWorkers: number;
+  readonly exclusiveCheckout: boolean;
+  readonly limits: V2PolicyLimits;
+}
+
+type CommandPolicyResolution =
+  | { readonly ok: true; readonly resolved: ResolvedCommandPolicy }
+  | {
+      readonly ok: false;
+      readonly suspend: boolean;
+      readonly failure: Failure;
+    };
+
+/** Resolve one exec command against the frozen snapshot, current policy and policy write grant. */
+function resolveCommandPolicy(
+  argsRaw: unknown,
+  snapshot: PolicySnapshotValue,
+  currentPolicy: V2PolicyValue,
+  branchConcurrent: boolean,
+  effectiveLimits: V2PolicyLimits,
+): CommandPolicyResolution {
+  let args;
+  try {
+    args = normalizeExecCommandArgs(argsRaw);
+  } catch {
+    return {
+      ok: false,
+      suspend: false,
+      failure: { code: "invalid_command", message: "exec command arguments are invalid" },
+    };
+  }
+  let frozen: PolicyCommandValue;
+  try {
+    frozen = requireFrozenCommandGrant(snapshot, args.command);
+  } catch (error) {
+    if (error instanceof ArgosV2Error && error.code === "invalid_run_state") {
+      return {
+        ok: false,
+        suspend: false,
+        failure: { code: "invalid_run_state", message: "the frozen command definition is invalid" },
+      };
+    }
+    return {
+      ok: false,
+      suspend: false,
+      failure: { code: "policy_denied", message: "the requested command was not frozen at admission" },
+    };
+  }
+  let current: PolicyCommandValue;
+  try {
+    current = requireCurrentCommandGrant(currentPolicy, args.command);
+  } catch {
+    return {
+      ok: false,
+      suspend: true,
+      failure: {
+        code: "policy_denied",
+        message: "the requested command is not granted by the current operator policy",
+      },
+    };
+  }
+  if (!samePolicyCommand(frozen, current)) {
+    return {
+      ok: false,
+      suspend: true,
+      failure: {
+        code: "policy_denied",
+        message: "the command definition no longer matches its frozen grant",
+      },
+    };
+  }
+  if (args.args.length > 0 && !frozen.allowArgs) {
+    return {
+      ok: false,
+      suspend: false,
+      failure: { code: "policy_denied", message: "this command does not permit workflow-supplied arguments" },
+    };
+  }
+  const access = resolveWorkerAccess({
+    callWriteMode: frozen.write,
+    frozenWorkerWriteGrant: snapshot.workers?.write,
+    currentWorkerWriteGrant: currentPolicy.workers.write,
+    capabilities: COMMAND_WORKER_CAPABILITIES,
+    branchConcurrent,
+    verifiedCheckout: false,
+    maxConcurrentWorkersPerRun: effectiveLimits.maxConcurrentWorkersPerRun,
+  });
+  if (!access.ok) {
+    const suspend =
+      access.stage === "capability" ||
+      (access.stage === "policy" && !(access.code === "invalid_command" || access.deniedBy === "frozen"));
+    return {
+      ok: false,
+      suspend,
+      failure: { code: access.code, message: access.message },
+    };
+  }
+  const argv = [...frozen.argv, ...(frozen.allowArgs ? args.args : [])];
+  const limits: V2PolicyLimits = Object.freeze({
+    ...effectiveLimits,
+    attemptMs: Math.max(1, Math.min(effectiveLimits.attemptMs, frozen.timeoutMs)),
+  });
+  return {
+    ok: true,
+    resolved: {
+      commandName: args.command,
+      command: frozen,
+      argv,
+      workerWriteMode: access.workerWriteMode,
+      maxConcurrentWorkers: access.maxConcurrentWorkers,
+      exclusiveCheckout: access.exclusiveCheckout,
+      limits,
+    },
+  };
+}
 
 function checkoutLeaseScope(lease: Pick<V2CheckoutLease, "checkoutKey" | "checkoutRootId">): {
   readonly checkoutKey: string;
@@ -670,6 +806,7 @@ export class V2Host {
   readonly #fence = new RunLaunchFence();
   readonly #inflightLaunches = new Map<string, Map<string, Promise<WorkerLaunchResult>>>();
   readonly #workerPollMs: number;
+  readonly #commandAdapter: WorkerAttemptAdapter;
   readonly #checkoutResolver: CheckoutResolver;
   #writerBarrierActive = false;
   #workChangedListener: (() => void) | undefined;
@@ -694,6 +831,7 @@ export class V2Host {
     engineVersions: ArtifactVersions;
     onWorkChanged?: () => void;
     workerPollMs?: number;
+    commandAdapter: WorkerAttemptAdapter;
     checkoutResolver: CheckoutResolver;
   }) {
     this.#harness = init.harness;
@@ -713,6 +851,7 @@ export class V2Host {
     this.#engineVersions = init.engineVersions;
     this.#workChangedListener = init.onWorkChanged;
     this.#workerPollMs = init.workerPollMs ?? WORKER_POLL_MS_DEFAULT;
+    this.#commandAdapter = init.commandAdapter;
     this.#checkoutResolver = init.checkoutResolver;
   }
 
@@ -861,6 +1000,12 @@ export class V2Host {
       engineVersions,
       ...(options.onWorkChanged === undefined ? {} : { onWorkChanged: options.onWorkChanged }),
       ...(options.workerPollMs === undefined ? {} : { workerPollMs: options.workerPollMs }),
+      commandAdapter:
+        options.commandAdapter ??
+        createCommandWorkerAdapter({
+          env: options.env ?? process.env,
+          now: () => clock.now(),
+        }),
       checkoutResolver:
         options.checkoutResolver ??
         ((projectRoot: string) => resolveCheckoutIdentity(projectRoot)),
@@ -1765,7 +1910,10 @@ export class V2Host {
       executor: string,
       branchConcurrent: boolean,
     ) => {
-      const port = resolveWorkerAdapter(this.#adapters, executor);
+      const port =
+        executor === COMMAND_WORKER_EXECUTOR
+          ? this.#commandAdapter
+          : resolveWorkerAdapter(this.#adapters, executor);
       const capabilities =
         port !== undefined && isWorkerAttemptAdapter(port) ? port.capabilities : undefined;
       return resolveWorkerAccess({
@@ -1821,7 +1969,45 @@ export class V2Host {
       return null;
     };
     for (const entry of history.entries) {
-      if (entry.status !== "pending" || entry.kind !== "agent" || entry.executor === null) continue;
+      if (entry.status !== "pending") continue;
+      if (entry.kind === "exec") {
+        const resolved = resolveCommandPolicy(
+          entry.args,
+          snapshot,
+          currentPolicy,
+          entry.branchPath !== "",
+          effectiveLimits,
+        );
+        if (!resolved.ok) {
+          return resolved.suspend
+            ? {
+                ok: false,
+                suspend: {
+                  reason: `${resolved.failure.code}: ${resolved.failure.message}`
+                    .replaceAll("\0", " ")
+                    .slice(0, 500),
+                  code: resolved.failure.code,
+                },
+              }
+            : { ok: false, fatal: resolved.failure };
+        }
+        if (
+          entry.workerWriteMode !== undefined &&
+          entry.workerWriteMode !== resolved.resolved.workerWriteMode
+        ) {
+          return {
+            ok: false,
+            suspend: {
+              reason: "policy_denied: the frozen operation write mode is no longer authorized",
+              code: "policy_denied",
+            },
+          };
+        }
+        const entryWriterRefusal = writerRefusal(resolved.resolved.workerWriteMode);
+        if (entryWriterRefusal !== null) return entryWriterRefusal;
+        continue;
+      }
+      if (entry.kind !== "agent" || entry.executor === null) continue;
       let entryCallMode: unknown;
       try {
         entryCallMode = agentWriteModeOfArgs(entry.args);
@@ -1928,6 +2114,43 @@ export class V2Host {
           workerWriteMode: "",
           maxConcurrentWorkers: effectiveLimits.maxConcurrentWorkersPerRun,
           exclusiveCheckout: false,
+        });
+        continue;
+      }
+      if (command.kind === "exec") {
+        const resolved = resolveCommandPolicy(
+          command.args,
+          snapshot,
+          currentPolicy,
+          command.branchPath !== "",
+          effectiveLimits,
+        );
+        if (!resolved.ok) {
+          return resolved.suspend
+            ? {
+                ok: false,
+                suspend: {
+                  reason: `${resolved.failure.code}: ${resolved.failure.message}`
+                    .replaceAll("\0", " ")
+                    .slice(0, 500),
+                  code: resolved.failure.code,
+                },
+              }
+            : { ok: false, fatal: resolved.failure };
+        }
+        const resolvedCommand = resolved.resolved;
+        const commandWriterRefusal = writerRefusal(resolvedCommand.workerWriteMode);
+        if (commandWriterRefusal !== null) return commandWriterRefusal;
+        draftAuthorizations.push({
+          role: "exec",
+          executor: COMMAND_WORKER_EXECUTOR,
+          target: `command/${resolvedCommand.commandName}`,
+          limits: resolvedCommand.limits,
+          workerWriteMode: resolvedCommand.workerWriteMode,
+          maxConcurrentWorkers: resolvedCommand.maxConcurrentWorkers,
+          exclusiveCheckout: resolvedCommand.exclusiveCheckout,
+          attemptCapable: true,
+          routingDigest: COMMAND_ROUTING_IDENTITY,
         });
         continue;
       }
@@ -2091,6 +2314,9 @@ export class V2Host {
    */
   async executeWorkflowOperation(params: V2OperationTaskParams): Promise<V2OperationExecutionResult> {
     const { entry, run, history } = params;
+    if (entry.kind === "exec") {
+      return await this.#executeWorkflowCommand(params);
+    }
     const base = {
       protocol: 1 as const,
       version: 1 as const,
@@ -2543,6 +2769,529 @@ export class V2Host {
     return fatal(silentFailure("invalid_result", "worker returned an invalid status"));
   }
 
+  #adapterForAttempt(executor: string): WorkerAttemptAdapter | undefined {
+    if (executor === COMMAND_WORKER_EXECUTOR) return this.#commandAdapter;
+    return resolveWorkerAttemptAdapter(this.#adapters, executor);
+  }
+
+  #allowedExecutorsFor(executor: string): readonly PolicyExecutorId[] {
+    if (executor === COMMAND_WORKER_EXECUTOR) {
+      return [...this.#policyExecutors, COMMAND_WORKER_EXECUTOR];
+    }
+    return this.#policyExecutors;
+  }
+
+  async #recheckCommandAttempt(
+    identity: WorkerAttemptIdentity,
+    params: V2OperationTaskParams,
+  ): Promise<WorkerLaunchRecheck> {
+    const { entry, run } = params;
+    const suspend = (reason: string, code: string): WorkerLaunchRecheck => ({
+      kind: "suspend",
+      suspension: { reason: reason.replaceAll("\0", " ").slice(0, 500), code },
+    });
+    const fatal = (code: V2ErrorCode, message: string): WorkerLaunchRecheck => ({
+      kind: "fatal",
+      failure: { code, message: message.replaceAll("\0", " ").slice(0, 500) || code },
+    });
+    if (
+      run.versions.sdk !== this.#engineVersions.sdk ||
+      run.versions.compiler !== this.#engineVersions.compiler ||
+      run.versions.runtime !== this.#engineVersions.runtime
+    ) {
+      return suspend(
+        "version_incompatible: the frozen artifact versions do not match this runtime",
+        "version_incompatible",
+      );
+    }
+    const snapshot = run.policy as PolicySnapshotValue;
+    let frozenLimits: V2PolicyLimits;
+    try {
+      frozenLimits = validatePolicyLimits(snapshot.limits);
+    } catch {
+      return fatal("invalid_run_state", "the frozen policy snapshot is invalid");
+    }
+    if (snapshot.workers?.trust !== "trusted") {
+      return suspend("policy_denied: frozen worker trust is not trusted", "policy_denied");
+    }
+    let currentPolicy: V2PolicyValue;
+    let project: { readonly projectRoot: string; readonly matchedRoot: string };
+    try {
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+      project = authorizeFrozenProject(currentPolicy, run.projectRoot);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
+      return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
+    }
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const resolved = resolveCommandPolicy(
+      entry.args,
+      snapshot,
+      currentPolicy,
+      entry.branchPath !== "",
+      effectiveLimits,
+    );
+    if (!resolved.ok) {
+      const reason = `${resolved.failure.code}: ${resolved.failure.message}`;
+      return resolved.suspend
+        ? suspend(reason, resolved.failure.code)
+        : fatal(resolved.failure.code, resolved.failure.message);
+    }
+    const command = resolved.resolved;
+    if (command.workerWriteMode !== identity.workerWriteMode) {
+      return suspend(
+        "policy_denied: the frozen operation write mode is no longer authorized",
+        "policy_denied",
+      );
+    }
+    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
+    if (run.checkout !== undefined) {
+      try {
+        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
+      } catch {
+        return fatal("invalid_run_state", "the stored run checkout identity is invalid");
+      }
+      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
+        return fatal(
+          "invalid_run_state",
+          "the stored run checkout identity does not match the project root",
+        );
+      }
+    }
+    let capturedCheckout: CheckoutIdentitySnapshot | undefined;
+    try {
+      capturedCheckout = requestCheckoutIdentity(identity);
+    } catch {
+      return fatal("invalid_run_state", "the command attempt checkout identity is invalid");
+    }
+    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
+    if (!resolvedCheckout.ok) {
+      return suspend(
+        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
+        "project_not_allowed",
+      );
+    }
+    const expectedCheckout = frozenRunCheckout ?? capturedCheckout;
+    if (
+      expectedCheckout !== undefined &&
+      !sameCheckoutIdentity(expectedCheckout, resolvedCheckout.identity)
+    ) {
+      return suspend(
+        "project_not_allowed: the checkout identity changed before launch",
+        "project_not_allowed",
+      );
+    }
+    if (command.workerWriteMode !== "read-only") {
+      if (resolvedCheckout.identity.kind !== "git-worktree") {
+        return suspend(
+          "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+          "write_mode_unsupported",
+        );
+      }
+      if (await this.#homeWriterBarrier()) {
+        return suspend(
+          "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+          "write_mode_unsupported",
+        );
+      }
+    }
+    const updated = {
+      ...identity,
+      projectRoot: project.projectRoot,
+      projectMatchedRoot: project.matchedRoot,
+      checkout: copyCheckoutIdentity(resolvedCheckout.identity),
+      workerWriteMode: command.workerWriteMode,
+      exclusiveCheckout: identity.exclusiveCheckout === true || command.exclusiveCheckout,
+      limits: command.limits,
+      command: { argv: command.argv, timeoutMs: command.command.timeoutMs },
+      requireCostCap: identity.requireCostCap,
+    } as WorkerAttemptIdentity & { readonly checkout: CheckoutIdentitySnapshot };
+    try {
+      assertWorkerAdapterCapabilities(this.#commandAdapter, updated, {
+        allowedExecutors: this.#allowedExecutorsFor(COMMAND_WORKER_EXECUTOR),
+      });
+    } catch (error) {
+      if (error instanceof ArgosV2Error) return fatal(error.code, error.message);
+      return fatal("invalid_run_state", "command adapter capability check failed");
+    }
+    return { kind: "ok", request: updated };
+  }
+
+  async #ensureCommandCheckoutAdmitted(
+    params: V2OperationTaskParams,
+    initialIdentity: WorkerAttemptIdentity,
+  ): Promise<
+    | { readonly kind: "ok"; readonly identity: WorkerAttemptIdentity }
+    | { readonly kind: "aborted" }
+    | { readonly kind: "fatal"; readonly failure: Failure }
+    | {
+        readonly kind: "suspend";
+        readonly suspension: { readonly reason: string; readonly code: string };
+      }
+  > {
+    let identity = initialIdentity;
+    for (;;) {
+      if (params.signal?.aborted === true) return { kind: "aborted" };
+      const status = await this.#checkRunStatus(params.history.runId);
+      if (status !== "active") return { kind: "aborted" };
+      const now = this.#clock.now();
+      if (now >= params.history.deadlineAt) {
+        return {
+          kind: "fatal",
+          failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
+        };
+      }
+      const capacityRaw = (await this.#harness.snapshot(CapacityDoc, this.#context)) as unknown as
+        | Partial<CapacityDocumentValue>
+        | undefined;
+      const existingLease = capacityRaw?.checkoutLeases?.[identity.launchId];
+      let checkoutIdentity: CheckoutIdentitySnapshot | undefined;
+      try {
+        checkoutIdentity = requestCheckoutIdentity(identity);
+      } catch {
+        return {
+          kind: "fatal",
+          failure: {
+            code: "invalid_run_state",
+            message: "the command attempt checkout identity is invalid",
+          },
+        };
+      }
+      if (checkoutIdentity === undefined) {
+        return {
+          kind: "fatal",
+          failure: {
+            code: "invalid_run_state",
+            message: "the command attempt checkout identity is missing",
+          },
+        };
+      }
+      if (existingLease === undefined) {
+        const rechecked = await this.#recheckCommandAttempt(identity, params);
+        if (rechecked.kind === "aborted") return { kind: "aborted" };
+        if (rechecked.kind === "fatal") return { kind: "fatal", failure: rechecked.failure };
+        if (rechecked.kind === "suspend") return { kind: "suspend", suspension: rechecked.suspension };
+        identity = rechecked.request;
+        const refreshed = requestCheckoutIdentity(identity);
+        if (refreshed === undefined) {
+          return {
+            kind: "fatal",
+            failure: {
+              code: "invalid_run_state",
+              message: "the command attempt checkout identity is missing",
+            },
+          };
+        }
+        checkoutIdentity = refreshed;
+      }
+      const outcome = await this.#commitAdmittedOperationCheckout(
+        params,
+        identity,
+        identity,
+        COMMAND_ROUTING_IDENTITY,
+        checkoutIdentity,
+        identity.limits,
+      );
+      if (outcome.kind === "admitted") {
+        return { kind: "ok", identity };
+      }
+      if (outcome.kind === "fatal") return { kind: "fatal", failure: outcome.failure };
+      if (outcome.kind === "aborted") return { kind: "aborted" };
+      const waitMs = Math.max(
+        1,
+        Math.min(this.#workerPollMs, Math.max(1, params.history.deadlineAt - this.#clock.now())),
+      );
+      try {
+        await this.#sleep(waitMs, params.signal);
+      } catch {
+        if (params.signal !== undefined && params.signal.aborted) return { kind: "aborted" };
+      }
+    }
+  }
+
+  async #executeWorkflowCommand(params: V2OperationTaskParams): Promise<V2OperationExecutionResult> {
+    const { entry, run, history } = params;
+    const base = {
+      protocol: 1 as const,
+      version: 1 as const,
+      type: "result" as const,
+      invocationId: entry.invocationId,
+      runId: history.runId,
+      branchPath: entry.branchPath,
+      ordinal: entry.ordinal,
+      kind: entry.kind,
+      argDigest: entry.argDigest,
+      schemaDigest: entry.schemaDigest,
+    };
+    const silentFailure = (code: V2ErrorCode, message: string): Failure => ({
+      code,
+      message: message.replaceAll("\0", " ").slice(0, 500) || code,
+    });
+    const fatal = (fail: Failure): V2OperationExecutionResult => ({ kind: "fatal", failure: fail });
+    const resultFailed = (
+      fail: Failure,
+      retryEligible?: boolean,
+      outcomeValid?: boolean,
+    ): V2OperationExecutionResult => ({
+      kind: "result",
+      envelope: validateResultEnvelope({ ...base, status: "failed", failure: fail }),
+      ...(retryEligible === undefined ? {} : { retryEligible }),
+      ...(outcomeValid === undefined ? {} : { outcomeValid }),
+    });
+    const suspend = (reason: string, code: V2ErrorCode): V2OperationExecutionResult => ({
+      kind: "suspend",
+      suspension: {
+        reason: reason.replaceAll("\0", " ").slice(0, 500),
+        code,
+      },
+    });
+    if (entry.kind !== "exec" || entry.executor !== COMMAND_WORKER_EXECUTOR || entry.target === null) {
+      return fatal(silentFailure("invalid_run_state", "operation intent is incomplete"));
+    }
+    if (
+      run.runId !== history.runId ||
+      run.runId !== params.input.runId ||
+      history.artifactDigest !== run.artifactDigest ||
+      run.versions.sdk !== history.versions.sdk ||
+      run.versions.compiler !== history.versions.compiler ||
+      run.versions.runtime !== history.versions.runtime
+    ) {
+      return fatal(silentFailure("invalid_run_state", "the frozen run and history identity disagree"));
+    }
+    let expectedKey: string;
+    try {
+      expectedKey = operationKey({
+        runId: run.runId,
+        branchPath: entry.branchPath,
+        ordinal: entry.ordinal,
+      });
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "operation intent identity is invalid"));
+    }
+    if (expectedKey !== entry.key) {
+      return fatal(silentFailure("invalid_run_state", "operation intent key does not match its identity"));
+    }
+    let commandArgs;
+    try {
+      commandArgs = normalizeExecCommandArgs(entry.args);
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "exec operation arguments are invalid"));
+    }
+    if (entry.target !== `command/${commandArgs.command}`) {
+      return fatal(silentFailure("invalid_run_state", "exec operation target does not match its command"));
+    }
+    let recomputedArgDigest: string;
+    try {
+      recomputedArgDigest = canonicalJsonDigest(commandArgs, { maxDepth: JSON_MAX_DEPTH });
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "exec operation arguments are not finite JSON"));
+    }
+    if (recomputedArgDigest !== entry.argDigest) {
+      return fatal(silentFailure("digest_mismatch", "exec operation argument digest changed"));
+    }
+    if (entry.schema !== null || entry.schemaDigest !== null) {
+      return fatal(silentFailure("invalid_run_state", "exec operation intent must not carry a schema"));
+    }
+    if (
+      run.versions.sdk !== this.#engineVersions.sdk ||
+      run.versions.compiler !== this.#engineVersions.compiler ||
+      run.versions.runtime !== this.#engineVersions.runtime
+    ) {
+      return suspend(
+        "version_incompatible: the frozen artifact versions do not match this runtime",
+        "version_incompatible",
+      );
+    }
+    const snapshot = run.policy as PolicySnapshotValue;
+    let frozenLimits: V2PolicyLimits;
+    try {
+      frozenLimits = validatePolicyLimits(snapshot.limits);
+    } catch {
+      return fatal(silentFailure("invalid_run_state", "the frozen policy snapshot is invalid"));
+    }
+    if (snapshot.workers?.trust !== "trusted") {
+      return suspend("policy_denied: frozen worker trust is not trusted", "policy_denied");
+    }
+    let currentPolicy: V2PolicyValue;
+    let project: { readonly projectRoot: string; readonly matchedRoot: string };
+    try {
+      currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
+      project = authorizeFrozenProject(currentPolicy, run.projectRoot);
+    } catch (error) {
+      if (error instanceof ArgosV2Error) return suspend(`${error.code}: ${error.message}`, error.code);
+      return suspend("policy_invalid: the current operator policy is invalid", "policy_invalid");
+    }
+    const effectiveLimits = tightenLimits(frozenLimits, currentPolicy.limits);
+    const resolved = resolveCommandPolicy(
+      entry.args,
+      snapshot,
+      currentPolicy,
+      entry.branchPath !== "",
+      effectiveLimits,
+    );
+    if (!resolved.ok) {
+      const reason = `${resolved.failure.code}: ${resolved.failure.message}`;
+      return resolved.suspend
+        ? suspend(reason, resolved.failure.code)
+        : fatal(resolved.failure);
+    }
+    const command = resolved.resolved;
+    if (entry.workerWriteMode !== undefined && entry.workerWriteMode !== command.workerWriteMode) {
+      return suspend(
+        "policy_denied: the frozen operation write mode is no longer authorized",
+        "policy_denied",
+      );
+    }
+    let frozenRunCheckout: CheckoutIdentitySnapshot | undefined;
+    if (run.checkout !== undefined) {
+      try {
+        frozenRunCheckout = requireCheckoutIdentity(run.checkout, "run checkout identity");
+      } catch {
+        return fatal(silentFailure("invalid_run_state", "the stored run checkout identity is invalid"));
+      }
+      if (!checkoutMatchesProjectRoot(frozenRunCheckout, run.projectRoot)) {
+        return fatal(
+          silentFailure(
+            "invalid_run_state",
+            "the stored run checkout identity does not match the project root",
+          ),
+        );
+      }
+    }
+    const resolvedCheckout = this.#checkoutForProject(project.projectRoot);
+    if (!resolvedCheckout.ok) {
+      return suspend(
+        `project_not_allowed: the project checkout identity could not be verified (${resolvedCheckout.code})`,
+        "project_not_allowed",
+      );
+    }
+    if (
+      frozenRunCheckout !== undefined &&
+      !sameCheckoutIdentity(frozenRunCheckout, resolvedCheckout.identity)
+    ) {
+      return suspend(
+        "project_not_allowed: the checkout identity changed before launch",
+        "project_not_allowed",
+      );
+    }
+    if (command.workerWriteMode !== "read-only") {
+      if (resolvedCheckout.identity.kind !== "git-worktree") {
+        return suspend(
+          "write_mode_unsupported: worker write modes other than read-only require a verified Git worktree",
+          "write_mode_unsupported",
+        );
+      }
+      if (await this.#homeWriterBarrier()) {
+        return suspend(
+          "write_mode_unsupported: checkout writer activation is barred while unresolved legacy checkout owners remain",
+          "write_mode_unsupported",
+        );
+      }
+    }
+    const launchId = entry.launchIds[entry.launchIds.length - 1] ?? `${entry.key}#${String(entry.attempt)}`;
+    let identity: WorkerAttemptIdentity;
+    try {
+      const launchRequest: WorkerLaunchRequest & { readonly checkout: CheckoutIdentitySnapshot } = {
+        runId: history.runId,
+        operationKey: entry.key,
+        invocationId: entry.invocationId,
+        branchPath: entry.branchPath,
+        ordinal: entry.ordinal,
+        kind: "exec",
+        attempt: entry.attempt,
+        launchId,
+        executor: COMMAND_WORKER_EXECUTOR,
+        target: entry.target,
+        role: "exec",
+        args: entry.args,
+        schema: EXEC_RESULT_SCHEMA,
+        argDigest: entry.argDigest,
+        schemaDigest: schemaDigest(EXEC_RESULT_SCHEMA),
+        projectRoot: project.projectRoot,
+        projectMatchedRoot: project.matchedRoot,
+        checkout: copyCheckoutIdentity(resolvedCheckout.identity),
+        workerWriteMode: command.workerWriteMode,
+        exclusiveCheckout: entry.exclusiveCheckout === true || command.exclusiveCheckout,
+        limits: command.limits,
+        deadlineAt: history.deadlineAt,
+        requireCostCap: false,
+        command: { argv: command.argv, timeoutMs: command.command.timeoutMs },
+      };
+      identity = freezeWorkerAttemptIdentity(launchRequest, {
+        requireCostCap: false,
+        allowedExecutors: this.#allowedExecutorsFor(COMMAND_WORKER_EXECUTOR),
+      });
+      assertWorkerAdapterCapabilities(this.#commandAdapter, identity, {
+        allowedExecutors: this.#allowedExecutorsFor(COMMAND_WORKER_EXECUTOR),
+      });
+    } catch (error) {
+      if (error instanceof ArgosV2Error && isV2ErrorCode(error.code)) {
+        return fatal(silentFailure(error.code, error.message));
+      }
+      return fatal(silentFailure("invalid_run_state", "command attempt identity check failed"));
+    }
+    const ensured = await this.#ensureCommandCheckoutAdmitted(params, identity);
+    if (ensured.kind === "aborted") return { kind: "aborted" };
+    if (ensured.kind === "fatal") return fatal(ensured.failure);
+    if (ensured.kind === "suspend") {
+      return suspend(ensured.suspension.reason, ensured.suspension.code as V2ErrorCode);
+    }
+    identity = ensured.identity;
+    const driverResult = await driveWorkerAttempt({
+      environment: this.#workerEnvironment(),
+      adapter: this.#commandAdapter,
+      request: identity,
+      ...(params.signal === undefined ? {} : { signal: params.signal }),
+      pollMs: this.#workerPollMs,
+      allowedExecutors: this.#allowedExecutorsFor(COMMAND_WORKER_EXECUTOR),
+      recheck: () => this.#recheckCommandAttempt(identity, params),
+      withLaunchFence: (runId, fn) => this.#fence.run(runId, fn),
+      checkRunStatus: () => this.#checkRunStatus(history.runId),
+      trackInflightLaunch: (launchId, launch) => {
+        this.#trackInflightLaunch(history.runId, launchId, launch);
+      },
+    });
+    if (driverResult.kind === "aborted") return { kind: "aborted" };
+    if (driverResult.kind === "suspend") {
+      return suspend(driverResult.suspension.reason, driverResult.suspension.code as V2ErrorCode);
+    }
+    if (driverResult.kind === "fatal") return fatal(driverResult.failure);
+    const result = driverResult.result;
+    if (result.status === "settled") {
+      let value: JsonValue;
+      try {
+        value = validateExecResultValue(result.value, identity.limits.maxResultBytes) as unknown as JsonValue;
+      } catch {
+        return fatal(silentFailure("invalid_result", "command adapter returned an invalid result"));
+      }
+      return {
+        kind: "result",
+        envelope: validateResultEnvelope({ ...base, status: "settled", value }),
+        retryEligible: false,
+        outcomeValid: true,
+      };
+    }
+    if (result.status === "failed") {
+      const rawFailure = result.failure;
+      if (
+        typeof rawFailure !== "object" ||
+        rawFailure === null ||
+        !isV2ErrorCode((rawFailure as Record<string, unknown>)["code"])
+      ) {
+        return fatal(silentFailure("invalid_result", "command reported an invalid typed failure"));
+      }
+      const fail: Failure = {
+        code: (rawFailure as Record<string, unknown>)["code"] as V2ErrorCode,
+        message: rawFailure.message,
+      };
+      if (isRecoverableOperationFailure(fail.code)) {
+        return resultFailed(fail, false, driverResult.outcomeValid);
+      }
+      return fatal(fail);
+    }
+    return fatal(silentFailure("invalid_result", "command returned an invalid result status"));
+  }
+
   #workerEnvironment(): WorkerAttemptEnvironment {
     return {
       harness: this.#harness,
@@ -2720,7 +3469,7 @@ export class V2Host {
     params: V2OperationTaskParams,
     launchRequest: WorkerLaunchRequest,
     identity: WorkerAttemptIdentity | null,
-    port: WorkerAdapterPort,
+    route: string | null,
     checkoutIdentity: CheckoutIdentitySnapshot,
     limits: V2PolicyLimits,
   ): Promise<
@@ -2767,7 +3516,8 @@ export class V2Host {
       const draftEntry = historyDraft.entries.find((candidate) => candidate.key === params.entry.key);
       if (
         draftEntry === undefined ||
-        draftEntry.kind !== "agent" ||
+        (draftEntry.kind !== "agent" && draftEntry.kind !== "exec") ||
+        draftEntry.kind !== launchRequest.kind ||
         draftEntry.status !== "pending" ||
         draftEntry.attempt !== launchRequest.attempt ||
         draftEntry.launchIds[draftEntry.launchIds.length - 1] !== launchRequest.launchId ||
@@ -2799,7 +3549,6 @@ export class V2Host {
               workerWriteMode: launchRequest.workerWriteMode,
             });
       const name = identity !== null ? identity.name : deriveWorkerName(launchRequest.launchId);
-      const route = this.#adapterRoutingDigest(port);
       const result = await admitCheckoutRequest(tx, {
         runId,
         operationKey: draftEntry.key,
@@ -3019,7 +3768,7 @@ export class V2Host {
         params,
         launchRequest,
         admissionIdentity,
-        port,
+        this.#adapterRoutingDigest(port),
         checkoutIdentity,
         limits,
       );
@@ -3273,7 +4022,7 @@ export class V2Host {
     await reconcileWorkerCleanup({
       environment: this.#workerEnvironment(),
       runId,
-      adapterFor: (executor) => resolveWorkerAttemptAdapter(this.#adapters, executor),
+      adapterFor: (executor) => this.#adapterForAttempt(executor),
       requestFor: (run, history, attempt) => workerAttemptRequestFromHistory(run, history, attempt),
       includeActive: false,
       ...(launchIds === undefined ? {} : { onlyLaunchIds: launchIds }),
@@ -3494,6 +4243,9 @@ export class V2Host {
     const currentPolicy = loadV2Policy(this.#home, { allowedExecutors: this.#policyExecutors });
     authorizeFrozenProject(currentPolicy, run.projectRoot);
     const snapshot = run.policy as PolicySnapshotValue;
+    const commandOnlyHistory =
+      history.entries.some((entry) => entry.kind === "exec") &&
+      !history.entries.some((entry) => entry.kind === "agent");
     for (const role of Object.keys(snapshot.roles).sort()) {
       const frozenGrant = requireFrozenRoleGrant(snapshot, role, { allowedExecutors: this.#policyExecutors });
       const currentGrant = requireRoleGrant(currentPolicy, role, { allowedExecutors: this.#policyExecutors });
@@ -3503,6 +4255,7 @@ export class V2Host {
           "a frozen role grant no longer matches the current operator policy",
         );
       }
+      if (commandOnlyHistory) continue;
       const port = resolveWorkerAdapter(this.#adapters, frozenGrant.executor);
       if (port === undefined) {
         throw new ArgosV2Error(
@@ -3686,7 +4439,7 @@ export class V2Host {
     await reconcileCancelledRun({
       environment: this.#workerEnvironment(),
       runId,
-      adapterFor: (executor) => resolveWorkerAttemptAdapter(this.#adapters, executor),
+      adapterFor: (executor) => this.#adapterForAttempt(executor),
       requestFor: (run, history, attempt) => workerAttemptRequestFromHistory(run, history, attempt),
       withLaunchFence: (id, fn) => this.#fence.run(id, fn),
       isLaunchInFlight: (launchId) => this.#inflightLaunches.get(runId)?.has(launchId) === true,

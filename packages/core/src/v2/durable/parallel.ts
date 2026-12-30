@@ -681,7 +681,7 @@ export async function reconcileHomeCheckoutQueue(
     );
     if (
       operation === undefined ||
-      operation.kind !== "agent" ||
+      (operation.kind !== "agent" && operation.kind !== "exec") ||
       operation.attempt !== entry.attempt ||
       operation.workerReserved !== false
     ) {
@@ -932,7 +932,7 @@ export async function admitCheckoutRequest(
   const entry = input.entry;
   const legacyModeOmitted = entry.kind === "agent" && entry.workerWriteMode === undefined;
   if (
-    entry.kind !== "agent" ||
+    (entry.kind !== "agent" && entry.kind !== "exec") ||
     entry.key !== input.operationKey ||
     entry.branchPath !== input.branchPath ||
     entry.ordinal !== input.ordinal ||
@@ -1309,7 +1309,7 @@ export async function releaseEntryCheckout(
   entry: V2HistoryEntryValue,
   now: number,
 ): Promise<void> {
-  if (entry.kind !== "agent") return;
+  if (entry.kind !== "agent" && entry.kind !== "exec") return;
   const launchId = entry.launchIds[entry.launchIds.length - 1];
   if (launchId === undefined) return;
   const doc = capacityDraft((await tx.doc(CapacityDoc)) as unknown);
@@ -1352,7 +1352,7 @@ export async function releaseEntryReservation(
 ): Promise<boolean> {
   if (entry.kind === "parallel" || entry.reservationReleased) return false;
   entry.reservationReleased = true;
-  if (entry.kind === "agent" && entry.workerReserved !== false) {
+  if ((entry.kind === "agent" || entry.kind === "exec") && entry.workerReserved !== false) {
     history.reservations.activeWorkers = Math.max(0, history.reservations.activeWorkers - 1);
     await changeHomeCapacity(tx, -1);
   }
@@ -1378,7 +1378,7 @@ export async function releaseSettledEntryResources(
   entry: V2HistoryEntryValue,
   now: number,
 ): Promise<void> {
-  if (entry.kind !== "agent") {
+  if (entry.kind !== "agent" && entry.kind !== "exec") {
     await releaseEntryReservation(tx, history, entry);
     return;
   }
@@ -1405,7 +1405,7 @@ export async function releaseUnissuedEntryResources(
   entry: V2HistoryEntryValue,
   now: number,
 ): Promise<boolean> {
-  if (entry.kind !== "agent") return false;
+  if (entry.kind !== "agent" && entry.kind !== "exec") return false;
   const attempt = attemptForEntry(history, entry);
   if (attempt !== undefined) {
     if (attemptHasPossibleWorker(attempt) || attempt.cleanup === "unresolved") return false;
@@ -1448,7 +1448,7 @@ export async function releaseTerminalActiveWorkers(
 ): Promise<number> {
   let released = 0;
   for (const entry of history.entries) {
-    if (entry.kind !== "agent" || entry.reservationReleased) continue;
+    if ((entry.kind !== "agent" && entry.kind !== "exec") || entry.reservationReleased) continue;
     const attempt = attemptForEntry(history, entry);
     if (!confirmedStopped(attempt)) continue;
     if (attempt !== undefined) {
@@ -1479,7 +1479,7 @@ export async function releaseConfirmedAttemptResources(
   if (attempt.cleanup !== "done" || !attemptStopVerified(attempt)) return;
   if (!attemptInspectionHeld(attempt)) await releaseAttemptCheckout(tx, attempt, now);
   const entry = history.entries.find((candidate) => candidate.key === attempt.operationKey);
-  if (entry === undefined || entry.kind !== "agent" || entry.reservationReleased) return;
+  if (entry === undefined || (entry.kind !== "agent" && entry.kind !== "exec") || entry.reservationReleased) return;
   if (entry.launchIds[entry.launchIds.length - 1] !== launchId) return;
   // A settled/failed entry frees its slot as soon as stop is verified even while other work runs.
   if (entry.status === "pending" && !runIsTerminal(history)) return;

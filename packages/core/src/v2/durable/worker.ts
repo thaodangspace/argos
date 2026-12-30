@@ -931,7 +931,6 @@ async function awaitBounded<T>(
 ): Promise<BoundedOutcome<T>> {
   if (signal?.aborted === true) return { kind: "aborted" };
   const remaining = deadlineAt - environment.now();
-  if (remaining <= 0) return { kind: "timeout" };
   const controller = new AbortController();
   const onOuterAbort = (): void => controller.abort();
   signal?.addEventListener("abort", onOuterAbort, { once: true });
@@ -948,6 +947,12 @@ async function awaitBounded<T>(
       (value) => finish({ kind: "value", value }),
       (error: unknown) => finish({ kind: "error", error }),
     );
+    if (remaining <= 0) {
+      // An already-settled promise may still win at the deadline boundary without extending it;
+      // pending work is timed out immediately.
+      void Promise.resolve().then(() => finish({ kind: "timeout" }));
+      return;
+    }
     environment.sleep(Math.max(1, remaining), controller.signal).then(
       () => finish({ kind: "timeout" }),
       () => finish({ kind: "aborted" }),
@@ -1322,20 +1327,15 @@ export async function driveWorkerAttempt(
     return { kind: "fatal", failure: failure("invalid_run_state", "worker handle is missing after launch") };
   }
 
-  // Poll protocol/exit status before any result read.
+  // Poll protocol/exit status before any result read. A status observation at or after the
+  // deadline still occurs so an adapter that recorded completion before the deadline can settle;
+  // the recorded completion time decides whether the attempt actually timed out.
   for (;;) {
     if (signal?.aborted === true) return { kind: "aborted" };
     const routeIssue = routeRejection(adapter, state.routingDigest);
     if (routeIssue !== null) return suspensionOf(routeIssue, "launch_uncertain");
     const runStatus = await input.checkRunStatus();
     if (runStatus !== "active") return { kind: "aborted" };
-    const now = environment.now();
-    if (now >= request.deadlineAt) {
-      return { kind: "fatal", failure: failure("run_deadline_exceeded", "the run deadline elapsed") };
-    }
-    if (now >= attemptDeadlineAt) {
-      return attemptTimeoutResult("worker attempt deadline elapsed without confirming the worker stopped", false);
-    }
     const statusDeadlineAt = Math.min(request.deadlineAt, attemptDeadlineAt);
     const statusCall = await awaitBounded(
       adapter.status(request, handle),
@@ -1362,12 +1362,19 @@ export async function driveWorkerAttempt(
     }
     const status = statusCall.value;
     if (status.status === "running") {
+      const now = environment.now();
+      if (now >= request.deadlineAt) {
+        return { kind: "fatal", failure: failure("run_deadline_exceeded", "the run deadline elapsed") };
+      }
+      if (now >= attemptDeadlineAt) {
+        return attemptTimeoutResult("worker attempt deadline elapsed without confirming the worker stopped", false);
+      }
       const waitMs = Math.max(
         1,
         Math.min(
           pollMs,
-          Math.max(1, attemptDeadlineAt - environment.now()),
-          Math.max(1, request.deadlineAt - environment.now()),
+          Math.max(1, attemptDeadlineAt - now),
+          Math.max(1, request.deadlineAt - now),
         ),
       );
       try {
@@ -1382,6 +1389,19 @@ export async function driveWorkerAttempt(
     }
     if (status.status !== "terminal") {
       return suspensionOf("worker status returned an unknown state", "launch_uncertain");
+    }
+    const completedAt =
+      typeof status.completedAt === "number" && Number.isFinite(status.completedAt)
+        ? status.completedAt
+        : environment.now();
+    if (completedAt >= request.deadlineAt) {
+      return { kind: "fatal", failure: failure("run_deadline_exceeded", "the run deadline elapsed") };
+    }
+    if (completedAt >= attemptDeadlineAt) {
+      return attemptTimeoutResult(
+        "worker attempt deadline elapsed before the worker stopped",
+        false,
+      );
     }
     if (!status.ok) {
       const detail =

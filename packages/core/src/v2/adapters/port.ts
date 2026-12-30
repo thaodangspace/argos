@@ -46,6 +46,11 @@ export interface WorkerLaunchRequest {
   readonly deadlineAt: number;
   /** Frozen requirement that a dollar cap be enforced; adapters without usage refuse it. */
   readonly requireCostCap?: boolean;
+  /** Frozen resolved policy argv/timeout for the built-in local `exec` adapter only. */
+  readonly command?: {
+    readonly argv: readonly string[];
+    readonly timeoutMs: number;
+  };
 }
 
 export type WorkerPortResult =
@@ -161,6 +166,8 @@ export type WorkerStatusResult =
       readonly reason: string | null;
       readonly protocolState: string | null;
       readonly ok: boolean;
+      /** Actual wall-clock completion time when the adapter can observe it; absent is unknown. */
+      readonly completedAt?: number;
     }
   | { readonly status: "uncertain"; readonly reason: string };
 

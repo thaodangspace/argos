@@ -37,6 +37,19 @@ export interface ParallelOptions {
   readonly concurrency?: number;
 }
 
+/** One operator-approved command invocation; arguments are only allowed by policy. */
+export interface ExecOptions {
+  readonly command: string;
+  readonly args?: readonly string[];
+}
+
+/** Result of one completed command; a nonzero exit code is an ordinary result. */
+export type ExecResult = {
+  readonly exitCode: number;
+  readonly outputTail: string;
+  readonly outputTruncated: boolean;
+};
+
 /** Voluntary gate options: bounded non-empty question and 1..16 unique bounded choices. */
 export interface GateOptions<C extends string> {
   readonly question: string;
@@ -57,6 +70,8 @@ export interface WorkflowContext {
    * duration is resolved once into an absolute wake instant; recovery reuses that instant.
    */
   sleep(ms: SleepMilliseconds): Promise<void>;
+  /** Run one operator-approved command from policy.json without a shell. */
+  exec(options: ExecOptions): Promise<ExecResult>;
 }
 
 export const AGGREGATE_FAILURE_CODE = "parallel_failed" as const;

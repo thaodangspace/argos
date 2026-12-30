@@ -104,6 +104,38 @@ runtime/terminal failure, `2` usage/validation, `3` daemon/authentication and `4
 timeout. The full command table, streaming/cursor reconnect rules and exit semantics are in
 [`docs/v2-cli.md`](docs/v2-cli.md).
 
+## Operator-approved commands (`ctx.exec`)
+
+A workflow can run a named command only when the operator declares it in the optional `commands`
+map of `policy.json`:
+
+```json
+"commands": {
+  "test": { "argv": ["npm", "test"], "timeoutMs": 1200000, "write": "shared-checkout" },
+  "echo": { "argv": ["/bin/echo", "ok"], "timeoutMs": 5000, "allowArgs": true }
+}
+```
+
+```ts
+const result = await ctx.exec({ command: 'test' });
+if (result.exitCode !== 0) {
+  // result.outputTail is the bounded end of combined stdout/stderr
+}
+```
+
+The daemon spawns the frozen `argv` directly with no shell from the run's project root; the
+workflow can only name a policy command and append arguments when `allowArgs` is `true` (default
+`false`). Unknown commands, revoked/changed definitions and disallowed arguments fail
+`policy_denied` before launch. A nonzero exit is a normal result `{ exitCode, outputTail,
+outputTruncated }`; timeout (`attempt_timeout`) and failed start (`operation_failed`) are typed
+operation failures with no implicit retry. `ctx.exec` works inside `ctx.parallel`, counts against
+operation/attempt/worker/home limits, replays stored results without re-running, and
+`shared-checkout` commands use the same durable checkout queue as writable workers. If the daemon
+stops or crashes while a command may have started, restart suspends `launch_uncertain` and never
+silently relaunches it. `status` and `watch` show the command name, timing and exit code but never
+the output. See [`docs/v2-policy.md`](docs/v2-policy.md) and
+[`docs/v2-security.md`](docs/v2-security.md).
+
 ## Writable workers on a shared checkout (candidate)
 
 The operator policy field `workers.write` is the maximum access granted to **every authorized role
@@ -273,7 +305,8 @@ npm run version:check  # lockstep manifest/pin/Node-floor guard
 HC_BIN=/path/to/hc npm run test:v2:hc  # opt-in real hc 0.1.23 smoke + W12 writer/reader in a private temp root
 ```
 
-`npm test` stays process-free. `npm run test:e2e` builds first and owns process/socket/kill tests;
+`npm test` stays process-free. `npm run test:e2e` builds first and owns process/socket/kill tests
+(including `packages/core/test/e2e/v2/commands.test.ts` for `ctx.exec`);
 the installed-tarball release suite is separate (`test:v2:release`). The real `hc` suite is
 explicitly opt-in, creates only a fresh private temp home/session/socket checked under that temp
 root, and fails if `HC_BIN`/the documented hc 0.1.23 prerequisite is missing; it is never run from
@@ -290,8 +323,8 @@ for a separately authorized v2 release is SDK → core → CLI behind the versio
 
 | Workspace | Package | Role |
 |---|---|---|
-| `packages/sdk` | `@thaodangspace/argos-sdk` | author SDK (`workflow`, restricted serializable `z`, `ctx.parallel`, `ctx.agent`, `ctx.gate`, `ctx.sleep`, typed errors); no Node/adapter/runtime imports |
-| `packages/core` | `@thaodangspace/argos-core` | isolated evaluator assets/helper, policy/home, pi-durable v2 store and replay host, auto-daemon owner, RPC protocol/client, hc worker adapter and shared hc transport/catalog; exports only identity and five narrow v2 subpaths |
+| `packages/sdk` | `@thaodangspace/argos-sdk` | author SDK (`workflow`, restricted serializable `z`, `ctx.parallel`, `ctx.agent`, `ctx.gate`, `ctx.sleep`, `ctx.exec`, typed errors); no Node/adapter/runtime imports |
+| `packages/core` | `@thaodangspace/argos-core` | isolated evaluator assets/helper, policy/home, pi-durable v2 store and replay host, auto-daemon owner, RPC protocol/client, hc worker adapter, local command adapter and shared hc transport/catalog; exports only identity and five narrow v2 subpaths |
 | `packages/cli` | `@thaodangspace/argos` | `argos` RPC/detached-client executable; the only `node:child_process` user is `src/v2/spawn.ts`; never opens SQLite or network sockets |
 
 Architecture and invariants: [`docs/architecture.md`](docs/architecture.md) ·
