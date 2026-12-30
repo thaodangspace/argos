@@ -316,6 +316,31 @@ const review = await ctx.agent({
   the same token can decide a gate. A voluntary SDK gate is workflow logic, not a security control;
   mandatory human approval requires separately controlled approval credentials (future work) or is
   refused. Policy never grants the author or worker an approval capability.
+- **Worker sessions (issue #56):** `ctx.session({role, write?, cwd?, timeoutMs?})` returns a
+  branch-bound handle; each `await session.send({prompt, output, timeoutMs?})` is a separate
+  durable `agent` operation, attempt and checkout lease in history with a fresh `hc` terminal
+  removed before the next send. Replay returns stored results and never resends. The template
+  must be explicitly opted in through optional policy `sessionTemplates`: an array of unique
+  canonical `hc/<template>` targets (at most 64). The frozen admission snapshot and current
+  policy are both checked at every dispatch boundary; an unlisted target is refused
+  `session_unsupported` before launch (fatal if absent from the frozen snapshot, suspend if
+  revoked by current policy). Session-capable templates receive
+  `ARGOS_V2_SESSION_V1 <json>` with `{prompt, resume, checkoutNotice}` and return a framed JSON
+  body `{"resume":"<id>","output":<schema value>}` or `{"sessionLost":true}`. Resume IDs are
+  bounded to 1..512 NUL-free characters and private: they are stored only in private history
+  (operation arguments and the settled entry's `sessionResumeId`) and never projected by
+  `status`/`watch`/events/gates, workflow results or error messages. The checkout is not held
+  between messages; continuation prompts carry the checkout-changed notice and authors must
+  assume files may change. A lost session is a typed catchable `session_lost` failure
+  (recoverable, but session sends disable automatic attempt retry) with no replacement session or
+  silent fallback; the workflow must explicitly create a new session. A failed send (initial or
+  continuation, including `session_lost`) invalidates that handle: any further `send` on it fails
+  deterministically (`policy_violation`/`session_invalidated`) and requires an explicit new
+  `ctx.session` handle. Ordinary (non-session) agent prompts that begin (after leading whitespace)
+  with the reserved `ARGOS_V2_SESSION_V1 ` prefix are refused before launch. A crash or lost
+  launch reply after a send still adopts the unique labelled terminal or suspends
+  `launch_uncertain` and never duplicates the message. Artifacts admitted before #56 lack `features.agentSessions` and keep
+  legacy replay; legacy agent argument digests are unchanged.
 - **Gate comments (issue #55):** `ctx.gate` accepts optional `withComment: true` and then resolves
   with `{choice, comment}` (`comment: null` when the operator gave none); without it it returns the
   choice string. The comment is committed with the decision result and replayed identically,
@@ -758,6 +783,27 @@ runtime, restored runtime, revoked role and unavailable executor across reopen k
 frozen artifact and refuse resume until prerequisites are restored; suspension never bypasses a
 mismatch.
 
+
+## Worker sessions (`ctx.session`) verification
+
+`packages/core/test/v2/sessions.test.ts` covers strict `sessionTemplates` policy freezing and
+revocation, session argument normalization and legacy digest preservation, in-process SDK runtime
+replay (one operation per send, private resume propagation, typed catchable `session_lost` with no
+replacement, handle invalidation after a failed initial send or continuity loss requiring an
+explicit new handle, cross-branch `session_branch` refusal, pre-#56 artifact refusal), the `hc`
+adapter prompt/result protocol (fresh terminal, resume ID parsed privately, checkout notice on
+continuation, reserved session prefix refused for ordinary prompts (including leading-whitespace
+forms) before launch, lost-session mapping, unique label adoption without a second launch) and
+durable host sends (separate
+operation/attempt/lease, cleanup between sends, no public resume/prompt projection,
+`session_unsupported` before launch, no automatic retry on `session_lost`, fresh exclusive lease
+per shared-checkout send). `packages/core/test/e2e/v2/sessions.test.ts` runs the real
+`hc-worker.mjs` fixture through disposable local processes (session envelopes, continuation,
+`sessionLost` and unchanged ordinary prompts), kills the owner after the first send settles,
+restarts and continues with the private resume ID, kills and reopens after session delivery before
+settlement to prove unique adoption with exactly one ledger launch, cancels an in-flight session
+send with verified cleanup and no relaunch, and runs parallel branches with branch-local resume
+continuity through the real isolated compiler/replay helper.
 
 ## Operator-approved commands (`ctx.exec`) verification
 

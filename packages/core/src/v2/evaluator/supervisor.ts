@@ -107,7 +107,12 @@ export async function validateWorkflowSource(
       compiler: assets.compiler.version,
       runtime: schema.runtimeVersion,
     },
-    features: { agentOptionsCwd: 1, agentOptionsTimeoutMs: 1, gateOptionsWithComment: 1 },
+    features: {
+      agentOptionsCwd: 1,
+      agentOptionsTimeoutMs: 1,
+      gateOptionsWithComment: 1,
+      agentSessions: 1,
+    },
   });
 }
 

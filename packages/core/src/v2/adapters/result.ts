@@ -22,7 +22,11 @@
  * schema; every rejection throws `ArgosV2Error("invalid_output")` and is never truncated.
  */
 
-import type { SchemaDescriptor } from "../contracts.js";
+import {
+  SESSION_RESUME_ID_LIMIT,
+  isBoundedSessionResumeId,
+  type SchemaDescriptor,
+} from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import {
   canonicalJsonByteLength,
@@ -174,4 +178,62 @@ export function parseBoundedStructuredResult(
   }
   validateAgainstSchema(value, schema, "result");
   return value;
+}
+
+export type BoundedSessionResult =
+  | { readonly kind: "settled"; readonly value: JsonValue; readonly sessionResumeId: string }
+  | { readonly kind: "session_lost" };
+
+/**
+ * Parse one framed session-send result. Session-capable templates return either
+ * `{"resume":"<private id>","output":<schema value>}` or `{"sessionLost":true}`; the resume ID
+ * is returned separately and never included in the workflow result or an error message.
+ */
+export function parseBoundedSessionResult(
+  text: unknown,
+  schema: SchemaDescriptor,
+  limits: Pick<V2PolicyLimits, "maxResultBytes" | "schemaDepth" | "schemaNodes">,
+): BoundedSessionResult {
+  if (typeof text !== "string") throw invalidOutput("worker session result text is missing");
+  const bytes = encodeUtf8(text).byteLength;
+  if (bytes > limits.maxResultBytes) {
+    throw invalidOutput(`worker result text exceeds the frozen ${String(limits.maxResultBytes)} byte bound`);
+  }
+  const candidate = extractFramedResultText(text);
+  if (encodeUtf8(candidate).byteLength > limits.maxResultBytes) {
+    throw invalidOutput(`worker result body exceeds the frozen ${String(limits.maxResultBytes)} byte bound`);
+  }
+  const value = parseJsonValue(candidate);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw invalidOutput("worker session result must be a JSON object");
+  }
+  const record = value as Record<string, JsonValue>;
+  const keys = Object.keys(record).sort();
+  if (keys.length === 1 && keys[0] === "sessionLost") {
+    if (record["sessionLost"] !== true) {
+      throw invalidOutput("worker sessionLost marker must be true");
+    }
+    return { kind: "session_lost" };
+  }
+  if (keys.length !== 2 || keys[0] !== "output" || keys[1] !== "resume") {
+    throw invalidOutput("worker session result must contain exactly resume and output");
+  }
+  const resume = record["resume"];
+  if (!isBoundedSessionResumeId(resume)) {
+    throw invalidOutput(
+      `worker session resume id must be 1..${String(SESSION_RESUME_ID_LIMIT)} NUL-free characters`,
+    );
+  }
+  const output = record["output"] as JsonValue;
+  let valueBytes: number;
+  try {
+    valueBytes = canonicalJsonByteLength(output, { maxDepth: JSON_MAX_DEPTH });
+  } catch {
+    throw invalidOutput("worker session output is not finite bounded structured JSON");
+  }
+  if (valueBytes > limits.maxResultBytes) {
+    throw invalidOutput(`worker result exceeds the frozen ${String(limits.maxResultBytes)} byte bound`);
+  }
+  validateAgainstSchema(output, schema, "result");
+  return { kind: "settled", value: output, sessionResumeId: resume };
 }

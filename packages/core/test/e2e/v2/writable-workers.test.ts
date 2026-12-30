@@ -1131,6 +1131,7 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         agentOptionsCwd: 1,
         agentOptionsTimeoutMs: 1,
         gateOptionsWithComment: 1,
+        agentSessions: 1,
       });
       const legacyArtifact = createArtifactEnvelope({
         source: current.source.content,

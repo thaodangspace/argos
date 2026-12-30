@@ -173,7 +173,21 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    operation failures with no implicit retry, and restart after a possible launch suspends
    `launch_uncertain` instead of re-running. Status/watch project command name, timing and exit code
    only.
-8. **Writable checkout coordination:** each agent call normalizes optional `write` intent
+8. **Worker sessions (`ctx.session`, issue #56):** a session handle is a local SDK factory bound to
+   its workflow branch; each `send` is a separate durable `agent` operation/attempt/checkout lease
+   with a fresh `hc` terminal removed after settlement (no live terminal or checkout between
+   messages). The operator opts templates in through optional policy `sessionTemplates`; frozen
+   and current policy are checked before dispatch (`session_unsupported` when absent). The `hc`
+   adapter sends session-capable templates a private `ARGOS_V2_SESSION_V1` prompt envelope with
+   the user prompt, optional resume ID and a checkout-changed notice on continuation, and parses a
+   framed `{resume, output}` or `{sessionLost:true}` body. Resume IDs are bounded and private to
+   history (never projected publicly). `session_lost` is a typed catchable failure with no silent
+   retry or replacement; a failed send invalidates its handle and requires an explicit new handle,
+   and ordinary prompts may not begin (after leading whitespace) with the reserved session
+   envelope prefix. Session sends disable automatic attempt retry and retain the normal
+   label-adoption/`launch_uncertain` crash
+   semantics. Pre-#56 artifacts lack `features.agentSessions`.
+9. **Writable checkout coordination:** each agent call normalizes optional `write` intent
    (omitted/`read-only` = reader; `shared-checkout` or `isolated-worktree` carried explicitly) and
    optional `cwd`, resolves the real path against frozen + current `allowedProjectRoots` at every
    dispatch boundary, freezes the call project/checkout, and resolves write intent against frozen

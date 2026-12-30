@@ -79,6 +79,23 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
   activation until drained/reconciled; rollback revokes shared access first then drains/acks before
   any downgrade and preserves history/edits. Ownership spans one attempt including cleanup, not a
   phase lease; other homes/external terminals/shared refs/detached children are outside it.
+- **Worker sessions (`ctx.session`, issue #56):** the workflow creates a session handle with
+  `ctx.session({role, write?, cwd?, timeoutMs?})` and sends messages with
+  `await session.send({prompt, output, timeoutMs?})`. Each send is its own durable `agent`
+  operation/attempt/checkout lease with a fresh `hc` terminal that is removed before the next
+  send; replay returns stored results and sends nothing again. The template must be explicitly
+  opted in through optional policy `sessionTemplates` (canonical `hc/<template>` targets frozen
+  at admission and rechecked against current policy; unlisted targets fail `session_unsupported`
+  before launch). Session-capable templates receive `ARGOS_V2_SESSION_V1 <json>`
+  `{prompt, resume, checkoutNotice}` and return a framed JSON body `{resume, output}` or
+  `{sessionLost:true}`; the bounded private resume ID is stored only in private history and never
+  projected by `status`/`watch`/events/gates or workflow results. The checkout is not held
+  between sends, so continuation prompts warn that files may have changed. A lost session is a
+  typed catchable `session_lost` failure with no automatic retry or replacement session; a failed
+  send invalidates its handle and requires an explicit new handle, ordinary prompts may not begin
+  (after leading whitespace) with the reserved `ARGOS_V2_SESSION_V1 ` prefix, and session sends
+  never silently retry or duplicate after a lost reply/crash (adopt by labels or suspend
+  `launch_uncertain`). Pre-#56 artifacts lack `features.agentSessions` and keep legacy replay.
 - **Voluntary gates only:** mandatory human approval is refused (shared local account/token cannot
   prove human identity). A voluntary SDK gate is not a security control.
 - **Gate comments:** `ctx.gate` accepts optional `withComment: true` and then resolves with the

@@ -67,6 +67,38 @@ writable workers. A daemon stop/crash while a command may have started never rel
 run suspends `launch_uncertain` (writer ownership remains held). `status`/`watch` show the command
 name, timing and exit code but never the output.
 
+**Worker sessions (`ctx.session`, issue #56).** A workflow can continue an agent across messages
+with a durable session handle:
+
+```ts
+const dev = ctx.session({ role: 'implementer', write: 'shared-checkout' });
+let report = await dev.send({ prompt: 'Implement phase 1.', output });
+report = await dev.send({ prompt: `Fix this failure: ${failure}`, output });
+```
+
+The template must be explicitly opted in through optional policy `sessionTemplates` (canonical
+`hc/<template>` targets frozen at admission and rechecked against the current policy); an unlisted
+template is refused `session_unsupported` before launch. Each `send` is a separate durable `agent`
+operation, attempt and checkout lease in history; it launches one fresh terminal and removes it
+before the next send, so no live terminal or checkout is held between messages. Replay returns the
+stored result and never sends a message again. A session-capable template receives the first
+message as `ARGOS_V2_SESSION_V1 <json>` with `{prompt, resume, checkoutNotice}` and returns a framed
+JSON body `{"resume":"<private id>","output":<schema value>}` or `{"sessionLost":true}`. The
+bounded resume ID (1..512 NUL-free characters) is private: it is stored only in private history,
+never in workflow results, `status`/`watch`, events, gates or errors. Because the checkout is
+released between sends, a continuation includes a notice that files may have changed; the worker
+must re-read as needed. A lost session is a typed catchable `session_lost` failure with no
+automatic retry, replacement session or fallback; the workflow decides whether to start a new
+session. Any failed send, including a failed initial send or continuity loss such as
+`session_lost`, invalidates that session handle; further sends fail deterministically and the
+workflow must create an explicit new `ctx.session` handle. Ordinary (non-session) prompts may not
+begin (after leading whitespace) with the reserved `ARGOS_V2_SESSION_V1 ` prefix and are refused
+before launch. Session sends do not silently retry; a lost launch reply/crash adopts the unique
+labelled terminal or suspends `launch_uncertain` and never sends the message twice. Session handles
+are bound to their workflow
+branch and are not shared across `ctx.parallel` branches. Artifacts admitted before #56 lack
+`features.agentSessions` and keep legacy replay.
+
 **Retention and deletion (Phase 17).** Complete private run data (source, compiled artifact,
 inputs, prompts, results, history, receipts, gate documents and events) is retained for the run
 lifetime with no TTL, automatic purge or public deletion API. Only transient helper directories and

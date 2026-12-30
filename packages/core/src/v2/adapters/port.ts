@@ -54,7 +54,12 @@ export interface WorkerLaunchRequest {
 }
 
 export type WorkerPortResult =
-  | { readonly status: "settled"; readonly value: JsonValue }
+  | {
+      readonly status: "settled";
+      readonly value: JsonValue;
+      /** Private worker-returned session resume ID for a session send. */
+      readonly sessionResumeId?: string;
+    }
   | {
       readonly status: "failed";
       readonly failure: Failure;
@@ -72,6 +77,7 @@ export const RECOVERABLE_OPERATION_FAILURES: ReadonlySet<V2ErrorCode> = new Set(
   "operation_failed",
   "attempt_timeout",
   "invalid_output",
+  "session_lost",
 ]);
 
 export function isRecoverableOperationFailure(code: V2ErrorCode): boolean {
@@ -172,7 +178,12 @@ export type WorkerStatusResult =
   | { readonly status: "uncertain"; readonly reason: string };
 
 export type WorkerAttemptOutcome =
-  | { readonly status: "settled"; readonly value: JsonValue }
+  | {
+      readonly status: "settled";
+      readonly value: JsonValue;
+      /** Private worker-returned session resume ID for a session send. */
+      readonly sessionResumeId?: string;
+    }
   | {
       readonly status: "failed";
       readonly failure: Failure;

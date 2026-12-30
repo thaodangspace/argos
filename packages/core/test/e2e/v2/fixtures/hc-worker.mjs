@@ -13,10 +13,12 @@
  * The step number comes from the prompt text ("Call one..." or "Call two..."), so the two
  * sequential workflow calls prove real prompt delivery and result parsing. The same fixture also
  * serves the §2 review workflow deterministically: a planner goal returns bounded areas, and
- * `Review <area> for: <goal>` returns `{blocked, summary}` (billing/risk areas block). No template body,
- * command echo or progress text is left on the screen; `complete: true` from a terminal window is
- * never treated as proof of full output because the frame's byte length and SHA-256 are verified
- * by the adapter parser.
+ * `Review <area> for: <goal>` returns `{blocked, summary}` (billing/risk areas block). Session
+ * sends arrive as `ARGOS_V2_SESSION_V1 <json>` envelopes and return `{resume, output}` (or
+ * `{sessionLost:true}` when the inner prompt says session lost), while ordinary prompts keep the
+ * raw prompt and plain result body. No template body, command echo or progress text is left on
+ * the screen; `complete: true` from a terminal window is never treated as proof of full output
+ * because the frame's byte length and SHA-256 are verified by the adapter parser.
  */
 
 import { createHash } from "node:crypto";
@@ -96,6 +98,97 @@ function frame(body) {
   );
 }
 
+const SESSION_PREFIX = "ARGOS_V2_SESSION_V1 ";
+
+function parseSessionEnvelope(prompt) {
+  if (!prompt.startsWith(SESSION_PREFIX)) return null;
+  let value;
+  try {
+    value = JSON.parse(prompt.slice(SESSION_PREFIX.length));
+  } catch {
+    throw new Error("invalid session envelope JSON");
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("invalid session envelope");
+  }
+  const keys = Object.keys(value).sort();
+  if (
+    keys.length !== 3 ||
+    keys[0] !== "checkoutNotice" ||
+    keys[1] !== "prompt" ||
+    keys[2] !== "resume"
+  ) {
+    throw new Error("invalid session envelope fields");
+  }
+  if (typeof value.prompt !== "string") throw new Error("session prompt must be a string");
+  if (
+    value.resume !== null &&
+    (typeof value.resume !== "string" ||
+      value.resume.length === 0 ||
+      value.resume.length > 512 ||
+      value.resume.includes("\0"))
+  ) {
+    throw new Error("session resume must be null or a bounded NUL-free string");
+  }
+  if (value.checkoutNotice !== null && typeof value.checkoutNotice !== "string") {
+    throw new Error("session checkoutNotice must be null or a string");
+  }
+  if (value.resume === null && value.checkoutNotice !== null) {
+    throw new Error("initial session send cannot carry checkoutNotice");
+  }
+  if (value.resume !== null && (typeof value.checkoutNotice !== "string" || value.checkoutNotice.length === 0)) {
+    throw new Error("resumed session send requires checkoutNotice");
+  }
+  return { prompt: value.prompt, resume: value.resume };
+}
+
+function bodyForPrompt(prompt) {
+  const w12Writer = /^W12-WRITER\s+marker=(\S+)\s+ledger=(\S+)$/u.exec(prompt);
+  const w12Reader = /^W12-READER\s+marker=(\S+)$/u.exec(prompt);
+  const review = /^Review\s+(.+?)\s+for:\s*(.*)$/isu.exec(prompt);
+  if (w12Writer) {
+    const markerPath = w12Writer[1];
+    const ledgerPath = w12Writer[2];
+    appendFileSync(ledgerPath, "writer-launch\n", { mode: 0o600 });
+    try {
+      writeFileSync(markerPath, "written-once\n", { flag: "wx", mode: 0o600 });
+      return JSON.stringify({ written: true });
+    } catch {
+      return JSON.stringify({ written: false });
+    }
+  }
+  if (w12Reader) {
+    let marker = "";
+    try {
+      marker = readFileSync(w12Reader[1], "utf8");
+    } catch {
+      marker = "";
+    }
+    return JSON.stringify({ marker });
+  }
+  if (/\bcall\s+one\b/iu.test(prompt)) {
+    return JSON.stringify({ step: 1, ok: true });
+  }
+  if (/\bcall\s+two\b/iu.test(prompt)) {
+    return JSON.stringify({ step: 2, ok: true });
+  }
+  if (review) {
+    const area = review[1].trim();
+    const blocked = /billing|risk|blocked/iu.test(area);
+    return JSON.stringify({ blocked, summary: `${area}:${blocked ? "risk" : "ok"}` });
+  }
+  if (prompt.trim().length > 0) {
+    // Planner prompt in the §2 review workflow is the goal text itself.
+    let areas;
+    if (/zero|nothing/iu.test(prompt)) areas = [];
+    else if (/blocked|risk/iu.test(prompt)) areas = ["login", "billing"];
+    else if (/failure|fail/iu.test(prompt)) areas = ["good", "bad"];
+    else areas = ["login", "session"];
+    return JSON.stringify({ areas });
+  }
+  return null;
+}
+
 async function main() {
   let prompt;
   try {
@@ -106,43 +199,21 @@ async function main() {
   }
   osc("working");
   let body = null;
-  const w12Writer = /^W12-WRITER\s+marker=(\S+)\s+ledger=(\S+)$/u.exec(prompt);
-  const w12Reader = /^W12-READER\s+marker=(\S+)$/u.exec(prompt);
-  const review = /^Review\s+(.+?)\s+for:\s*(.*)$/isu.exec(prompt);
-  if (w12Writer) {
-    const markerPath = w12Writer[1];
-    const ledgerPath = w12Writer[2];
-    appendFileSync(ledgerPath, "writer-launch\n", { mode: 0o600 });
-    try {
-      writeFileSync(markerPath, "written-once\n", { flag: "wx", mode: 0o600 });
-      body = JSON.stringify({ written: true });
-    } catch {
-      body = JSON.stringify({ written: false });
+  const session = parseSessionEnvelope(prompt);
+  if (session !== null) {
+    if (/\bsession[-_ ]lost\b/iu.test(session.prompt)) {
+      body = JSON.stringify({ sessionLost: true });
+    } else {
+      const output = bodyForPrompt(session.prompt);
+      if (output !== null) {
+        const resume =
+          session.resume ??
+          `fixture-resume-${createHash("sha256").update(session.prompt).digest("hex").slice(0, 16)}`;
+        body = JSON.stringify({ resume, output: JSON.parse(output) });
+      }
     }
-  } else if (w12Reader) {
-    let marker = "";
-    try {
-      marker = readFileSync(w12Reader[1], "utf8");
-    } catch {
-      marker = "";
-    }
-    body = JSON.stringify({ marker });
-  } else if (/\bcall\s+one\b/iu.test(prompt)) {
-    body = JSON.stringify({ step: 1, ok: true });
-  } else if (/\bcall\s+two\b/iu.test(prompt)) {
-    body = JSON.stringify({ step: 2, ok: true });
-  } else if (review) {
-    const area = review[1].trim();
-    const blocked = /billing|risk|blocked/iu.test(area);
-    body = JSON.stringify({ blocked, summary: `${area}:${blocked ? "risk" : "ok"}` });
-  } else if (prompt.trim().length > 0) {
-    // Planner prompt in the §2 review workflow is the goal text itself.
-    let areas;
-    if (/zero|nothing/iu.test(prompt)) areas = [];
-    else if (/blocked|risk/iu.test(prompt)) areas = ["login", "billing"];
-    else if (/failure|fail/iu.test(prompt)) areas = ["good", "bad"];
-    else areas = ["login", "session"];
-    body = JSON.stringify({ areas });
+  } else {
+    body = bodyForPrompt(prompt);
   }
   if (body === null) {
     writeSync(2, "hc-worker: expected Call one/Call two or a review prompt\n");

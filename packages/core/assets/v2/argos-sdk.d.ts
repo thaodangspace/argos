@@ -68,6 +68,20 @@ export interface AgentOptions<O> {
 export interface ParallelOptions {
   readonly concurrency?: number;
 }
+export interface SessionOptions {
+  readonly role: string;
+  readonly write?: AgentWriteMode;
+  readonly cwd?: string;
+  readonly timeoutMs?: number;
+}
+export interface SessionSendOptions<O> {
+  readonly prompt: string;
+  readonly output: Schema<O>;
+  readonly timeoutMs?: number;
+}
+export interface WorkflowSession {
+  send<O>(options: SessionSendOptions<O>): Promise<O>;
+}
 export interface ExecOptions {
   readonly command: string;
   readonly args?: readonly string[];
@@ -93,6 +107,7 @@ export type GateCommentResult<C extends string> = {
 };
 export interface WorkflowContext {
   agent<O>(options: AgentOptions<O>): Promise<O>;
+  session(options: SessionOptions): WorkflowSession;
   parallel<T, R>(
     items: readonly T[],
     run: (item: T, index: number) => Promise<R> | R,

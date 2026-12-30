@@ -36,8 +36,11 @@ export type {
   JsonPrimitive,
   JsonValue,
   ParallelOptions,
+  SessionOptions,
+  SessionSendOptions,
   SleepMilliseconds,
   TerminalJson,
   WorkflowContext,
   WorkflowFailure,
+  WorkflowSession,
 } from "./context.js";

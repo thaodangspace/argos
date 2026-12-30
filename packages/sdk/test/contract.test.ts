@@ -187,6 +187,16 @@ describe("failure types and sleep units", () => {
         calls.push(`agent:${options.role}`);
         return Promise.resolve((options.role === "planner" ? WIRE_PLAN : WIRE_REVIEW) as O);
       },
+      session(options: { role: string }): {
+        send<O>(options: { prompt: string; output: unknown }): Promise<O>;
+      } {
+        calls.push(`session:${options.role}`);
+        return {
+          send<O>(_options: { prompt: string; output: unknown }): Promise<O> {
+            return Promise.resolve(WIRE_REVIEW as O);
+          },
+        };
+      },
       parallel<T, R>(items: readonly T[], run: (item: T, index: number) => Promise<R> | R): Promise<R[]> {
         return Promise.all(items.map((item, index) => run(item, index)));
       },

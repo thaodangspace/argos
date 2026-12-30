@@ -1670,7 +1670,7 @@ function validateContextUsage(tokens, starts, runSig, callbacks, contextName, al
   for (const callback of callbacks) {
     if (callback.expressionBody && callback.arrowIndex >= 0) expressionArrowIndices.add(callback.arrowIndex);
   }
-  const knownMethods = new Set(["agent", "parallel", "gate", "sleep", "exec"]);
+  const knownMethods = new Set(["agent", "parallel", "gate", "sleep", "exec", "session"]);
   const closureCode = restricted ? "policy_violation" : "unsupported_closure";
   const unsupported = (method, token) => {
     throw new HelperError(
@@ -1741,7 +1741,7 @@ function validateContextUsage(tokens, starts, runSig, callbacks, contextName, al
         [`${promiseMethod ? "direct_async_api" : "unsupported_closure"} at ${location(starts, token)}`],
       );
     }
-    if (!isAwaitedOrReturned(tokens, index, expressionArrowIndices)) {
+    if (method.value !== "session" && !isAwaitedOrReturned(tokens, index, expressionArrowIndices)) {
       throw new HelperError(
         "floating_promise",
         `workflow operation result must be awaited or returned (${location(starts, token)})`,
@@ -1752,7 +1752,7 @@ function validateContextUsage(tokens, starts, runSig, callbacks, contextName, al
 }
 
 function validateSourcePolicy(source, supportedOperations) {
-  const allOperations = ["agent", "parallel", "gate", "sleep", "exec"];
+  const allOperations = ["agent", "parallel", "gate", "sleep", "exec", "session"];
   const restricted = supportedOperations !== undefined && supportedOperations !== null;
   const allowedOperations = new Set(restricted ? supportedOperations : allOperations);
   const tokens = tokenizeSource(source);
@@ -2094,11 +2094,11 @@ function compileMode(request, args) {
   }
   let supportedOperations = null;
   if (request.supportedOperations !== undefined) {
-    const known = new Set(["agent", "parallel", "gate", "sleep", "exec"]);
+    const known = new Set(["agent", "parallel", "gate", "sleep", "exec", "session"]);
     if (
       !Array.isArray(request.supportedOperations) ||
       request.supportedOperations.length === 0 ||
-      request.supportedOperations.length > 5 ||
+      request.supportedOperations.length > 6 ||
       request.supportedOperations.some((entry) => typeof entry !== "string" || !known.has(entry))
     ) {
       throw new HelperError("invalid_request", "supportedOperations must be a bounded list of SDK operations");
@@ -2448,6 +2448,9 @@ async function replayMode(request) {
   if (request.gateOptionsWithComment !== undefined && typeof request.gateOptionsWithComment !== "boolean") {
     throw new HelperError("invalid_request", "gateOptionsWithComment must be a boolean");
   }
+  if (request.agentSessions !== undefined && typeof request.agentSessions !== "boolean") {
+    throw new HelperError("invalid_request", "agentSessions must be a boolean");
+  }
   const timeoutMs = request.wallMs;
   const context = vm.createContext(Object.create(null), {
     name: "argos-v2-replay",
@@ -2465,7 +2468,7 @@ async function replayMode(request) {
     `  const __branchContext = Object.freeze({ run: function (branch, fn) { return ${branchBinding}.run(branch, fn); }, get: function () { return ${branchBinding}.get(); } });`,
     "  try {",
     `    const __base = (${request.sdkRuntime});`,
-    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)}, limits: ${JSON.stringify({ maxFanout: request.maxFanout, maxConcurrentWorkersPerRun: request.maxConcurrentWorkersPerRun })}, agentOptionsCwd: ${request.agentOptionsCwd === false ? "false" : "true"}, agentOptionsTimeoutMs: ${request.agentOptionsTimeoutMs === false ? "false" : "true"}, gateOptionsWithComment: ${request.gateOptionsWithComment === false ? "false" : "true"}, branchContext: __branchContext });`,
+    `    const __runtime = __base.createReplayRuntime({ runId: ${JSON.stringify(request.runId)}, invocationId: ${JSON.stringify(request.invocationId)}, history: ${JSON.stringify(request.history)}, limits: ${JSON.stringify({ maxFanout: request.maxFanout, maxConcurrentWorkersPerRun: request.maxConcurrentWorkersPerRun })}, agentOptionsCwd: ${request.agentOptionsCwd === false ? "false" : "true"}, agentOptionsTimeoutMs: ${request.agentOptionsTimeoutMs === false ? "false" : "true"}, gateOptionsWithComment: ${request.gateOptionsWithComment === false ? "false" : "true"}, agentSessions: ${request.agentSessions === false ? "false" : "true"}, branchContext: __branchContext });`,
     "    const __sdk = __runtime.sdk;",
     "    const __module = { exports: {} };",
     "    const __require = function (id) {",
@@ -2591,7 +2594,7 @@ function validateRequestShape(request, args) {
     }
   } else {
     const requiredKeys = ["channelId", "compiled", "history", "input", "invocationId", "maxConcurrentWorkersPerRun", "maxFanout", "mode", "protocol", "runId", "sdkRuntime", "type", "version", "wallMs"];
-    const optionalKeys = new Set(["agentOptionsCwd", "agentOptionsTimeoutMs", "gateOptionsWithComment"]);
+    const optionalKeys = new Set(["agentOptionsCwd", "agentOptionsTimeoutMs", "gateOptionsWithComment", "agentSessions"]);
     if (
       requiredKeys.some((key) => !Object.prototype.hasOwnProperty.call(request, key)) ||
       actualKeys.some((key) => !requiredKeys.includes(key) && !optionalKeys.has(key))

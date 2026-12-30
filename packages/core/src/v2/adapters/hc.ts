@@ -22,6 +22,7 @@ import {
   type HcTemplate,
 } from "../../hc/port.js";
 import { HcCatalog } from "../../hc/catalog.js";
+import { normalizeAgentCommandArgs } from "../contracts.js";
 import { isArgosV2Error } from "../errors.js";
 import type { JsonValue } from "../json.js";
 import {
@@ -45,7 +46,7 @@ import type {
   WorkerStatusResult,
 } from "./port.js";
 import { isRecoverableOperationFailure } from "./port.js";
-import { parseBoundedStructuredResult } from "./result.js";
+import { parseBoundedSessionResult, parseBoundedStructuredResult } from "./result.js";
 
 /**
  * Default bounded `terminal.read` history window: `lines: 0` requests the screen window only (120
@@ -54,6 +55,21 @@ import { parseBoundedStructuredResult } from "./result.js";
  * `result.ts` instead of by the window flag.
  */
 export const HC_WORKER_READ_LINES = 0;
+
+/** First line prefix of a session-capable template's prompt envelope. */
+export const HC_SESSION_PROMPT_PREFIX = "ARGOS_V2_SESSION_V1 ";
+/** Warning delivered to a resumed session because its checkout lease is not held between sends. */
+export const HC_SESSION_CHECKOUT_NOTICE =
+  "the checkout is not held between messages; files may have changed since the previous message";
+
+/** Build the private prompt envelope for one session send (raw prompts are unchanged otherwise). */
+export function buildHcSessionPrompt(prompt: string, resume: string | undefined): string {
+  return `${HC_SESSION_PROMPT_PREFIX}${JSON.stringify({
+    prompt,
+    resume: resume ?? null,
+    checkoutNotice: resume === undefined ? null : HC_SESSION_CHECKOUT_NOTICE,
+  })}`;
+}
 
 /**
  * hc runs as the operator's local process and this adapter creates no separate checkout or
@@ -148,6 +164,31 @@ function promptOf(request: WorkerAttemptIdentity): string | undefined {
   return typeof prompt === "string" ? prompt : undefined;
 }
 
+interface HcSessionSend {
+  readonly prompt: string;
+  readonly resume?: string;
+}
+
+function sessionSendOf(request: WorkerAttemptIdentity): HcSessionSend | null {
+  try {
+    const args = normalizeAgentCommandArgs(request.args);
+    if (args.session !== true) return null;
+    return {
+      prompt: args.prompt,
+      ...(args.resume === undefined ? {} : { resume: args.resume }),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The first message hc delivers: a private session envelope for session sends, raw otherwise. */
+function launchPromptOf(request: WorkerAttemptIdentity): string | undefined {
+  const session = sessionSendOf(request);
+  if (session === null) return promptOf(request);
+  return buildHcSessionPrompt(session.prompt, session.resume);
+}
+
 function prepareKeyOf(request: WorkerAttemptIdentity): string {
   return JSON.stringify([
     request.runId,
@@ -165,7 +206,7 @@ function prepareKeyOf(request: WorkerAttemptIdentity): string {
     request.projectMatchedRoot,
     request.name,
     Object.entries(request.labels).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
-    promptOf(request) ?? null,
+    launchPromptOf(request) ?? null,
   ]);
 }
 
@@ -201,6 +242,17 @@ function validateFrozenLaunch(request: WorkerAttemptIdentity, capabilities: Work
     return "hc worker target must be a canonical hc/<template>";
   }
   if (promptOf(request) === undefined) return "hc worker prompt is missing";
+  let args: ReturnType<typeof normalizeAgentCommandArgs>;
+  try {
+    args = normalizeAgentCommandArgs(request.args);
+  } catch {
+    return "hc worker arguments are invalid";
+  }
+  // Templates normalize leading whitespace before recognizing the first-line session envelope,
+  // so ordinary prompts are checked after the same leading-whitespace normalization.
+  if (args.session !== true && args.prompt.trimStart().startsWith(HC_SESSION_PROMPT_PREFIX)) {
+    return "ordinary hc worker prompts may not start with the reserved session prompt prefix";
+  }
   for (const value of Object.values(request.labels)) {
     if (!WORKER_LABEL_VALUE_PATTERN.test(value)) return "worker label value is invalid";
   }
@@ -254,7 +306,7 @@ function terminalMatches(
   if (trustedCommand === undefined || trustedCommand.length === 0 || trustedCommand.trim().length === 0) {
     return { ok: false, reason: "hc template command is not available for verification" };
   }
-  if (!argvMatchesTrustedTemplate(terminal.argv, template, trustedCommand, promptOf(request))) {
+  if (!argvMatchesTrustedTemplate(terminal.argv, template, trustedCommand, launchPromptOf(request))) {
     return { ok: false, reason: "hc terminal argv does not match the trusted template command" };
   }
   if (terminal.cwd !== request.projectRoot) {
@@ -552,7 +604,7 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
       }
       preparedKeys.delete(key);
       const template = hcTemplateOfTarget(request.target) as string;
-      const prompt = promptOf(request) as string;
+      const prompt = launchPromptOf(request) as string;
       const trustedCommand = templateCommands.get(template);
       if (trustedCommand === undefined || trustedCommand.length === 0 || trustedCommand.trim().length === 0) {
         return { status: "uncertain", reason: "hc template command is not available for verification" };
@@ -714,6 +766,33 @@ export function createHcWorkerAdapter(options: HcWorkerAdapterOptions): WorkerAt
       // `complete: true` only certifies the requested window, never the full transcript. The
       // framed result parser independently verifies the complete bounded block and rejects any
       // discarded prefix, truncation, ambiguity or trailing text.
+      const session = sessionSendOf(request);
+      if (session !== null) {
+        try {
+          const parsed = parseBoundedSessionResult(read.text, request.schema, request.limits);
+          if (parsed.kind === "session_lost") {
+            return {
+              status: "failed",
+              failure: {
+                code: "session_lost",
+                message: "the worker session is no longer available",
+              },
+              confirmed: true,
+              retryable: false,
+            };
+          }
+          return {
+            status: "settled",
+            value: parsed.value,
+            sessionResumeId: parsed.sessionResumeId,
+          };
+        } catch (error) {
+          if (isArgosV2Error(error) && error.code === "invalid_output") {
+            return outcomeFailure("invalid_output", error.message, true, true);
+          }
+          return outcomeFailure("invalid_output", "hc worker session result is invalid", true, true);
+        }
+      }
       try {
         const value: JsonValue = parseBoundedStructuredResult(read.text, request.schema, request.limits);
         return { status: "settled", value };
