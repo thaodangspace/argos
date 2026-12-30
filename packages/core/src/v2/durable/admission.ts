@@ -49,6 +49,8 @@ export interface AdmitWorkflowRequest {
   readonly cwd: string;
   readonly input?: unknown;
   readonly options?: unknown;
+  /** Earlier immutable run whose settled operation prefix may be reused (issue #57). */
+  readonly continueFrom?: string;
 }
 
 export interface AdmittedRun {
@@ -72,6 +74,7 @@ export interface PreparedAdmissionRequest {
   readonly requireCostCap: boolean;
   readonly sourceBytes: number;
   readonly inputBytes: number;
+  readonly continueFrom?: string;
   readonly requestDigest: string;
 }
 
@@ -227,6 +230,7 @@ export function prepareAdmissionRequest(input: PrepareAdmissionInput): PreparedA
   if (!isWellFormedUnicode(request.source)) {
     throw new ArgosV2Error("invalid_request", "workflow source is not valid UTF-8 text");
   }
+  const continueFrom = validateContinueFrom(request.continueFrom);
   const sourceBytes = encodeUtf8(request.source).byteLength;
   const normalizedOptions = normalizeSubmittedOptions(request.options);
   if (sourceBytes > V2_POLICY_LIMIT_CEILINGS.maxSourceBytes) {
@@ -243,6 +247,7 @@ export function prepareAdmissionRequest(input: PrepareAdmissionInput): PreparedA
     projectRoot: project.projectRoot,
     input: normalizedInput.input,
     options: normalizedOptions.submitted,
+    ...(continueFrom === undefined ? {} : { continueFrom }),
   });
   return {
     requestId,
@@ -256,8 +261,25 @@ export function prepareAdmissionRequest(input: PrepareAdmissionInput): PreparedA
     requireCostCap: normalizedOptions.requireCostCap,
     sourceBytes,
     inputBytes: normalizedInput.bytes,
+    ...(continueFrom === undefined ? {} : { continueFrom }),
     requestDigest,
   };
+}
+
+function validateContinueFrom(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 128 ||
+    value.includes("\0")
+  ) {
+    throw new ArgosV2Error(
+      "invalid_request",
+      "continueFrom must be a 1..128 character NUL-free run id",
+    );
+  }
+  return value;
 }
 
 /** Authorize the caller's cwd against the loaded policy. */

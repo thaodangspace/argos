@@ -122,7 +122,8 @@ export async function runStatusCommand(
       const run = result.run;
       io.stdout(
         `run ${run.runId} ${run.status} cursor=${String(run.cursor)} ` +
-          `created=${String(run.createdAt)} updated=${String(run.updatedAt)}\n`,
+          `created=${String(run.createdAt)} updated=${String(run.updatedAt)}` +
+          `${run.continueFromRunId === undefined ? "" : ` continuedFrom=${run.continueFromRunId}`}\n`,
       );
       if (run.deadlineAt !== undefined && run.deadlineAt !== null) {
         const parts = [`at=${String(run.deadlineAt)}`];
@@ -157,9 +158,13 @@ export async function runStatusCommand(
             : ` command=${operation.command} exitCode=${operation.exitCode === undefined || operation.exitCode === null ? "-" : String(operation.exitCode)}` +
               ` startedAt=${operation.timing.startedAt === null ? "-" : String(operation.timing.startedAt)}` +
               ` updatedAt=${operation.timing.updatedAt === null ? "-" : String(operation.timing.updatedAt)}`;
+        const copied =
+          operation.copiedFromRunId === undefined
+            ? ""
+            : ` copiedFrom=${operation.copiedFromRunId}`;
         io.stdout(
           `  ${operation.kind} ${operation.operationKey} ${operation.status} ` +
-            `attempt=${String(operation.attempt)}/${String(operation.attempts)} target=${target}${exec}${failure}\n`,
+            `attempt=${String(operation.attempt)}/${String(operation.attempts)} target=${target}${exec}${copied}${failure}\n`,
         );
       }
       for (const gate of run.gates ?? []) {

@@ -341,6 +341,16 @@ const review = await ctx.agent({
   launch reply after a send still adopts the unique labelled terminal or suspends
   `launch_uncertain` and never duplicates the message. Artifacts admitted before #56 lack `features.agentSessions` and keep
   legacy replay; legacy agent argument digests are unchanged.
+- **Continue-from policy and budgets (issue #57):** `argos run --continue-from <runId>` creates a
+  new run with its own frozen source/artifact, input, limits and policy snapshot; the source run is
+  immutable and must be terminal in the same verified project/checkout with no active/unresolved
+  worker or held checkout (`run_active`, `project_not_allowed`, `run_unknown`). Copied settled
+  operations are reauthorized against the new run's frozen snapshot and current policy (roles,
+  targets, project roots, write grants, adapter capabilities, session-template rules) before
+  reuse, and still consume the new run's `maxOperations`, attempt budget and replay-byte cap.
+  `ctx.session` sends are never copied; failed, pending or uncertain operations are never copied.
+  The continuation source is part of the canonical request digest and receipt (`request_conflict`
+  on changed payload).
 - **Gate comments (issue #55):** `ctx.gate` accepts optional `withComment: true` and then resolves
   with `{choice, comment}` (`comment: null` when the operator gave none); without it it returns the
   choice string. The comment is committed with the decision result and replayed identically,

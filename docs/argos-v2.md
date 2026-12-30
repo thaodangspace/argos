@@ -99,6 +99,36 @@ are bound to their workflow
 branch and are not shared across `ctx.parallel` branches. Artifacts admitted before #56 lack
 `features.agentSessions` and keep legacy replay.
 
+**Continue from an earlier run (issue #57).** A new run may opt into reusing the settled results
+of an earlier immutable run in the same verified project/checkout:
+
+```sh
+argos run plan.ts --input-json '{"goal":"Review the login flow"}' \
+  --continue-from <runId> --json
+```
+
+The new run keeps its own ID, submitted source/frozen artifact, input, limits, policy snapshot and
+request receipt and records `continueFrom`/`continueFromRunId`; the source run is never modified.
+Argos evaluates the new workflow normally against a fresh history and, per branch, copies a settled
+old result only while operation position, kind and canonical arguments/schema digest are equal
+(including role, prompt, schema, write intent, `cwd`, `timeoutMs` and input-derived arguments). At
+the first difference, that operation and all later operations in that branch run again; independent
+`ctx.parallel` branches retain their own copied prefixes. Only `settled` successful results are
+copied; `failed` and `pending`/uncertain operations are not, and `ctx.session` sends are never
+copied so private resume IDs and session context are not transferred between runs. Copied
+operations consume the new run's own operation/attempt budgets and replay-byte cap and are
+reauthorized against the new run's frozen snapshot and current operator policy, project/checkout
+and limits (including adapter/capability checks) before reuse; no worker, command, gate decision or
+sleep wait starts for a copied result. `--continue-from` is refused `run_active` while the source
+run is non-terminal or has an active worker, unresolved worker or held checkout, `run_unknown` for a
+missing source, and `project_not_allowed` when its project or verified checkout differs; admission
+rechecks these conditions inside the creation commit. The continuation flag is part of the
+canonical request digest, so identical `requestId` + payload replays the same new run while a
+changed payload or `--continue-from` returns `request_conflict`. **Argos copies results, not
+files:** the operator must ensure the checkout still agrees with copied results (Argos never
+resets, cleans, stashes, commits or restores files). `status` exposes `run.continueFromRunId` and
+each copied operation's `copiedFromRunId`; prompts, results and gate comments remain private.
+
 **Retention and deletion (Phase 17).** Complete private run data (source, compiled artifact,
 inputs, prompts, results, history, receipts, gate documents and events) is retained for the run
 lifetime with no TTL, automatic purge or public deletion API. Only transient helper directories and
@@ -180,7 +210,7 @@ Author / human → CLI → authenticated local RPC → auto-daemon (one per v2 h
 - The CLI resolves the caller's cwd and sends source bytes, input and request ID. It never opens SQLite. The daemon validates the project against operator configuration, not its own startup cwd. Configuration is not taken from the submitted program.
 - Default state: `~/.argos/v2/`, overridable by `ARGOS_V2_HOME`. Private directory (0700), private files (0600) or equivalent ACLs. Never open, migrate, delete or reuse a v1 database, token, lock or pending task. A v1 operator must drain or stop v1 separately.
 - Admission freezes source, compiled artifact, content digest, SDK/compiler/runtime versions, parsed JSON input, project identity, role-to-target mapping and policy snapshot. Artifacts must be durable before referencing them. Commit run, root task and request receipt together. Same request ID and same submitted payload returns the original run; different payload fails `request_conflict`. Retain receipts for the run lifetime.
-- A role resolves to an operator-approved executor and target. Under the hc-only scope the operator policy accepts only `executor: "hc"` and canonical `hc/<template>` targets; Paseo/Rex grants are `policy_invalid` and runtime target validation refuses any non-`hc` executor or mismatched target. Freeze the effective selection per call before launch; do not silently switch on restart, and never switch the executor of an admitted call to recover from failure. A missing adapter or incompatible runtime parks the run as `suspended` with a reason. Explicit `argos resume` rechecks prerequisites and continues the same history; it cannot bypass a mismatch. Editing a source file affects future submissions only. Changing logic requires a new run.
+- A role resolves to an operator-approved executor and target. Under the hc-only scope the operator policy accepts only `executor: "hc"` and canonical `hc/<template>` targets; Paseo/Rex grants are `policy_invalid` and runtime target validation refuses any non-`hc` executor or mismatched target. Freeze the effective selection per call before launch; do not silently switch on restart, and never switch the executor of an admitted call to recover from failure. A missing adapter or incompatible runtime parks the run as `suspended` with a reason. Explicit `argos resume` rechecks prerequisites and continues the same history; it cannot bypass a mismatch. Editing a source file affects future submissions only. Changing logic requires a new run; a new run may opt into reusing an old run's settled operation prefix with `--continue-from <runId>` (results only, never files; see issue #57 above).
 - Artifact freeze does not freeze the filesystem, remote models or external services. A resumed worker may see changed project files. Do not promise reproducible model output.
 
 ## 4. Auto-daemon lifecycle

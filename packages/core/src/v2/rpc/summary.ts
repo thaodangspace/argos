@@ -32,6 +32,7 @@ export interface RunSummarySource {
   readonly status: string;
   readonly createdAt: number;
   readonly updatedAt: number;
+  readonly continueFrom?: string;
   readonly deadlineAt?: number | null;
   readonly deadlinePausedAt?: number;
   readonly terminalAt?: number;
@@ -204,6 +205,9 @@ export function buildRunDetail(
     updatedAt: summary.updatedAt,
     cursor: summary.cursor ?? history?.cursor ?? 0,
     suspensionReason: summary.suspensionReason ?? null,
+    ...(typeof source.continueFrom === "string"
+      ? { continueFromRunId: source.continueFrom }
+      : {}),
   };
   const deadlineAt = source.deadlineAt ?? (history === undefined ? undefined : history.deadlineAt);
   if (typeof deadlineAt === "number" || deadlineAt === null) detail.deadlineAt = deadlineAt;
@@ -299,6 +303,9 @@ export function buildRunDetail(
       ...(entry.kind === "sleep" && entry.wakeAt !== null ? { wakeAt: entry.wakeAt } : {}),
       ...(execCommand === undefined ? {} : { command: execCommand }),
       ...(execExitCode === undefined ? {} : { exitCode: execExitCode }),
+      ...(entry.copiedFromRunId === undefined
+        ? {}
+        : { copiedFromRunId: entry.copiedFromRunId }),
     };
   });
 

@@ -241,6 +241,7 @@ export const RunSubmitParamsSchema = z.strictObject({
   cwd: z.string().min(1).max(4096).refine(noNul, { message: "must not contain NUL" }),
   input: z.unknown().optional(),
   options: z.unknown().optional(),
+  continueFrom: RunIdSchema.optional(),
 });
 export type RunSubmitParams = z.infer<typeof RunSubmitParamsSchema>;
 
@@ -337,6 +338,7 @@ export const RunOperationSummarySchema = z.strictObject({
   wakeAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   command: z.string().min(1).max(64).regex(/^[a-z][a-z0-9_-]{0,63}$/u).optional(),
   exitCode: z.number().int().min(0).max(255).nullable().optional(),
+  copiedFromRunId: RunIdSchema.optional(),
 });
 export type RunOperationSummary = z.infer<typeof RunOperationSummarySchema>;
 
@@ -466,6 +468,7 @@ export type RunCheckoutSummary = z.infer<typeof RunCheckoutSummarySchema>;
 export const RunDetailSchema = z.strictObject({
   ...RunBaseShape,
   cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  continueFromRunId: RunIdSchema.optional(),
   deadlineAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable().optional(),
   deadlineRemainingMs: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   deadlinePaused: z.boolean().optional(),

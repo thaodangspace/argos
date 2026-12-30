@@ -187,7 +187,23 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    envelope prefix. Session sends disable automatic attempt retry and retain the normal
    label-adoption/`launch_uncertain` crash
    semantics. Pre-#56 artifacts lack `features.agentSessions`.
-9. **Writable checkout coordination:** each agent call normalizes optional `write` intent
+9. **Continue from a prior run (`--continue-from`, issue #57):** admission validates that the
+   source run (same home) is terminal, belongs to the same verified project/checkout, and has no
+   active workers, unresolved workers or held checkout, both before compilation and inside the
+   creation commit; the continuation source is part of the request digest/receipt and stored on
+   the new run document. The new run keeps its own source/artifact/input/limits/policy snapshot.
+   Root replay (with the isolated evaluator unchanged) lazily copies only settled successful
+   prefix operations whose branch path/ordinal/kind/argument/schema digests match the source
+   history; copied entries are committed as settled history with `copiedFromRunId` and no child
+   task, then re-evaluated normally. At the first mismatch in a branch (including failed/pending
+   source entries), that and later operations in the branch are dispatched anew; independent
+   parallel branches continue copying their own prefixes. `ctx.session` agent entries are never
+   copied so private resume IDs/session context stay with the source run. Copying reauthorizes
+   commands against the new run's frozen policy snapshot and current policy/project/checkout,
+   charges the new run's operation/attempt budgets and replay cap, and never mutates the source
+   run or checkout files; the operator must ensure the checkout agrees with copied results.
+   `status` projects `continueFromRunId` and per-operation `copiedFromRunId` only.
+10. **Writable checkout coordination:** each agent call normalizes optional `write` intent
    (omitted/`read-only` = reader; `shared-checkout` or `isolated-worktree` carried explicitly) and
    optional `cwd`, resolves the real path against frozen + current `allowedProjectRoots` at every
    dispatch boundary, freezes the call project/checkout, and resolves write intent against frozen

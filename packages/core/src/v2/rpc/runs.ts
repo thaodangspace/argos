@@ -40,6 +40,7 @@ export interface V2RunRpcHost {
     readonly cwd: string;
     readonly input?: unknown;
     readonly options?: unknown;
+    readonly continueFrom?: string;
   }): Promise<{ readonly runId: string; readonly status: string }>;
   getRun(runId: string): Promise<RunSummarySource | undefined>;
   listRunIds(): Promise<string[]>;
@@ -105,6 +106,7 @@ export async function handleRunsRpc(
         cwd: parsed.cwd,
         ...(parsed.input === undefined ? {} : { input: parsed.input }),
         ...(parsed.options === undefined ? {} : { options: parsed.options }),
+        ...(parsed.continueFrom === undefined ? {} : { continueFrom: parsed.continueFrom }),
       });
       return parseStrictResult(
         RunSubmitResultSchema,

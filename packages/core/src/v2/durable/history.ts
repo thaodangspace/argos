@@ -520,6 +520,21 @@ export function validateHistoryEntry(
   if (kind === "agent" && isAgentSession && status === "settled" && sessionResumeId === undefined) {
     invalid(`entries[${String(index)}] settled session entry needs a resume id`);
   }
+  const copiedFromRaw = entry["copiedFromRunId"];
+  let copiedFromRunId: string | undefined;
+  if (copiedFromRaw !== undefined) {
+    copiedFromRunId = requireString(
+      copiedFromRaw,
+      `entries[${String(index)}].copiedFromRunId`,
+      128,
+    );
+    if (!IDENTIFIER_PATTERN.test(copiedFromRunId) || status !== "settled") {
+      invalid(`entries[${String(index)}].copiedFromRunId is invalid for this entry`);
+    }
+    if (kind === "agent" && isAgentSession) {
+      invalid(`entries[${String(index)}].copiedFromRunId cannot reference a session send`);
+    }
+  }
   const attemptFailuresRaw = entry["attemptFailures"] ?? [];
   if (!Array.isArray(attemptFailuresRaw) || attemptFailuresRaw.length > 64) {
     invalid(`entries[${String(index)}].attemptFailures is invalid`);
@@ -573,6 +588,7 @@ export function validateHistoryEntry(
     result,
     failure,
     ...(sessionResumeId === undefined ? {} : { sessionResumeId }),
+    ...(copiedFromRunId === undefined ? {} : { copiedFromRunId }),
     attemptFailures,
   };
 }

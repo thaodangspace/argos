@@ -75,6 +75,19 @@ retained. There is no optional sandbox mode or silent fallback.
   writers. Pilot shared-checkout only in a dedicated narrowly rooted home with trusted templates
   and no second home on the same checkout, using normal permissions/timeouts/settings (no injected
   Claude permission switches, no Herdr Core changes).
+- **Continue-from privacy and safety (issue #57).** `--continue-from` only reads an immutable
+  terminal source run in the same verified project/checkout; the source run, history and checkout
+  are never mutated. It is refused `run_active` while the source is active or has an active worker,
+  unresolved worker or held checkout, `project_not_allowed` for a different project/checkout and
+  `run_unknown` when missing. Only settled successful results whose operation kind/arguments/schema
+  match are copied into the new run's private history, with no worker, command, gate decision or
+  sleep wait started; failed/pending/uncertain results are never copied and `ctx.session` sends are
+  never copied so private resume IDs and session context are not transferred. Copied operations
+  are reauthorized against the new run's frozen snapshot and current policy/project/checkout and
+  consume the new run's operation/attempt budgets and replay cap. Status projects only the source
+  run ID and per-operation `copiedFromRunId`; copied prompts, results and gate comments remain
+  private, and the operator must ensure the checkout agrees with copied results because files are
+  never restored or rewritten.
 - **Voluntary gates only.** Mandatory human approval is refused
   `mandatory_approval_unsupported`: a shared local account and bearer token cannot prove human
   identity. A voluntary SDK gate is workflow logic, not a security control.
@@ -101,7 +114,7 @@ retained. There is no optional sandbox mode or silent fallback.
 
 | Data | Classification | Where it lives | Public/default handling |
 |---|---|---|---|
-| Workflow source, compiled artifact, input schema, parsed input/options, prompts, agent results, command output tails, failed attempt details, gate decision records | **Private** | `argos.sqlite` (`0600`) inside `0700` home; artifact/run/history documents | Never in `run.status`, `run.list`, watch events, `daemon.json`, policy/identity marker, logs or error text. Only the explicit authorized `run.wait` result returns the terminal value |
+| Workflow source, compiled artifact, input schema, parsed input/options, prompts, agent results, command output tails, failed attempt details, gate decision records, copied results/private gate comments from `--continue-from` | **Private** | `argos.sqlite` (`0600`) inside `0700` home; artifact/run/history documents (the immutable source run is only read) | Never in `run.status`, `run.list`, watch events, `daemon.json`, policy/identity marker, logs or error text. Status exposes only `continueFromRunId`/`copiedFromRunId`; only the explicit authorized `run.wait` result returns the terminal value |
 | Complete replay history, budget counters, attempt identities/handles, resolution mode, checkout identity/lease/generation/acknowledgement, unresolved workers | **Private** | History and capacity documents in `argos.sqlite` | Projected to bounded operations/attempts/targets/timing/counters/unresolved list plus resolved mode, waiting/held reason, blocking run/attempt when assigned, generation, opaque checkout reference and both enforcement flags; absolute paths, prompts/diffs/results, arguments/schemas omitted |
 | Receipts (request digest, ids), run index, gate documents (including decision comments), bounded event window | Mixed | `argos.sqlite` (`0600`) | Events carry only cursors, operation keys/kinds, attempts, targets, gate ids/choices/decision, timings and terminal status/code. Gate questions/choices/decision metadata are public through `gates`/`status`; gate comment text is private and never appears in `status`, `watch`, events or `gates` |
 | Operator policy, home identity marker, token, daemon metadata | Operator/config | `0600` files in `0700` home | Policy/marker contain no workflow data or credentials; metadata has no token; token file is `0600` |
