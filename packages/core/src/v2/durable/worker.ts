@@ -62,6 +62,7 @@ import {
   historyDocumentBytes,
   validateHistoryDocument,
 } from "./history.js";
+import { deadlineElapsed } from "./deadlines.js";
 import { checkReplayCapacity } from "./budgets.js";
 import {
   acquireAttemptCheckout,
@@ -268,7 +269,7 @@ export async function commitWorkerAttemptIntent(
       return;
     }
     const now = environment.now();
-    if (now >= history.deadlineAt) {
+    if (deadlineElapsed(history, now)) {
       outcome = { kind: "fatal", failure: failure("run_deadline_exceeded", "the run deadline elapsed") };
       return;
     }
@@ -355,7 +356,7 @@ export async function commitWorkerAttemptCrossed(
       return;
     }
     const now = environment.now();
-    if (now >= history.deadlineAt) {
+    if (deadlineElapsed(history, now)) {
       outcome = { kind: "fatal", failure: failure("run_deadline_exceeded", "the run deadline elapsed") };
       return;
     }
@@ -528,7 +529,7 @@ export async function commitWorkerAttemptCrossed(
       return;
     }
     const crossingNow = environment.now();
-    if (crossingNow >= history.deadlineAt) {
+    if (deadlineElapsed(history, crossingNow)) {
       outcome = { kind: "fatal", failure: failure("run_deadline_exceeded", "the run deadline elapsed") };
       return;
     }

@@ -32,6 +32,8 @@ import {
 } from "./summary.js";
 
 export interface V2RunRpcHost {
+  /** Optional host clock used for deadline status projections; defaults to wall time. */
+  now?(): number;
   admit(request: {
     readonly requestId: string;
     readonly source: string;
@@ -131,6 +133,7 @@ export async function handleRunsRpc(
           inspection.history,
           inspection.gates,
           inspection.checkout,
+          host.now?.() ?? Date.now(),
         );
         return parseStrictResult(
           RunStatusResultSchema,
@@ -148,7 +151,14 @@ export async function handleRunsRpc(
       const history = host.getHistory === undefined ? undefined : await host.getHistory(parsed.runId);
       const gates =
         host.listRunGates === undefined ? undefined : await host.listRunGates(parsed.runId);
-      const detail = buildRunDetail(source, state, history, gates);
+      const detail = buildRunDetail(
+        source,
+        state,
+        history,
+        gates,
+        undefined,
+        host.now?.() ?? Date.now(),
+      );
       return parseStrictResult(
         RunStatusResultSchema,
         { run: detail },
@@ -165,7 +175,7 @@ export async function handleRunsRpc(
         const run = await host.getRun(runId);
         if (state === undefined && run === undefined) continue;
         const source = run ?? sourceFromStateFallback(state as RunStateEnvelope);
-        runs.push(buildRunSummary(source, state));
+        runs.push(buildRunSummary(source, state, host.now?.() ?? Date.now()));
       }
       runs.sort((left, right) =>
         right.createdAt !== left.createdAt

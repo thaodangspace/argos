@@ -282,6 +282,9 @@ export const RunSummarySchema = z.strictObject({
   ...RunBaseShape,
   cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   deadlineAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable().optional(),
+  deadlineRemainingMs: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  deadlinePaused: z.boolean().optional(),
+  deadlinePausedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   suspensionReason: SuspensionReasonSchema.optional(),
 });
 export type RunSummary = z.infer<typeof RunSummarySchema>;
@@ -464,6 +467,9 @@ export const RunDetailSchema = z.strictObject({
   ...RunBaseShape,
   cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   deadlineAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable().optional(),
+  deadlineRemainingMs: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  deadlinePaused: z.boolean().optional(),
+  deadlinePausedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   suspensionReason: SuspensionReasonSchema.optional(),
   failure: FailureSchema.nullable().optional(),
   operations: z.array(RunOperationSummarySchema).max(1000).optional(),

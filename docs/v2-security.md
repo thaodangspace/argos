@@ -215,7 +215,9 @@ retained. There is no optional sandbox mode or silent fallback.
   schema depth 16/nodes 256/bytes 16 KiB, event 8 KiB/500 queued (499 ordinary + 1 terminal
   reserve), 100 SDK operations, 12 fan-out, 3 concurrent workers per run, 6 per home, 2 total
   attempts per call, 16 pending gates, 8 h per attempt ceiling (30 min documented example), 24 h
-  absolute run deadline including waits, 2 s OS eval CPU, 5 s eval wall, 30 s compile, sampled
+  run work deadline (the clock stops only during a gate-only wait and resumes with the same
+  remaining budget after the decision, durable across restart; workers, commands and sleeps keep
+  it running), 2 s OS eval CPU, 5 s eval wall, 30 s compile, sampled
   256 MiB aggregate workload-tree RSS threshold. Per-call `timeoutMs` can only narrow the policy
   `attemptMs` (`limit_broadening` above policy, before launch); the run deadline still wins when it
   comes first, and a durable attempt retains its original start time and frozen limit across

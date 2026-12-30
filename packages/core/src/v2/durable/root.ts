@@ -15,6 +15,7 @@ import {
   defineSignal,
   defineTask,
   type NextTaskState,
+  type SignalToken,
   type TaskId,
   type TaskOutcome,
   type TaskRuntime,
@@ -155,6 +156,14 @@ import {
   sleepHistoryEntry,
   sleepWakeAtFor,
 } from "./sleep.js";
+import {
+  applyDeadlineState,
+  deadlineElapsed,
+  deadlineRemainingMs,
+  effectiveDeadlineAt,
+  plannedDeadlineState,
+  reconcileDeadlinePause,
+} from "./deadlines.js";
 
 export const V2_OPERATION_TASK_NAME = "argos.v2.operation";
 export const V2_OPERATION_TASK_VERSION = 1;
@@ -169,6 +178,18 @@ export const V2_ROOT_RESUME_SIGNAL = defineSignal({
 });
 export const V2_OPERATION_RESUME_SIGNAL = defineSignal({
   name: "argos.v2.operation.resume",
+  version: 1,
+  schema: ResumeSignalSchema,
+});
+/** Internal wake sent when a gate-only pause starts so no deadline timer expires on the gate. */
+const V2_OPERATION_PAUSE_SIGNAL = defineSignal({
+  name: "argos.v2.operation.pause",
+  version: 1,
+  schema: ResumeSignalSchema,
+});
+/** Internal wake sent to pending wait children when the run becomes terminal or fatal. */
+export const V2_OPERATION_STOP_SIGNAL = defineSignal({
+  name: "argos.v2.operation.stop",
   version: 1,
   schema: ResumeSignalSchema,
 });
@@ -574,6 +595,41 @@ function unionWaitIds(
   return ids;
 }
 
+async function signalPendingWaitChildren<T>(
+  tx: Tx,
+  history: V2HistoryDocumentValue,
+  token: SignalToken<T>,
+  includeSleep: boolean,
+): Promise<void> {
+  for (const entry of history.entries) {
+    if (entry.status !== "pending" || entry.childTaskId === null) continue;
+    if (entry.kind !== "gate" && (!includeSleep || entry.kind !== "sleep")) continue;
+    const numeric = Number(entry.childTaskId);
+    if (!Number.isInteger(numeric) || numeric <= 0) continue;
+    await tx.signal(
+      numeric as TaskId<V2OperationTaskResult>,
+      token,
+      history.runId,
+      {} as T,
+    );
+  }
+}
+
+async function signalPendingGatePause(
+  tx: Tx,
+  history: V2HistoryDocumentValue,
+): Promise<void> {
+  await signalPendingWaitChildren(tx, history, V2_OPERATION_PAUSE_SIGNAL, false);
+}
+
+/** Wake pending gate/sleep children so they see a terminal run or fatal fence and finish. */
+export async function signalPendingWaitStop(
+  tx: Tx,
+  history: V2HistoryDocumentValue,
+): Promise<void> {
+  await signalPendingWaitChildren(tx, history, V2_OPERATION_STOP_SIGNAL, true);
+}
+
 function terminalOutcomeFailed(fail: Failure): {
   readonly status: "failed";
   readonly error: { readonly message: string; readonly detail: JsonValue };
@@ -627,7 +683,7 @@ async function commitSuspend(
     }
     const now = services.now();
     const limits = limitsForRun(docs.run);
-    if (now >= docs.history.deadlineAt) {
+    if (deadlineElapsed(docs.history, now)) {
       appendStartedEvent(docs.history, docs.events, now, limits);
       markRunFailed(
         docs.history,
@@ -637,6 +693,7 @@ async function commitSuspend(
         now,
         limits,
       );
+            await signalPendingWaitStop(tx, docs.history);
       await releaseTerminalActiveWorkers(tx, docs.history);
       return terminalOutcomeFromHistory(docs.history);
     }
@@ -675,10 +732,11 @@ async function commitTerminalFailure(
     const limits = limitsForRun(docs.run);
     appendStartedEvent(docs.history, docs.events, now, limits);
     const effectiveFailure =
-      now >= docs.history.deadlineAt && fail.code !== "run_deadline_exceeded"
+      deadlineElapsed(docs.history, now) && fail.code !== "run_deadline_exceeded"
         ? { code: "run_deadline_exceeded" as const, message: "the run deadline elapsed" }
         : fail;
     markRunFailed(docs.history, docs.run, docs.events, effectiveFailure, now, limits);
+            await signalPendingWaitStop(tx, docs.history);
     await releaseTerminalActiveWorkers(tx, docs.history);
     return terminalOutcomeFromHistory(docs.history);
   }, context);
@@ -706,7 +764,7 @@ async function commitTerminalComplete(
     const now = services.now();
     const limits = limitsForRun(docs.run);
     appendStartedEvent(docs.history, docs.events, now, limits);
-    if (now >= docs.history.deadlineAt) {
+    if (deadlineElapsed(docs.history, now)) {
       markRunFailed(
         docs.history,
         docs.run,
@@ -715,6 +773,7 @@ async function commitTerminalComplete(
         now,
         limits,
       );
+            await signalPendingWaitStop(tx, docs.history);
       await releaseTerminalActiveWorkers(tx, docs.history);
       return terminalOutcomeFromHistory(docs.history);
     }
@@ -737,16 +796,19 @@ async function commitTerminalComplete(
         now,
         limits,
       );
+            await signalPendingWaitStop(tx, docs.history);
       await releaseTerminalActiveWorkers(tx, docs.history);
       return terminalOutcomeFromHistory(docs.history);
     }
     const replayFailure = checkReplayCapacity(projectedBytes, limits, false);
     if (replayFailure !== null) {
       markRunFailed(docs.history, docs.run, docs.events, replayFailure, now, limits);
+            await signalPendingWaitStop(tx, docs.history);
       await releaseTerminalActiveWorkers(tx, docs.history);
       return terminalOutcomeFromHistory(docs.history);
     }
     markRunCompleted(docs.history, docs.run, docs.events, result, now, limits);
+    await signalPendingWaitStop(tx, docs.history);
     await releaseTerminalActiveWorkers(tx, docs.history);
     return terminalOutcomeFromHistory(docs.history);
   }, context);
@@ -759,15 +821,16 @@ async function commitTerminalComplete(
 }
 
 /** Fence launches in the same commit as a fatal operation outcome; the parent settles the run. */
-function fenceFatalRunFailure(
-  _tx: Tx,
+async function fenceFatalRunFailure(
+  tx: Tx,
   historyDraft: V2HistoryDocumentValue,
   _runId: string,
   fail: Failure,
   _now: number,
-): boolean {
+): Promise<boolean> {
   if (historyDraft.fence.cancelled || isTerminalStatus(historyDraft.status)) return false;
   historyDraft.fence = { ...historyDraft.fence, fatal: { code: fail.code, message: fail.message } };
+  await signalPendingWaitStop(tx, historyDraft);
   return false;
 }
 
@@ -1532,7 +1595,7 @@ export function createWorkflowRootTaskDefinition(
           await rootRuntime.commit(() => responselessAbort(), context);
           return;
         }
-        if (now >= docs.history.deadlineAt) {
+        if (deadlineElapsed(docs.history, now)) {
           await commitTerminalFailure(rootRuntime, context, services, runId, {
             code: "run_deadline_exceeded",
             message: "the run deadline elapsed",
@@ -1636,7 +1699,7 @@ export function createWorkflowRootTaskDefinition(
         const limits = limitsForRun(docs.run);
         const evaluatedHistorySignature = evaluationHistorySignature(docs.history);
         const invocationId = `inv:${sha256HexText(`${runId}:${String(step)}`).slice(0, 48)}`;
-        const remainingEvalMs = docs.history.deadlineAt - now;
+        const remainingEvalMs = deadlineRemainingMs(docs.history, now);
         const evalRequest: V2EvaluateRequest = {
           invocationId,
           runId,
@@ -1796,7 +1859,7 @@ export function createWorkflowRootTaskDefinition(
             }
             const commitNow = services.now();
             const commitLimits = limitsForRun(drafts.run);
-            if (commitNow >= drafts.history.deadlineAt) {
+            if (deadlineElapsed(drafts.history, commitNow)) {
               appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
               markRunFailed(
                 drafts.history,
@@ -1806,6 +1869,7 @@ export function createWorkflowRootTaskDefinition(
                 commitNow,
                 commitLimits,
               );
+            await signalPendingWaitStop(tx, drafts.history);
               await releaseTerminalActiveWorkers(tx, drafts.history);
               return terminalOutcomeFromHistory(drafts.history);
             }
@@ -1841,6 +1905,11 @@ export function createWorkflowRootTaskDefinition(
             }
             appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
             const nextStatus = deriveActiveRunStatus(drafts.history);
+            const wasDeadlinePaused = drafts.history.deadlinePausedAt !== undefined;
+            const deadlineState = reconcileDeadlinePause(drafts.history, drafts.run, commitNow);
+            if (!wasDeadlinePaused && deadlineState.deadlinePausedAt !== undefined) {
+              await signalPendingGatePause(tx, drafts.history);
+            }
             drafts.history.status = nextStatus;
             drafts.history.updatedAt = commitNow;
             drafts.run.status = nextStatus;
@@ -1879,11 +1948,12 @@ export function createWorkflowRootTaskDefinition(
           ): Promise<NextTaskState<V2RootCheckpoint, V2RootTaskResult>> => {
             appendStartedEvent(drafts.history, drafts.events, commitNow, limits);
             markRunFailed(drafts.history, drafts.run, drafts.events, fail, commitNow, limits);
+            await signalPendingWaitStop(tx, drafts.history);
             await releaseTerminalActiveWorkers(tx, drafts.history);
             terminalDuringDispatch = true;
             return terminalOutcomeFromHistory(drafts.history);
           };
-          if (commitNow >= drafts.history.deadlineAt) {
+          if (deadlineElapsed(drafts.history, commitNow)) {
             return await failTerminalDispatch(
               { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
               baseLimits,
@@ -2148,6 +2218,7 @@ export function createWorkflowRootTaskDefinition(
               0,
             );
           const tentativeEntries = [...drafts.history.entries, ...placeholderEntries];
+          const plannedDeadline = plannedDeadlineState(drafts.history, tentativeEntries, commitNow);
           const tentativeStatus = (() => {
             const pending = tentativeEntries.filter((entry) => entry.status === "pending");
             if (pending.some((entry) => isWorkerOperationKind(entry.kind))) return "running";
@@ -2161,7 +2232,10 @@ export function createWorkflowRootTaskDefinition(
             cursor: drafts.history.cursor + eventsNeeded,
             createdAt: drafts.history.createdAt,
             updatedAt: commitNow,
-            deadlineAt: drafts.history.deadlineAt,
+            deadlineAt: plannedDeadline.deadlineAt,
+            ...(plannedDeadline.deadlinePausedAt === undefined
+              ? {}
+              : { deadlinePausedAt: plannedDeadline.deadlinePausedAt }),
             artifactDigest: drafts.history.artifactDigest,
             versions: { ...drafts.history.versions },
             started: true,
@@ -2186,6 +2260,11 @@ export function createWorkflowRootTaskDefinition(
           const replayFailure = checkReplayCapacity(tentativeBytes, effectiveLimits, false);
           if (replayFailure !== null) {
             return await failTerminalDispatch(replayFailure, effectiveLimits);
+          }
+          const wasDeadlinePaused = drafts.history.deadlinePausedAt !== undefined;
+          applyDeadlineState(drafts.history, drafts.run, plannedDeadline);
+          if (!wasDeadlinePaused && plannedDeadline.deadlinePausedAt !== undefined) {
+            await signalPendingGatePause(tx, drafts.history);
           }
           appendStartedEvent(drafts.history, drafts.events, commitNow, effectiveLimits);
           const childIds: Array<TaskId<V2OperationTaskResult> | null> = [];
@@ -2499,7 +2578,7 @@ export function createWorkflowRootTaskDefinition(
           return;
         }
         const now = services.now();
-        if (now >= docs.history.deadlineAt) {
+        if (deadlineElapsed(docs.history, now)) {
           await commitTerminalFailure(rootRuntime, context, services, runId, {
             code: "run_deadline_exceeded",
             message: "the run deadline elapsed",
@@ -2575,7 +2654,7 @@ export function createWorkflowRootTaskDefinition(
             }
             const commitNow = services.now();
             const commitLimits = limitsForRun(drafts.run);
-            if (commitNow >= drafts.history.deadlineAt) {
+            if (deadlineElapsed(drafts.history, commitNow)) {
               appendStartedEvent(drafts.history, drafts.events, commitNow, commitLimits);
               markRunFailed(
                 drafts.history,
@@ -2585,6 +2664,7 @@ export function createWorkflowRootTaskDefinition(
                 commitNow,
                 commitLimits,
               );
+            await signalPendingWaitStop(tx, drafts.history);
               await releaseTerminalActiveWorkers(tx, drafts.history);
               return terminalOutcomeFromHistory(drafts.history);
             }
@@ -2623,6 +2703,11 @@ export function createWorkflowRootTaskDefinition(
             }
             if (drafts.history.status !== "suspended") {
               const nextStatus = deriveActiveRunStatus(drafts.history);
+              const wasDeadlinePaused = drafts.history.deadlinePausedAt !== undefined;
+              const deadlineState = reconcileDeadlinePause(drafts.history, drafts.run, commitNow);
+              if (!wasDeadlinePaused && deadlineState.deadlinePausedAt !== undefined) {
+                await signalPendingGatePause(tx, drafts.history);
+              }
               drafts.history.status = nextStatus;
               drafts.history.updatedAt = commitNow;
               drafts.run.status = nextStatus;
@@ -2658,7 +2743,7 @@ export function createWorkflowRootTaskDefinition(
           }
           const commitNow = services.now();
           const limits = limitsForRun(drafts.run);
-          if (commitNow >= drafts.history.deadlineAt) {
+          if (deadlineElapsed(drafts.history, commitNow)) {
             markRunFailed(
               drafts.history,
               drafts.run,
@@ -2667,6 +2752,7 @@ export function createWorkflowRootTaskDefinition(
               commitNow,
               limits,
             );
+            await signalPendingWaitStop(tx, drafts.history);
             await releaseTerminalActiveWorkers(tx, drafts.history);
             return terminalOutcomeFromHistory(drafts.history);
           }
@@ -2684,6 +2770,7 @@ export function createWorkflowRootTaskDefinition(
             const parsed = parseResultEnvelopeFromOutcome(outcome, entry, drafts.history);
             if (parsed.kind === "fatal") {
               markRunFailed(drafts.history, drafts.run, drafts.events, parsed.failure, commitNow, limits);
+            await signalPendingWaitStop(tx, drafts.history);
               await releaseTerminalActiveWorkers(tx, drafts.history);
               return terminalOutcomeFromHistory(drafts.history);
             }
@@ -2780,10 +2867,15 @@ export function createWorkflowRootTaskDefinition(
               reservationReleased: releasesReservation(entry) ? true : entry.reservationReleased,
             };
           });
+          const plannedDeadline = plannedDeadlineState(drafts.history, tentativeEntries, commitNow);
           const tentativeHistory: V2HistoryDocumentValue = {
             ...(JSON.parse(JSON.stringify(drafts.history)) as V2HistoryDocumentValue),
             cursor: drafts.history.cursor + eventsNeeded,
             updatedAt: commitNow,
+            deadlineAt: plannedDeadline.deadlineAt,
+            ...(plannedDeadline.deadlinePausedAt === undefined
+              ? {}
+              : { deadlinePausedAt: plannedDeadline.deadlinePausedAt }),
             status:
               drafts.history.status === "suspended"
                 ? "suspended"
@@ -2794,6 +2886,9 @@ export function createWorkflowRootTaskDefinition(
             entries: tentativeEntries,
             reservations: tentativeReservations,
           };
+          if (plannedDeadline.deadlinePausedAt === undefined) {
+            delete (tentativeHistory as { deadlinePausedAt?: number }).deadlinePausedAt;
+          }
           let tentativeBytes: number;
           try {
             tentativeBytes = historyDocumentBytes(tentativeHistory);
@@ -2806,14 +2901,21 @@ export function createWorkflowRootTaskDefinition(
               commitNow,
               limits,
             );
+            await signalPendingWaitStop(tx, drafts.history);
             await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
             return terminalOutcomeFromHistory(drafts.history);
           }
           const replayFailure = checkReplayCapacity(tentativeBytes, limits, false);
           if (replayFailure !== null) {
             markRunFailed(drafts.history, drafts.run, drafts.events, replayFailure, commitNow, limits);
+            await signalPendingWaitStop(tx, drafts.history);
             await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
             return terminalOutcomeFromHistory(drafts.history);
+          }
+          const wasDeadlinePaused = drafts.history.deadlinePausedAt !== undefined;
+          applyDeadlineState(drafts.history, drafts.run, plannedDeadline);
+          if (!wasDeadlinePaused && plannedDeadline.deadlinePausedAt !== undefined) {
+            await signalPendingGatePause(tx, drafts.history);
           }
           for (const update of processed) {
             update.entry.status = update.status;
@@ -2925,7 +3027,7 @@ export function createWorkflowRootTaskDefinition(
           await rootRuntime.commit(() => responselessAbort(), context);
           return;
         }
-        if (services.now() >= docs.history.deadlineAt) {
+        if (deadlineElapsed(docs.history, services.now())) {
           await commitTerminalFailure(rootRuntime, context, services, runId, {
             code: "run_deadline_exceeded",
             message: "the run deadline elapsed",
@@ -2951,7 +3053,7 @@ export function createWorkflowRootTaskDefinition(
           }
           const commitNow = services.now();
           const limits = limitsForRun(drafts.run);
-          if (commitNow >= drafts.history.deadlineAt) {
+          if (deadlineElapsed(drafts.history, commitNow)) {
             markRunFailed(
               drafts.history,
               drafts.run,
@@ -2960,6 +3062,7 @@ export function createWorkflowRootTaskDefinition(
               commitNow,
               limits,
             );
+            await signalPendingWaitStop(tx, drafts.history);
             await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
             return terminalOutcomeFromHistory(drafts.history);
           }
@@ -2994,6 +3097,7 @@ export function createWorkflowRootTaskDefinition(
                 commitNow,
                 limits,
               );
+            await signalPendingWaitStop(tx, drafts.history);
               await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
               return terminalOutcomeFromHistory(drafts.history);
             }
@@ -3007,6 +3111,7 @@ export function createWorkflowRootTaskDefinition(
                 commitNow,
                 limits,
               );
+            await signalPendingWaitStop(tx, drafts.history);
               await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
               return terminalOutcomeFromHistory(drafts.history);
             }
@@ -3085,10 +3190,15 @@ export function createWorkflowRootTaskDefinition(
               drafts.history.reservations.activeWorkers - releasedFails - releasedRetries,
             ),
           };
+          const plannedDeadline = plannedDeadlineState(drafts.history, projectedEntries, commitNow);
           const tentativeHistory: V2HistoryDocumentValue = {
             ...(JSON.parse(JSON.stringify(drafts.history)) as V2HistoryDocumentValue),
             cursor: drafts.history.cursor + targets.length,
             updatedAt: commitNow,
+            deadlineAt: plannedDeadline.deadlineAt,
+            ...(plannedDeadline.deadlinePausedAt === undefined
+              ? {}
+              : { deadlinePausedAt: plannedDeadline.deadlinePausedAt }),
             status: deriveActiveRunStatus({
               ...(JSON.parse(JSON.stringify(drafts.history)) as V2HistoryDocumentValue),
               entries: projectedEntries,
@@ -3096,6 +3206,9 @@ export function createWorkflowRootTaskDefinition(
             entries: projectedEntries,
             reservations: tentativeReservations,
           };
+          if (plannedDeadline.deadlinePausedAt === undefined) {
+            delete (tentativeHistory as { deadlinePausedAt?: number }).deadlinePausedAt;
+          }
           let tentativeBytes: number;
           try {
             tentativeBytes = historyDocumentBytes(tentativeHistory);
@@ -3108,14 +3221,21 @@ export function createWorkflowRootTaskDefinition(
               commitNow,
               limits,
             );
+            await signalPendingWaitStop(tx, drafts.history);
             await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
             return terminalOutcomeFromHistory(drafts.history);
           }
           const replayFailure = checkReplayCapacity(tentativeBytes, limits, false);
           if (replayFailure !== null) {
             markRunFailed(drafts.history, drafts.run, drafts.events, replayFailure, commitNow, limits);
+            await signalPendingWaitStop(tx, drafts.history);
             await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
             return terminalOutcomeFromHistory(drafts.history);
+          }
+          const wasDeadlinePaused = drafts.history.deadlinePausedAt !== undefined;
+          applyDeadlineState(drafts.history, drafts.run, plannedDeadline);
+          if (!wasDeadlinePaused && plannedDeadline.deadlinePausedAt !== undefined) {
+            await signalPendingGatePause(tx, drafts.history);
           }
           let retriedAny = false;
           for (const plan of plans) {
@@ -3133,6 +3253,7 @@ export function createWorkflowRootTaskDefinition(
                   commitNow,
                   limits,
                 );
+            await signalPendingWaitStop(tx, drafts.history);
                 await releaseTerminalActiveWorkers(tx, drafts.history, commitNow);
                 return terminalOutcomeFromHistory(drafts.history);
               }
@@ -3363,7 +3484,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               }
               const commitNow = services.now();
               const effectiveFail =
-                commitNow >= historyDraft.deadlineAt && fail.code !== "run_deadline_exceeded"
+                deadlineElapsed(historyDraft, commitNow) && fail.code !== "run_deadline_exceeded"
                   ? { code: "run_deadline_exceeded" as const, message: "the run deadline elapsed" }
                   : fail;
               const attempt = findWorkerAttempt(historyDraft, input.launchId);
@@ -3452,7 +3573,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 };
               }
               if (
-                services.now() >= historyDraft.deadlineAt &&
+                deadlineElapsed(historyDraft, services.now()) &&
                 !(envelope.status === "failed" && envelope.failure.code === "run_deadline_exceeded")
               ) {
                 const commitNow = services.now();
@@ -3642,7 +3763,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               }
               const commitNow = services.now();
               const commitLimits = limitsForRun(drafts.run);
-              if (commitNow >= drafts.history.deadlineAt) {
+              if (deadlineElapsed(drafts.history, commitNow)) {
                 await removeCheckoutQueueForRun(tx, input.runId);
                 return {
                   status: "terminal" as const,
@@ -3716,7 +3837,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
         if (input.kind === "gate" || input.kind === "sleep") {
           const committedEntry = entry;
           const waitNow = services.now();
-          if (waitNow >= docs.history.deadlineAt) {
+          if (deadlineElapsed(docs.history, waitNow)) {
             await commitFatal(failure("run_deadline_exceeded", "the run deadline elapsed"));
             return;
           }
@@ -3782,12 +3903,12 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   };
                 }
                 const commitNow = services.now();
-                if (commitNow >= drafts.history.deadlineAt) {
+                if (deadlineElapsed(drafts.history, commitNow)) {
                   const fail: Failure = {
                     code: "run_deadline_exceeded",
                     message: "the run deadline elapsed",
                   };
-                  fenceFatalRunFailure(tx, drafts.history, input.runId, fail, commitNow);
+                  await fenceFatalRunFailure(tx, drafts.history, input.runId, fail, commitNow);
                   return {
                     status: "terminal" as const,
                     outcome: {
@@ -3825,10 +3946,22 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                     },
                   };
                 }
+                const gateSuspended = drafts.history.deadlinePausedAt !== undefined;
                 return {
                   status: "sleeping" as const,
-                  until: drafts.history.deadlineAt,
-                  signals: [V2_GATE_DECISION_SIGNAL.key(gateId)],
+                  ...(gateSuspended
+                    ? {}
+                    : { until: effectiveDeadlineAt(drafts.history, commitNow) }),
+                  signals: gateSuspended
+                    ? [
+                        V2_GATE_DECISION_SIGNAL.key(gateId),
+                        V2_OPERATION_STOP_SIGNAL.key(input.runId),
+                      ]
+                    : [
+                        V2_GATE_DECISION_SIGNAL.key(gateId),
+                        V2_OPERATION_PAUSE_SIGNAL.key(input.runId),
+                        V2_OPERATION_STOP_SIGNAL.key(input.runId),
+                      ],
                   checkpoint: { version: 1 as const, phase: "run" as const },
                 };
               },
@@ -3891,12 +4024,12 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                 };
               }
               const commitNow = services.now();
-              if (commitNow >= drafts.history.deadlineAt) {
+              if (deadlineElapsed(drafts.history, commitNow)) {
                 const fail: Failure = {
                   code: "run_deadline_exceeded",
                   message: "the run deadline elapsed",
                 };
-                fenceFatalRunFailure(tx, drafts.history, input.runId, fail, commitNow);
+                await fenceFatalRunFailure(tx, drafts.history, input.runId, fail, commitNow);
                 return {
                   status: "terminal" as const,
                   outcome: {
@@ -3930,7 +4063,11 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
               }
               return {
                 status: "sleeping" as const,
-                until: sleepEffectiveUntil(wakeAt, drafts.history.deadlineAt),
+                until: sleepEffectiveUntil(
+                  wakeAt,
+                  effectiveDeadlineAt(drafts.history, commitNow),
+                ),
+                signals: [V2_OPERATION_STOP_SIGNAL.key(input.runId)],
                 checkpoint: { version: 1 as const, phase: "run" as const },
               };
             },
@@ -3955,7 +4092,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           }
         }
         const now = services.now();
-        if (now >= docs.history.deadlineAt) {
+        if (deadlineElapsed(docs.history, now)) {
           await commitFatal(failure("run_deadline_exceeded", "the run deadline elapsed"));
           return;
         }
@@ -3965,7 +4102,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
         const deadlineWait = new Promise<"deadline">((resolve) => {
           timerCancel = runtime.setTimer(
             () => resolve("deadline"),
-            Math.max(0, docs.history.deadlineAt - services.now()),
+            Math.max(0, deadlineRemainingMs(docs.history, services.now())),
           );
         });
         const abortWait = new Promise<"aborted">((resolve) => {
@@ -4028,7 +4165,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
         } else {
           execution = raced.value;
         }
-        if (services.now() >= docs.history.deadlineAt) {
+        if (deadlineElapsed(docs.history, services.now())) {
           await commitFatal(failure("run_deadline_exceeded", "the run deadline elapsed"));
           return;
         }
