@@ -8,18 +8,30 @@ reads, migrates, repairs, changes permissions of, deletes or reuses v1 state (`$
 `argos.sqlite`, `token`, `serve.pid`, worktrees, schedules, pending tasks). A v1 installation must
 be drained or stopped separately if you want it idle; do not point v2 at v1 state.
 
+**Trusted workflow source (#50, 2026-12-30).** Workflow source is trusted like `hc` workers and can
+exercise the operator's authority; never run untrusted workflows. `node:vm` is used for
+deterministic replay, not as a security boundary. Compilation, schema extraction and replay run in
+separate supervised Node helper processes without OS sandboxing, root or AppArmor changes; minimal
+environment, bounded frames, CPU/wall/heap and sampled tree RSS limits, termination and
+fail-closed monitoring are retained. There is no optional sandbox mode or silent fallback.
+
 ## 1. Supported host and prerequisites
 
-- **macOS or Linux** (Windows refused). Unsupported hosts fail closed (`unsupported_platform` /
-  `isolation_unavailable`); there is no unconfined fallback.
+- **macOS or Linux** (Windows refused). Workflow source is trusted like `hc` workers and can
+  exercise your authority; never run untrusted workflows. `node:vm` is for deterministic replay,
+  not a security boundary. Unsupported hosts, missing pinned assets or unavailable accounting fail
+  closed (`unsupported_platform`/`isolation_unavailable`/`resource_monitor_unavailable`); there is
+  no OS sandbox, optional sandbox mode or silent fallback.
 - **Node.js `>=22.19.0`** (the installed `@earendil-works/pi-durable@1.7.0` floor). Check
   `node -v`; CI verifies both `22.19.0` and the current Node CI line, and the candidate was verified
   on Node `26.12.1` as recorded in [`v2-release-evidence.md`](v2-release-evidence.md).
-- **Isolation primitives and native addon build inputs:** macOS needs usable `sandbox-exec`/Seatbelt;
-  Linux needs `unshare` user/mount/PID/network namespaces, a minimal chroot capability and seccomp
-  process-creation filtering. The shipped native monitor/lock addon (`assets/v2/native.c`) is
-  compiled at runtime in a temp directory and unlinked after load, so a C compiler and Node-API
-  headers must be available to the daemon user. Missing tools/headers/accounting fail closed.
+- **Supervision and native addon build inputs:** compilation, schema extraction and replay run in
+  separate supervised Node helper processes on macOS and Linux without root, AppArmor or other
+  system changes. The shipped native monitor/lock addon (`assets/v2/native.c`) is compiled at
+  runtime in a private temp directory and unlinked after load, so a C compiler and Node-API headers
+  must be available to the daemon user. Evaluation/schema launches also need a Node executable,
+  `/bin/sh` and `/usr/bin/env` (or `/bin/env`) for the CPU-limit launcher and sanitized environment;
+  compile needs the pinned compiler assets. Missing tools/assets/headers/accounting fail closed.
 - **herdr-core (`hc`) 0.1.23 only** for real worker calls (`hc --version` prints `hc 0.1.23`).
   Install/select one template (a deterministic local fixture is enough for smoke checks) and make
   sure the daemon's environment reaches the intended isolated core/socket. `hc` workers run with
@@ -284,14 +296,17 @@ usage/validation, `3` daemon/auth, `4` wait timeout. `status` exits 0 for a read
 
 ## 9. Unsupported hosts and honest limits
 
-- Non-macOS/Linux hosts, hosts without required confinement primitives, missing native compiler/
-  headers, or unavailable/incomplete RSS accounting fail closed before untrusted compilation/
-  execution; there is no unconfined fallback.
+- Non-macOS/Linux hosts, missing pinned helper/compiler assets, launcher tools, native compiler/
+  headers or unavailable/incomplete RSS accounting fail closed before compilation/execution; there
+  is no optional sandbox mode or silent fallback. Workflow source is trusted like `hc` workers and
+  can exercise operator authority; `node:vm` is deterministic replay, not a security boundary.
+  Never run untrusted workflows; supervised helper limits are resource/robustness controls, not
+  host isolation.
 - The sampled 256 MiB aggregate workload-tree RSS monitor (20 ms interval, operator decision B) is
   not a hard cap; transient peaks can overshoot and detection latency is not bounded. A hard-cap
   requirement is refused `hard_tree_rss_cap_unsupported`.
-- `hc` workers have operator authority; `read-only`, candidate `shared-checkout` and
-  `isolated-worktree` are trusted-worker policy intentions, not enforced sandboxes. Only run
-  trusted workflows on acceptable hosts.
+- Workflow source and `hc` workers have operator authority; `read-only`, candidate
+  `shared-checkout` and `isolated-worktree` are trusted-worker policy intentions, not enforced
+  sandboxes. Only run trusted workflows on acceptable hosts.
 - Real `hc` smoke evidence uses `npm run test:v2:hc` with `HC_BIN` provisioned privately (see
   [`v2-hc-smoke.md`](v2-hc-smoke.md)); automatic tests never touch a real hc core or user home.

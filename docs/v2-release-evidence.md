@@ -12,6 +12,17 @@ homes, Node downloads and npm caches were disposable and were removed after evid
 **Scope:** approved hc-only v2 distribution (Paseo/Rex Phases 15–16 deferred). **No release is
 authorized by this record.**
 
+**Historical-scope note (#50, 2026-12-30):** entries below dated 2026-12-24/25 record the former
+OS-confined helper design (macOS Seatbelt/`sandbox-exec`, Linux namespaces/chroot/seccomp, AppArmor
+CI setup, `platform/isolation.ts` and `probes/isolation.ts`). Under #50 that helper model is
+superseded: workflow source is trusted like `hc` workers, `node:vm` is for deterministic replay,
+not a security boundary, and compile/schema/replay run in supervised Node helper processes without
+OS sandboxing, root or AppArmor changes. Earlier results below are preserved as historical
+evidence only; references to confinement mechanisms or removed module/probe paths are not current
+behavior or instructions. Current supervision, trust and compatibility are documented in
+`docs/v2-security.md`, `docs/v2-policy.md`, `docs/argos-v2.md`, and the #50 section at the end of
+this document.
+
 ## Commands exercised in every configuration
 
 Exact gate sequence (run from the repository root, or from the fresh VM-local copy on Orb):
@@ -62,7 +73,7 @@ pack, install, typecheck and run from local tarballs`.
   run (`/home/dt/argos-p19-26-Hod0KD`, `/home/dt/argos-p19-22190-OgDSPX`,
   `/home/dt/argos-p19-22190-dhfb1T`). `/home/dt/argos` was never overwritten; its observed mtime
   stayed `2026-12-24 08:41:57 +0700` before and after. Temporary copies were removed afterwards.
-- **Deviation fixed during verification:** the first Node 22.19.0/22.24.0 runs on macOS failed
+- **Deviation fixed during verification (historical; superseded by #50, see 2026-12-30 section):** the first Node 22.19.0/22.24.0 runs on macOS failed
   helper startup (`helper_exited`, code 1) because official Node 22 binaries read
   `/System/Library/OpenSSL/openssl.cnf` during startup and the Seatbelt default-deny profile did
   not allow that system file. `packages/core/src/v2/platform/isolation.ts` (and the Phase 1 probe
@@ -168,7 +179,7 @@ suite passed on macOS and Linux Orb for every Node tested (1 file / 1 test each;
 - **Fixture scope:** automatic tests use worker-free workflows or deterministic in-process hc
   fakes; no external models, paid calls or network services are used. Real hc evidence uses only the
   isolated local fixture and deterministic template; host hc state/config was not touched.
-- **Inherited security limits (see `docs/v2-security.md`):** sampled 256 MiB workload-tree RSS is a
+- **Inherited security limits (historical; superseded by #50, see 2026-12-30 section):** sampled 256 MiB workload-tree RSS is a
   monitor, not a hard cap; macOS Seatbelt is deprecated and Linux confinement is namespaces +
   chroot + seccomp process-creation filtering rather than a full syscall allow-list; hc workers have
   operator authority and read-only/worktree isolation is trusted-worker intent; there is no
@@ -405,3 +416,31 @@ deterministic port because real `hc` core may serialize terminal creation; legac
 conservative barrier because their historical checkout cannot be proven from the current path;
 both enforcement flags remain false and readers are trusted cooperating intent, not confined. No
 release, rollout, pilot, `/impl` or publication is authorized.
+
+## #50 trusted workflow source evidence (2026-12-30)
+
+**Scope and trust change.** #50 removes the OS confinement requirement only: workflow source is
+trusted like `hc` workers and can exercise the operator's authority; `node:vm` is for deterministic
+replay, not a security boundary. Never run untrusted workflows. Compile, schema extraction and
+replay run in separate supervised Node helper processes without OS sandboxing, Seatbelt/namespace/
+chroot/mount/seccomp mechanisms, root or AppArmor/sysctl changes. Minimal environment (no RPC
+token), private work directory, bounded frames, CPU/wall/heap and sampled workload-tree RSS limits,
+termination and fail-closed monitoring, import checks, `Math.random` rejection and VM restrictions
+including `Date`/`Intl`/`performance` are retained; frozen artifacts, history, versions, budgets,
+resume and worker policy are unchanged. There is no optional sandbox mode or silent fallback.
+
+**Actual Phase 3 evidence (parent run).** Host: macOS 27.0.1 (build 26A434; Darwin 27.0.0 arm64),
+Node v26.12.1, npm 11.20.0, Apple clang 21.0.0; source through commit `5030cc3`. Exact command:
+`npm run build && npx vitest run --config vitest.e2e.config.ts packages/core/test/e2e/v2/{*probe,security,history,validator}.test.ts`
+→ **8 files / 80 tests passed**. The expanded suite was `limits-probe.test.ts`,
+`replay-probe.test.ts`, `startup-probe.test.ts`, `supervised-probe.test.ts`,
+`transaction-probe.test.ts`, `security.test.ts`, `history.test.ts` and `validator.test.ts`. It
+covered supervised evaluation and resource limits, fail-closed monitoring, deterministic replay,
+sentinel privacy/hostile refusals, workflow validation and pre-change frozen artifact/history
+compatibility and resume from a sanitized fixture on the current Node runtime label (not raw
+SQLite).
+
+**Open evidence / limitations.** Stock Ubuntu 24.04 unprivileged validation and run are **not
+verified** in this evidence (no stock Ubuntu run was recorded; only the historical Orb VM evidence
+above exists for older commits). No real `hc` worker test, full test/release sweep, publication or
+release authorization is claimed here. Missing platform evidence remains open, not passed.

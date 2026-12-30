@@ -7,6 +7,23 @@ Approved spec: `docs/argos-v2.md`, SHA-256 `9de6ab8a6db713d044bb5051aed597d649ff
 
 Phase 1 verified: commit `714c34b`, 2026-12-23 (macOS 27.0.1 arm64 and Ubuntu 24.04.5 aarch64 Orb `argos-v2`, Node v26.12.1; 8/8 Phase 1 E2E tests passed on both hosts).
 
+**Historical-scope note (#50, 2026-12-30):** this record preserves the Phase 1–4 evidence for the
+former OS-confined helper design (macOS Seatbelt/`sandbox-exec`, Linux namespaces/chroot/seccomp,
+trial `probes/isolation.ts`, later renamed `probes/supervised.ts`, and removed
+`packages/core/src/v2/platform/isolation.ts`). Under #50 that confinement requirement is
+superseded: workflow source is trusted like `hc` workers and can exercise operator authority,
+`node:vm` is for deterministic replay and is not a security boundary, compile/schema/replay run
+in separate supervised Node helper processes without OS sandboxing, root or AppArmor changes, and
+there is no optional sandbox mode or silent fallback. References below to OS confinement/isolation
+primitives, `probes/isolation.ts`, `platform/isolation.ts`, `ci-linux-isolation.sh`, AppArmor,
+sandbox profiles or unshare are historical records of that trial, not current instructions or
+current paths. Retained behavior (minimal environment, bounded protocol, CPU/wall/heap and sampled
+workload-tree RSS limits, termination/fail-closed monitoring, import/`Math.random`/`Date`/`Intl`/
+`performance` determinism checks, frozen artifacts/history/versions/budgets/resume compatibility,
+worker policy and the native home lock) is documented in `docs/v2-security.md`,
+`docs/v2-policy.md`, `docs/architecture.md`, `docs/argos-v2.md` and the #50 evidence section in
+`docs/v2-release-evidence.md`. Current platform evidence for stock Ubuntu 24.04 remains open.
+
 **Phase 17 scope note (2026-12-24):** the operator approved user scope change making `hc` the only
 v2 backend; Paseo and Rex ports (Phases 15–16) are deferred. Earlier Phase 4 probe/policy records
 below describe the historical three-executor contract (`hc`/`paseo`/`rex`) used for feasibility
