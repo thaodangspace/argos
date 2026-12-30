@@ -2,6 +2,15 @@
 
 2026-12-24 · Phase 4 feasibility contract plus Phase 7 production home/policy/admission and Phase 17 hc-only/retention hardening; 2026-12-25 writable-workers candidate (`shared-checkout`) contract · **proposed apart from the approved defaults and operator decision B: approved execution uses the sampled 256 MiB workload-tree RSS monitor (not a hard cap; transient overshoot possible, no guaranteed polling latency); explicit hard-only requirements are refused**. **Scope change 2026-12-24:** `hc` is the only v2 backend; public operator policy accepts only `hc` and `hc/<template>` targets, while Paseo/Rex ports are deferred. The generic internal adapter registry and an explicit test-only executor seam remain for deterministic test doubles and mixed-access safety coverage only; they cannot be activated through `policy.json`, the CLI or the daemon.
 
+**Trusted workflow source (#50, 2026-12-30).** Workflow source is trusted like `hc` workers and can
+exercise the operator's authority; never run untrusted workflows. `node:vm` is used for
+deterministic replay, not as a security boundary. Compile, schema and replay run in separate
+supervised Node helper processes without OS sandboxing, root or AppArmor changes; minimal
+environment (no RPC token), bounded frames, CPU/wall/heap and sampled tree RSS limits, termination
+and fail-closed monitoring, determinism restrictions and frozen-artifact/history compatibility are
+retained. There is no optional sandbox mode or silent fallback. Policy, limits, admission and
+worker-authorization semantics are unchanged.
+
 This document specifies the operator-owned configuration that authorizes projects, roles and
 executors for Argos v2. Phase 4 proves the validation and reload/revocation semantics with the
 probe implementation in `packages/core/test/e2e/v2/probes/limits.ts` and
@@ -162,7 +171,9 @@ the compiler/evaluator and every descendant (not a hard cap).
   value (for example `shared`) is rejected `write_mode_unsupported` when the policy is loaded (the
   stable policy code covers an unsupported writable mode; a missing `write` field is
   `policy_invalid`). `isolated-worktree` separates checkouts for trusted workers; it is not a
-  security sandbox and never turns an untrusted worker into a safe one.
+  security sandbox and never turns an untrusted worker into a safe one. Workflow source is trusted
+  like the workers it dispatches; policy does not make untrusted workflow source safe and there is
+  no optional sandbox mode.
 - **Per-call opt-in:** the optional own data property `write` on `ctx.agent` options selects the
   call intent; omitted and explicit `read-only` normalize identically to the legacy reader bytes.
   The role, prompt, model or template name cannot grant write access. A workflow that omits the
@@ -262,9 +273,12 @@ const review = await ctx.agent({
   steps (and would be absent for the deferred adapters).
 - `runDeadlineMs` is an absolute run deadline including gates and waits; waits never reset or extend
   it. `attemptMs` bounds each attempt; `compileMs`, `evalCpuMs`, `evalWallMs`, `helperMemoryBytes`
-  bound the isolated helper. `maxWorkersPerHome` is shared by every run on the daemon.
+  bound the supervised helper. `maxWorkersPerHome` is shared by every run on the daemon.
 - **`helperMemoryBytes` is the operator-approved sampled total workload-tree RSS threshold (decision
-  B), not heap and not a hard cap.** The approved contract monitors the helper/evaluator and its
+  B), not heap and not a hard cap.** The monitored helper/evaluator is a separate supervised Node
+  process running trusted workflow source with operator authority (`node:vm` is deterministic
+  replay, not a security boundary); the sampled monitor is a resource limit, not an OS sandbox.
+  The approved contract monitors the helper/evaluator and its
   compiler/evaluator descendants as one tree with the compiled native addon (configured probe
   interval 20 ms) and kills the entire tree when an observation exceeds the 256 MiB threshold.
   Sampling is not a hard OS cap: transient overshoot above the threshold is possible (measured
@@ -287,18 +301,17 @@ const review = await ctx.agent({
   widen or replace the policy monitor, threshold, sampling interval, CPU/wall controls or heap;
   only E2E probe `testOnly` fault-injection hooks exist in the Phase 4 probe and are not production
   policy.
-- **`evalCpuMs` is OS-enforced for each evaluation.** The launcher installs an OS CPU limit before
-  the helper executes; observed semantics differ by OS: on macOS the eval launcher uses `/bin/sh`
-  `ulimit -t 2` and a CPU-bound evaluation terminated at ~2.0 s by `SIGXCPU`; on Linux the Python
-  seccomp wrapper sets `RLIMIT_CPU` to 2 s soft / 3 s hard and the bash `unshare` parent reported
-  shell exit 152 (`128 + SIGXCPU`) at ~2.0 s, while the standalone primitive with soft = hard = 2 s
-  saw `SIGKILL` (9) at ~2.0 s (macOS primitive saw `SIGXCPU`/24 at ~2.0 s). The independent **5 s
-  whole-eval parent watchdog** (`EVAL_PARENT_WATCHDOG_MS`) bounds the entire evaluation from spawn
-  to close even when a test passes a larger override; the helper's 5 s VM timeout is an additional
-  inner control. The Phase 1 helper busy-polls while an async workflow is pending, so a
-  normally-enforced async-stall evaluation hits the 2 s CPU limit first (~4.4 s wall on macOS,
-  ~2.4 s wall on Linux), before the 5 s parent watchdog; the probe no longer relies on a CPU-disabled
-  control to claim a wall result. The honest caveats are recorded in `docs/v2-feasibility.md`.
+- **`evalCpuMs` is OS-enforced for each evaluation.** The supervised eval/schema launcher installs
+  an OS CPU limit before the helper executes with `/bin/sh -c 'ulimit -t N || exit 125; exec "$@"'`
+  and a sanitized `/usr/bin/env -i LANG=C LC_ALL=C TZ=UTC` environment on both macOS and Linux; a
+  CPU-bound evaluation is killed and reported as `evaluation_cpu_limit` (`SIGXCPU` or exit status
+  128+24; a launcher that cannot install the limit exits 125 and fails closed as
+  `resource_limit_unavailable`). The independent **5 s whole-eval parent watchdog**
+  (`EVAL_PARENT_WATCHDOG_MS`) bounds the entire evaluation from spawn to close even when a test
+  passes a larger override; the helper's 5 s VM timeout is an additional inner control. Earlier
+  Phase 4 measurements using macOS `ulimit -t` and the former Linux seccomp/unshare wrapper remain
+  historical in `docs/v2-feasibility.md`; the current supervised launcher uses the same `/bin/sh`
+  `ulimit -t` path on both macOS and Linux.
 - **`compileMs` expiry is empirical.** The helper's 30 s compiler timeout is exercised by a
   deterministic benign synthetic compiler fixture; it returns `compilation_timeout` at ~30 s, the
   test observes the compiler grandchild process exists before cleanup, and the launcher kills the
@@ -368,7 +381,7 @@ Phase 7 implements the operator home, policy and atomic admission contract witho
 RPC route, daemon or workflow handler. Files: `packages/core/src/v2/{home,policy,limits}.ts` and
 `packages/core/src/v2/durable/{host,documents,admission,artifacts,receipts}.ts`; tests:
 `packages/core/test/v2/{policy,admission}.test.ts` (process-free, deterministic artifact provider)
-and `packages/core/test/e2e/v2/admission.test.ts` (real isolated compiler, temp homes).
+and `packages/core/test/e2e/v2/admission.test.ts` (real supervised compiler, temp homes).
 
 ### Private home and identity
 
@@ -490,6 +503,10 @@ and `packages/core/test/e2e/v2/admission.test.ts` (real isolated compiler, temp 
 
 ## Security and privacy notes
 
+- Workflow source is trusted like `hc` workers and can exercise operator authority; `node:vm` is
+  for deterministic replay, not a security boundary. Never run untrusted workflows. Supervised
+  helper limits and policy checks bound resources and grants, not untrusted code isolation; there
+  is no optional sandbox mode or silent fallback.
 - The policy file contains roles, targets, roots and limits; it contains no credentials, prompts or
   run data. It is read `0600` from a `0700` home and its content is never logged by default.
 - Policy loading is independent of the daemon startup cwd; only the operator-owned v2 home supplies
@@ -555,7 +572,7 @@ validation and recovery evidence. Files in scope: `packages/core/src/v2/{policy,
 `packages/core/src/v2/durable/{host,worker,artifacts,budgets,receipts}.ts`,
 `packages/core/src/v2/rpc/{summary,stream}.ts`,
 `packages/core/src/v2/platform/{socket,helper}.ts`,
-`packages/core/src/v2/platform/isolation.ts`, `packages/core/src/v2/durable/root.ts`,
+`packages/core/src/v2/platform/supervised.ts`, `packages/core/src/v2/durable/root.ts`,
 `packages/core/src/v2/daemon/owner.ts`, tests `packages/core/test/v2/privacy.test.ts`,
 `packages/core/test/e2e/v2/{security,recovery}.test.ts`, and docs
 `docs/{argos-v2,v2-policy,v2-security}.md`.
@@ -602,8 +619,8 @@ validation and recovery evidence. Files in scope: `packages/core/src/v2/{policy,
   run deletion or v1 purge path exists; complete run data and receipts survive reopen.
 - Defensive validation covers forged role/target/attempt fields, wrong invocation/run identities,
   revoked grants, malformed IPC frames, stale/expired event cursors and cancellation fencing.
-  `argos.step` remains fenced against cancellation; the isolated replay helper now receives the
-  root task's cancellation signal and kills its confined process group on cancellation, and late
+  `argos.step` remains fenced against cancellation; the supervised replay helper now receives the
+  root task's cancellation signal and kills its supervised process group on cancellation, and late
   evaluator/worker results cannot change a terminal run.
 - The daemon verifies the existing v2 storage identity marker under the exclusive home lock
   before inspecting, replacing or cleaning any home entry; a refused foreign/markerless database

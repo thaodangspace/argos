@@ -1,10 +1,10 @@
 /**
- * Process-free unit tests for the Phase 6 isolation boundary contracts:
+ * Process-free unit tests for the Phase 6 supervised helper contracts:
  *  - strict single-use helper channel request/response framing,
  *  - frozen artifact construction and independent helper digest verification,
  *  - pinned asset resolution (SDK declaration/runtime and native compiler version).
  *
- * Real helper launches and OS confinement denials live in the separate E2E validator suite.
+ * Real helper launches and resource/privacy refusals live in the separate E2E validator suite.
  */
 
 import { readFileSync } from "node:fs";
@@ -36,7 +36,7 @@ import {
   resolvePinnedAssets,
   resolvePinnedCompilerAsset,
 } from "../../src/v2/evaluator/compiler.js";
-import { interpretManagedChildResult } from "../../src/v2/platform/isolation.js";
+import { interpretManagedChildResult } from "../../src/v2/platform/supervised.js";
 import type { ManagedChildResult } from "../../src/v2/platform/helper.js";
 
 const CHANNEL = "0123456789abcdef0123456789abcdef";

@@ -1,7 +1,7 @@
 /**
  * Argos v2 Phase 4 E2E-only policy, budget and resource-limit probe.
  *
- * Imports only Node built-ins, the Phase 1 isolation probe and the production hc client source
+ * Imports only Node built-ins, the Phase 1 supervised probe and the production hc client source
  * (for a read-only identity/status/bounded-line check; never a fake or worker launch). Every limit
  * is a test/probe input. Under operator decision B, approved execution uses the sampled 256 MiB
  * total-RSS workload-tree monitor (not a hard cap: transient overshoot is possible and polling
@@ -31,7 +31,7 @@ import {
   type EvalValue,
   type IsolatedProbeOptions,
   type ProbeResult,
-} from "./isolation.js";
+} from "./supervised.js";
 
 export { HARD_TREE_RSS_CAP_REFUSAL_CODE };
 
@@ -452,11 +452,6 @@ export interface ApprovedExecutionTestHooks {
    * threshold, sampling interval, CPU/wall controls or addon.
    */
   readonly monitorAddonPath?: string;
-  /**
-   * E2E/probe-only zero-launch witness: executable that writes a marker if an execution were ever
-   * launched. Used only by tests to prove a refused/unavailable preflight performs zero launches.
-   */
-  readonly launchSentinelPath?: string;
 }
 
 export interface ApprovedRssMonitor {
@@ -576,9 +571,6 @@ export async function runApprovedLimitsProbe<T = unknown>(
     ...(input.testOnly?.monitorAddonPath === undefined
       ? {}
       : { nativeAddonPath: input.testOnly.monitorAddonPath }),
-    ...(input.testOnly?.launchSentinelPath === undefined
-      ? {}
-      : { primitiveOverride: input.testOnly.launchSentinelPath }),
     ...(options.syntheticCompiler === undefined ? {} : { syntheticCompiler: options.syntheticCompiler }),
   };
   const probe = await runIsolatedProbe<T>(mode, request, launchOptions);
@@ -1011,7 +1003,7 @@ export function checkSchemaBudget(
   return budgetOk({ depth: stats.depth, nodes: stats.nodes, bytes });
 }
 
-// ------------------------------------------------------------------ runtime used inside the isolated helper
+// ------------------------------------------------------------------ runtime used inside the supervised helper
 
 export const LIMITS_SDK_RUNTIME_SOURCE = `(function createLimitsSdk(scripted) {
   "use strict";

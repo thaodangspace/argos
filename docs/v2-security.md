@@ -8,6 +8,15 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
 [`docs/argos-v2.md`](argos-v2.md), [`docs/v2-policy.md`](v2-policy.md),
 [`docs/v2-cli.md`](v2-cli.md) and [`docs/v2-hc-smoke.md`](v2-hc-smoke.md).
 
+**Trusted workflow source (#50, 2026-12-30).** Workflow source is trusted like `hc` workers and
+can exercise the operator's authority; never run untrusted workflows. `node:vm` is used for
+deterministic replay, not as a security boundary. The earlier OS-confined helper design is
+superseded: compile, schema extraction and replay run in separate supervised Node helper
+processes without OS sandboxing, root or AppArmor changes. Minimal environment (no RPC token),
+private work directory, bounded frames, CPU/wall/heap and sampled tree RSS limits, termination and
+fail-closed monitoring, determinism restrictions and frozen-artifact/history compatibility are
+retained. There is no optional sandbox mode or silent fallback.
+
 ## 1. Authority and trust boundary
 
 - **One writer, one private home.** Only the v2 daemon opens `$ARGOS_V2_HOME/argos.sqlite` (default
@@ -29,6 +38,11 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   internalTestPolicyExecutors` and explicit helper options are an internal seam for deterministic
   in-process test doubles (including mixed-access safety tests); the CLI, daemon and operator
   policy never set it.
+- **Trusted workflow source.** Workflow source is trusted like `hc` workers and can exercise the
+  operator's authority; never run untrusted workflows. `node:vm` is for deterministic replay, not a
+  security boundary. Supervised helper separation is an out-of-process resource and robustness
+  boundary with a minimal environment (no RPC token) and fail-closed limits, not an OS sandbox;
+  there is no optional sandbox mode or silent fallback.
 - **Trusted workers only; write mode is intent, not a sandbox.** Only `trust: "trusted"` is
   accepted; `untrusted`/`isolated` are refused `worker_isolation_unsupported`. The candidate policy
   accepts `write` `read-only`, `shared-checkout` or `isolated-worktree` (any other value is
@@ -131,19 +145,33 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   writer activation barrier until drained/reconciled and their identity is never inferred from the
   current project path.
 
-## 3. Isolation, defensive validation and bounds
+## 3. Supervision, defensive validation and bounds
 
-- **Untrusted source is never parsed/executed in the CLI or daemon.** Compilation and schema
-  extraction run in a fresh OS-confined helper (macOS Seatbelt default-deny profile with computed
-  Node/library closure; Linux user/mount/PID/network namespaces + minimal chroot + seccomp
-  process-creation filter for evaluation, no unconfined fallback). Unsupported hosts fail closed
-  (`unsupported_platform`/`isolation_unavailable`). No project module, tsconfig, plugin or
-  arbitrary import resolves; only the pinned SDK and pinned compiler assets are available.
-- **Evaluation is deterministic and bounded.** Hardened `node:vm` context exposes no filesystem,
-  network, environment, subprocess, real clock, randomness, timers or code generation; only the
-  pinned SDK runtime is available. Source policy rejects forbidden imports, ambient APIs, direct
-  async APIs/native races, unsupported closures, shared mutation, floating promises and schema
-  hook features at compile/admission rather than only at execution.
+- **Workflow source is trusted and is never parsed/executed in the CLI or daemon.** Workflow
+  source is trusted like `hc` workers and can exercise the operator's authority; never run
+  untrusted workflows. `node:vm` is for deterministic replay, not a security boundary. Compilation,
+  schema extraction and replay run in a fresh supervised Node helper process launched directly from
+  the daemon host (macOS/Linux; no OS sandbox, namespace/chroot/mount/seccomp mechanisms, root or
+  sysctl/AppArmor changes). Each launch has a fixed minimal environment (`LANG=C`, `LC_ALL=C`,
+  `TZ=UTC`; no RPC token or inherited secrets), a private per-run tool/work directory removed on
+  every path, a bounded single-use frame channel, V8 heap and OS CPU limits (`evalCpuMs` for
+  evaluation via `/bin/sh` `ulimit -t`, fail-closed if not installed), compile/wall watchdogs and a
+  sampled 256 MiB aggregate workload-tree RSS monitor behind a pre-execution barrier (the helper
+  cannot read its request until a valid monitor sample exists). Unsupported hosts or missing
+  pinned helper/compiler assets, launcher tools, native compiler/Node-API headers or unavailable
+  accounting fail closed (`unsupported_platform`/`isolation_unavailable`/
+  `resource_monitor_unavailable`); there is no optional sandbox mode or silent fallback. No project
+  module, tsconfig, plugin or arbitrary import resolves; only the pinned SDK and pinned compiler
+  assets are available. The shipped `assets/v2/native.c` addon for the home lock and RSS monitor is
+  compiled at runtime in an unprivileged private temp directory and unlinked after load.
+- **Evaluation is deterministic and bounded.** The deterministic `node:vm` context exposes no
+  filesystem, network, environment, subprocess, real clock, randomness, timers or code generation;
+  only the pinned SDK runtime is available. Import checks, `Math.random` rejection and VM
+  restrictions including `Date`, `Intl` and `performance` are preserved. Source policy rejects
+  forbidden imports, ambient APIs, direct async APIs/native races, unsupported closures, shared
+  mutation, floating promises and schema hook features at compile/admission rather than only at
+  execution. Frozen artifacts, history, versions, budgets, resume and worker policy remain
+  compatible.
 - **Daemon-side validation.** The daemon re-validates every command/outcome envelope, operation
   identity/key/branch/ordinal/argument digest/schema digest, branch history, run/invocation IDs,
   cancellation fence, frozen grants/current policy intersection, worker identity/target and
@@ -152,8 +180,8 @@ resource limits, recovery guarantees and remaining risks for Argos v2. It comple
   cancellation, nondeterminism or resource failures.
 - **Cancellation and late results.** Cancellation commits a durable fence shared with launch
   initiation; no launch can begin after it, and already-crossed launches are reconciled as
-  in-flight/unresolved. The isolated replay helper receives the root task cancellation signal and
-  kills its confined process group on cancellation; late evaluator or worker results are rejected
+  in-flight/unresolved. The supervised replay helper receives the root task cancellation signal and
+  kills its supervised process group on cancellation; late evaluator or worker results are rejected
   and cannot change a terminal status.
 - **Limits at exact boundaries (reject, never truncate).** Policy validation enforces finite
   positive integers at/below the ceiling (`limit_exceeds_ceiling` above; `limit_broadening` for
@@ -268,7 +296,7 @@ and an independent append-only launch ledger (no real `hc` core, model, network 
   resume `policy_denied`, records no launch, and after restoring the policy the same history
   completes. Suspension can never bypass a mismatch or a revoked grant.
 - **Privacy, hostile workloads and sentinels** (`packages/core/test/e2e/v2/security.test.ts`):
-  real CLI/daemon + isolated compiler/replay with deterministic `hc` fake; synthetic sentinels
+  real CLI/daemon + supervised compiler/replay with deterministic `hc` fake; synthetic sentinels
   in source/input/prompt/result/transport env; verifies default output, wait/status/watch/ls,
   error paths, daemon metadata/token/policy/marker/ledger absence, private SQLite presence,
   0700/0600 modes, no leftover helper temp dirs, spawn env allowlist strips secrets and argv has
@@ -282,6 +310,10 @@ and an independent append-only launch ledger (no real `hc` core, model, network 
   files; foreign database refusal preserves matching files, metadata and sockets with a fresh
   identity check under lock. A transient native-monitor directory removal failure retains the
   path for exit retry.
+- **Pre-change admission compatibility** (`packages/core/test/e2e/v2/history.test.ts`): a sanitized
+  frozen pre-change artifact/history fixture (not raw SQLite) is validated and re-admitted on the
+  current Node runtime label; across reopen it replays the frozen artifact without recompilation or
+  relaunching the settled operation and completes after the pending gate decision.
 - **Process-free privacy/bounds/retention/defensive matrix**
   (`packages/core/test/v2/privacy.test.ts`): hc-only public policy and target validation with
   explicit internal test seam; sentinel privacy/public projections/error paths/private storage
@@ -302,12 +334,14 @@ packages/core/test/e2e/v2/recovery.test.ts`; plus existing v2 suites (`policy`, 
 - **Sampled RSS monitor is not a hard cap.** Peaks can overshoot 256 MiB between samples (~300–435
   MiB measured on tested hosts) and detection latency is not bounded; unavailable/incomplete
   accounting fails closed. No microVM/added privilege is used.
-- **OS confinement and native-escape risk.** macOS `sandbox-exec`/Seatbelt is deprecated; Linux
-  confinement is namespaces + chroot + seccomp process-creation filter, not a full syscall
-  allow-list, and its x86_64 path is unproven. The helper copies a pinned compiled native monitor
-  asset and builds it with the host C compiler at runtime (unprivileged temp path, unlinked after
-  load); missing assets/primitives/accounting fail closed. A native escape inside the confined
-  helper would still face file/network/subprocess denial but not clock/entropy syscall denial.
+- **Trusted workflow source has operator authority; there is no OS sandbox.** Workflow source is
+  trusted like `hc` workers; never run untrusted workflows. `node:vm` is used for deterministic
+  replay, not as a security boundary. Supervised helper separation, minimal environment (no RPC
+  token), bounded frames, CPU/wall/heap and sampled RSS limits, termination and fail-closed
+  monitoring are resource/robustness controls, not host confinement; there is no optional sandbox
+  mode or silent fallback. The shipped `assets/v2/native.c` addon is built at runtime with the host
+  C compiler and Node-API headers in an unprivileged temp path and unlinked after load; missing
+  assets, compiler/headers or accounting fail closed.
 - **`hc` workers have operator authority.** `read-only` and candidate `shared-checkout` are
   trusted-worker intent; `hc` has no enforced read-only sandbox and no worktree isolation
   (`enforcesReadOnly: false`, `enforcesWorktreeIsolation: false`; `isolated-worktree` refused).
@@ -334,4 +368,5 @@ packages/core/test/e2e/v2/recovery.test.ts`; plus existing v2 suites (`policy`, 
   slow watch peer is detached rather than blocking commits.
 - **Dependency floor and platform support.** macOS and Linux only (Windows refused); Node
   `>=22.19.0`; the native monitor addon builds at runtime from shipped `native.c` plus Node-API
-  headers. Hosts without a compiler/headers/required isolation tools fail closed.
+  headers. Hosts without a C compiler/headers, pinned helper/compiler assets, launcher tools or
+  required accounting fail closed.

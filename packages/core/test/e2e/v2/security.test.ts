@@ -1,5 +1,5 @@
 /**
- * Phase 17 E2E security evidence: sentinel privacy through the real isolated compiler/replay
+ * Phase 17 E2E security evidence: sentinel privacy through the real supervised compiler/replay
  * helper and the authenticated v2 CLI/daemon, hostile source/evaluation refusals with a healthy
  * control, helper cancellation, bounded frames and private filesystem permissions. Every home,
  * socket, child and temp root is fresh and private under /tmp and cleaned in afterEach; no real
@@ -40,8 +40,8 @@ import { daemonCallOnce } from "../../../src/v2/rpc/client.js";
 import {
   cleanupNativeMonitorCache,
   loadV2NativeAddon,
-  runIsolatedHelper,
-} from "../../../src/v2/platform/isolation.js";
+} from "../../../src/v2/platform/native.js";
+import { runIsolatedHelper } from "../../../src/v2/platform/supervised.js";
 import { V2_LIMITS } from "../../../src/v2/contracts.js";
 import { V2_PROPOSED_LIMITS } from "../../../src/v2/limits.js";
 
@@ -414,7 +414,7 @@ function assertNoSentinels(text: string, label: string, allowResult = false): vo
   }
 }
 
-describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () => {
+describe("Argos v2 Phase 17 E2E sentinel privacy and hostile refusals", () => {
   it(
     "keeps sentinels private in CLI output, events, errors, temporary helper files and private SQLite only",
     async () => {
@@ -592,6 +592,7 @@ describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () =>
           ],
           [validBody("return { token: process.env.ARGOS_PASEO_PASSWORD };"), ["direct_async_api"]],
           [validBody("return { now: Date.now() };"), ["direct_async_api"]],
+          [validBody("return { value: Math.random() };"), ["direct_async_api"]],
           [
             `import { workflow, z } from '@thaodangspace/argos-sdk';\nlet n = 0; while (true) { n += 1; }\nexport default workflow({ input: z.object({}), async run() { return { n }; } });\n`,
             ["evaluation_timeout", "evaluation_cpu_limit"],
@@ -634,7 +635,7 @@ describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () =>
         );
         expect(malformed.ok).toBe(false);
 
-        // Cancellation aborts a live isolated replay helper looping before its first effect.
+        // Cancellation aborts a live supervised replay helper looping before its first effect.
         const loopingSource = validBody("while (true) { void goal; }");
         const artifact = await validateWorkflowSource(loopingSource);
         const evaluator = createIsolatedWorkflowEvaluator();
@@ -653,9 +654,7 @@ describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () =>
         let helperPids: number[] = [];
         const liveDeadline = Date.now() + 5_000;
         for (;;) {
-          const roots = readdirSync(temp).filter(
-            (entry) => entry.startsWith("argos-v2-mac-") || entry.startsWith("argos-v2-linux-"),
-          );
+          const roots = readdirSync(temp).filter((entry) => entry.startsWith("argos-v2-helper-"));
           for (const entry of roots) {
             const candidate = join(temp, entry);
             const pids = psPidsContaining(candidate).filter((pid) => pidAlive(pid));
@@ -668,7 +667,7 @@ describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () =>
           if (helperRoot !== undefined || Date.now() > liveDeadline) break;
           await sleep(10);
         }
-        expect(helperRoot, "expected a live isolated helper process before cancellation").toBeDefined();
+        expect(helperRoot, "expected a live helper process before cancellation").toBeDefined();
         controller.abort();
         const cancelled = await evaluation;
         expect(cancelled.ok).toBe(false);
@@ -856,8 +855,8 @@ describe("Argos v2 Phase 17 E2E sentinel privacy and hostile containment", () =>
           let daemonHelperPids: number[] = [];
           const daemonLiveDeadline = Date.now() + 10_000;
           for (;;) {
-            const roots = readdirSync(fixture.tmp).filter(
-              (entry) => entry.startsWith("argos-v2-mac-") || entry.startsWith("argos-v2-linux-"),
+            const roots = readdirSync(fixture.tmp).filter((entry) =>
+              entry.startsWith("argos-v2-helper-"),
             );
             for (const entry of roots) {
               const candidate = join(fixture.tmp, entry);

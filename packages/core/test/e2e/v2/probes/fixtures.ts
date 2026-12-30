@@ -1,9 +1,9 @@
 /**
- * Phase 1 feasibility fixtures for the Argos v2 isolation probe.
+ * Phase 1 feasibility fixtures for the Argos v2 supervised probe.
  *
  * Everything here is synthetic: the §2 review workflow, a tiny serializable test SDK
  * declaration/runtime, scripted replies, and hostile/resource fixtures. No real credentials,
- * repository state, or v1 files are named or read. The fixture sources are passed to the isolated
+ * repository state, or v1 files are named or read. The fixture sources are passed to the supervised
  * compile/evaluate helpers over bounded stdin frames; they are never resolved from the project.
  */
 

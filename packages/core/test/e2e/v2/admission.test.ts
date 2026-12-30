@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ArgosV2Error } from "../../../src/v2/errors.js";
-import { cleanupNativeMonitorCache } from "../../../src/v2/platform/isolation.js";
+import { cleanupNativeMonitorCache } from "../../../src/v2/platform/native.js";
 import { createArtifactEnvelope } from "../../../src/v2/evaluator/artifact.js";
 import { encodeUtf8, sha256HexBytes } from "../../../src/v2/json.js";
 import { V2_PROPOSED_LIMITS } from "../../../src/v2/limits.js";

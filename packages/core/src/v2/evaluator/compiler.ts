@@ -2,8 +2,8 @@
  * Isolated workflow compiler front for Argos v2.
  *
  * Resolves only the pinned SDK asset and the pinned native TypeScript compiler asset, then invokes
- * the OS-confined helper through the strict private channel. Offline validation and later daemon
- * admission share this same compiler path; the host process never parses or executes untrusted
+ * the supervised helper through the strict private channel. Offline validation and later daemon
+ * admission share this same compiler path; the host process never parses or executes workflow
  * source itself.
  */
 
@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { V2_CONTRACT_VERSION, V2_PROTOCOL_MAJOR } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
-import { runIsolatedHelper, type CompilerConfinementAsset } from "../platform/isolation.js";
+import { runIsolatedHelper, type CompilerConfinementAsset } from "../platform/supervised.js";
 import {
   decodeHelperResponseFrame,
   decodeHelperResponseOrThrow,
@@ -194,7 +194,7 @@ function throwHelperFailure(error: HelperErrorPayload): never {
   });
 }
 
-/** Compile untrusted source inside the OS-confined helper; returns the emitted digest metadata. */
+/** Compile workflow source inside the supervised helper; returns the emitted digest metadata. */
 export async function compileWorkflowIsolated(
   assets: PinnedAssets,
   source: string,

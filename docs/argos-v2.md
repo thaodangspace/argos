@@ -26,6 +26,16 @@ failed native-directory removal retains the path for exit retry); stale staging 
 scavenged by name pattern and remain for the explicit offline deletion of a stopped, verified v2
 home documented in `docs/v2-security.md`.
 
+**Trusted workflow source (#50, 2026-12-30).** Workflow source is trusted like `hc` workers and
+can exercise the operator's authority; never run untrusted workflows. `node:vm` is used for
+deterministic replay, not as a security boundary. Compilation, schema extraction and replay run
+in separate supervised Node helper processes without OS sandboxing, root or AppArmor changes;
+minimal environment (no RPC token), private work directory, bounded frames, CPU/wall/heap and
+sampled workload-tree RSS limits, termination and fail-closed monitoring are retained, as are
+import checks, `Math.random` rejection and `Date`/`Intl`/`performance` VM restrictions. There is
+no optional sandbox mode or silent fallback. Frozen artifacts, history, versions, budgets,
+resume and worker policy are unchanged.
+
 ## 1. Product contract
 
 An agent writes a TypeScript program, submits it with one CLI call and can then exit. Argos owns the run. The program can discover work, dispatch workers in parallel, inspect typed results and decide what to do next. A different agent or a human can inspect the same run later. No browser, manual server startup or continuously connected orchestrator is required.
@@ -38,7 +48,7 @@ An agent writes a TypeScript program, submits it with one CLI call and can then 
 
 ## 2. First user journey
 
-An agent writes `review.ts` in a trusted project. This example is read-only by intent; actual worker access depends on the operator's executor isolation (§6). A writer opts in explicitly with `write: 'shared-checkout'` (see `docs/v2-policy.md`); the role name or prompt cannot grant write access.
+An agent writes `review.ts` in a trusted project. This example is read-only by intent; actual worker access is coordinated trusted intent under the operator's worker policy (§6), not confinement. A writer opts in explicitly with `write: 'shared-checkout'` (see `docs/v2-policy.md`); the role name or prompt cannot grant write access.
 
 ```ts
 import { workflow, z } from '@thaodangspace/argos-sdk';
@@ -82,7 +92,7 @@ argos watch <runId> --jsonl
 ```text
 Author / human → CLI → authenticated local RPC → auto-daemon (one per v2 home)
                                                 ├─ pi-durable + SQLite
-                                                ├─ isolated workflow evaluator ↔ SDK commands
+                                                ├─ supervised workflow evaluator ↔ SDK commands
                                                 └─ durable worker tasks → executor adapters
 ```
 
@@ -106,7 +116,7 @@ Author / human → CLI → authenticated local RPC → auto-daemon (one per v2 h
 
 One TypeScript module with only the pinned SDK import. Pure functions, local variables, conditionals, bounded computation and `try/catch` are allowed. `ctx.agent`, `ctx.parallel`, `ctx.gate` and `ctx.sleep` are the initial primitives. No free-floating promises, arbitrary async APIs or native promise races. Reject unsupported constructs during validation where possible and fail closed at runtime. Only finite JSON values cross boundaries. Validate inputs before admission and agent outputs before the program sees them. Restrict schemas to the SDK's serializable subset. Return value becomes the terminal result.
 
-The evaluator has no direct filesystem, network, environment, subprocess, real clock or entropy access. If time or randomness becomes necessary, add journaled SDK calls. Pin evaluation semantics including locale and timezone. A compiler, lint rule or Node `vm` alone is not a sandbox.
+Workflow source is trusted like `hc` workers; never run untrusted workflows. `node:vm` is used for deterministic replay, not as a security boundary. Inside the deterministic context the evaluator has no direct filesystem, network, environment, subprocess, real clock or entropy access, and import checks, `Math.random` rejection and `Date`/`Intl`/`performance` restrictions are preserved. If time or randomness becomes necessary, add journaled SDK calls. Pin evaluation semantics including locale and timezone. A compiler, lint rule or Node `vm` alone is not a sandbox.
 
 ### Durable execution
 
@@ -126,7 +136,7 @@ Use pi-durable for task ownership, atomic commits, child waits, checkpoints and 
 
 ## 6. Trust and resource limits
 
-The workflow source is untrusted. Evaluate and validate it out of process under an enforceable isolation boundary, with CPU, wall-time, memory and message-size limits. Fail closed on unsupported hosts. The daemon validates every command independently. The evaluator never receives the RPC token or direct database access.
+Workflow source is trusted like `hc` workers and can exercise the operator's authority; never run untrusted workflows. `node:vm` is used for deterministic replay, not as a security boundary. Evaluate and validate source out of process in separate supervised Node helper processes (macOS and Linux; no OS sandbox, namespaces, chroot, mounts, seccomp, root or sysctl/AppArmor changes) with a fixed minimal environment (no RPC token), private per-run work/tool directory, bounded message frames, evaluation CPU/wall-time/heap limits, a sampled 256 MiB aggregate workload-tree RSS monitor, termination and fail-closed monitoring; there is no optional sandbox mode or silent fallback. A C compiler and Node-API headers are needed at runtime for the shipped native lock/RSS-monitor addon (`assets/v2/native.c`). Import checks, `Math.random` rejection and VM restrictions including `Date`, `Intl` and `performance` are preserved. Unsupported hosts or missing pinned assets/accounting fail closed (`unsupported_platform`/`isolation_unavailable`/`resource_monitor_unavailable`). Frozen artifacts, history, versions, budgets, resume and worker policy are compatible and unchanged. The daemon validates every command independently. The evaluator never receives the RPC token or direct database access.
 
 The operator configures allowed project roots, roles, `hc` executor targets, write access, mandatory approvals, maximum operations, parallel workers, attempts, run deadline and stored bytes. Require finite limits. Count reservations atomically before dispatch across all branches. Program options may narrow limits only. Current operator revocations override frozen grants. Deny missing grants. Dollar caps are not enforceable when adapters do not report usage; reject a required unsupported cap rather than estimate it.
 
@@ -142,7 +152,7 @@ All commands support `--json`, except streaming output uses `--jsonl`. Diagnosti
 
 ## 8. Delivery order
 
-1. **Feasibility:** prove isolated evaluation, deterministic branch replay, pi-durable atomicity and concurrent daemon startup. Record decisions and unsupported platforms before choosing dependencies.
+1. **Feasibility:** prove supervised evaluation, deterministic branch replay, pi-durable atomicity and concurrent daemon startup. Record decisions and unsupported platforms before choosing dependencies.
 2. **Vertical slice:** submit a file or stdin, run two sequential calls through one adapter, inspect and recover after process death, with limits and cancellation enforced.
 3. **Dynamic execution:** typed results, bounded fan-out, failure handling, timers, gates and streaming CLI. Validate the §2 journey end to end.
 4. **Cutover:** Paseo and Rex ports are deferred under the 2026-12-24 hc-only decision; no second adapter is required for this release. Remove v1 YAML, browser assets, UI build and packaging assumptions from the v2 distribution. Publish a clean-start guide; leave v1 data untouched.
@@ -161,4 +171,4 @@ All commands support `--json`, except streaming output uses `--jsonl`. Diagnosti
 | Clean installation beside v1 | No browser dependency or manual server startup; v1 files and schedules unchanged |
 | Writable workers on one checkout (W01–W12) | Legacy replay unchanged; denied writers launch zero times; one active writer/zero overlapping readers through aliases; queued writer precedes late reader; distinct checkouts overlap; crash/cancel/invalid-output holds prevent duplicate edits until verified cleanup and explicit acknowledgement; real `hc` fixture writes once and reader sees marker after cleanup with originals intact |
 
-**Blocking decisions before implementation:** select and test the sandbox/TypeScript toolchain, map replay to the pinned pi-durable APIs, choose portable locking and detached startup mechanisms, specify operator configuration and numerical limits, and establish a credible approval boundary. If transparent async replay cannot be made deterministic, narrow the SDK or use explicit resumable functions; do not silently downgrade recovery guarantees.
+**Blocking decisions before implementation:** select and test the supervised helper/TypeScript toolchain, map replay to the pinned pi-durable APIs, choose portable locking and detached startup mechanisms, specify operator configuration and numerical limits, and establish a credible approval boundary. If transparent async replay cannot be made deterministic, narrow the SDK or use explicit resumable functions; do not silently downgrade recovery guarantees.

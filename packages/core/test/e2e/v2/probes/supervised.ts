@@ -1,23 +1,13 @@
 /**
- * Argos v2 Phase 1 E2E-only isolation runner (macOS + Linux).
+ * Argos v2 E2E-only supervised helper runner (macOS + Linux).
  *
- * Security model of this probe (not production code):
- *  - macOS: `/usr/bin/sandbox-exec` (Seatbelt) profile with `(deny default)`, an allow-list for the
- *    Node binary, the pinned compiler assets, the per-run work directory and `/dev/null`, explicit
- *    read denies for user/temp/var/etc trees, no network allow, no child-process grant for
- *    evaluation/capability, and a child-process grant only for the isolated compile mode.
- *  - Linux: user + mount + PID + network namespaces, a minimal tmpfs root containing only the Node
- *    binary (hidden after startup by a ready/go handshake), the Node shared libraries, `/dev`
- *    device bindings, a read-only copy of the helper, an optional read-only pinned compiler bind,
- *    and a noexec, size-bounded `/work` tmpfs. Host paths do not exist inside the chroot and
- *    host network/processes are unreachable.
- *  - Both: private stdin/stdout/stderr pipes, a bounded length-prefixed JSON frame, a minimal
- *    environment (`LANG=C`, `LC_ALL=C`, `TZ=UTC`), a fresh working directory, an OS process group
- *    killed on timeout, and a helper that refuses to execute when the selected primitive is absent.
+ * This is trusted test probe code, not production code. It launches the probe helper as a separate
+ * Node helper process with a fixed minimal environment, a fresh private work directory, a bounded
+ * single-use request/response frame, a pre-execution activation barrier and the sampled
+ * workload-tree RSS/CPU monitor. Source is trusted like production supervised helpers; no OS
+ * sandbox, namespace, chroot, seccomp or root privilege is used.
  *
- * `runBaselineProbe` deliberately runs the same helper without OS confinement; the E2E test uses it
- * only once to show what the OS mechanisms prevent. Nothing here opens v1 state or uses real
- * credentials.
+ * Nothing here opens v1 state or uses real credentials.
  */
 
 import { randomUUID } from "node:crypto";
@@ -26,7 +16,6 @@ import {
   accessSync,
   chmodSync,
   constants,
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -74,11 +63,10 @@ export interface HardTreeRssCapability {
 
 /**
  * Conservative preflight for the operator-approved hard 256 MiB total-RSS ceiling across the whole
- * workload tree (helper + compiler/evaluator descendants). Only a proven unprivileged kernel hard
- * aggregate mechanism may return `supported: true`. Local round 3 observations found none on
- * macOS or Ubuntu Orb: macOS has no cgroup memory controller, Seatbelt has no memory limit and
- * per-process rlimits are not aggregate; Linux cgroup v2 memory limits require root or a delegated
- * writable hierarchy (unprivileged cgroup2 mount returns EPERM and memory.max is root-owned).
+ * workload tree (helper plus compiler/evaluator descendants). Only a proven unprivileged kernel hard
+ * aggregate mechanism may return `supported: true`. macOS has no cgroup memory controller and Linux
+ * cgroup v2 memory limits require root or a delegated writable hierarchy (unprivileged cgroup2
+ * mount returns EPERM and memory.max is root-owned); per-process rlimits are not aggregate.
  * Per-process limits, heap ceilings, cgroup charge and VM size are not substitutes. Sampling is
  * diagnostic only and is never an approved fallback.
  */
@@ -91,7 +79,7 @@ export function probeHardTreeRssCapability(platform: NodeJS.Platform = process.p
       code: HARD_TREE_RSS_CAP_REFUSAL_CODE,
       reason:
         "macOS provides no unprivileged kernel hard aggregate-RSS limit for a workload tree " +
-        "(no cgroup memory controller, Seatbelt has no memory limit, and per-process rlimits are not aggregate)",
+        "(no cgroup memory controller; per-process rlimits are not aggregate)",
     };
   }
   if (platform === "linux") {
@@ -114,13 +102,10 @@ export function probeHardTreeRssCapability(platform: NodeJS.Platform = process.p
   };
 }
 
-/** The only variables the helper receives; the launcher strips everything else with `env -i`. */
+/** The only variables the helper receives; the launcher strips everything else. */
 export const PROBE_MINIMUM_ENV = Object.freeze({ LANG: "C", LC_ALL: "C", TZ: "UTC" }) satisfies Readonly<Record<string, string>>;
 
-export const SUPPORTED_ISOLATION_PLATFORMS = ["darwin", "linux"] as const;
-
-export type ProbeMode = "compile" | "eval" | "capability" | "hang";
-export type CapabilityMode = "compile" | "eval" | "capability";
+export type ProbeMode = "compile" | "eval" | "env";
 
 export interface ProbeError {
   readonly code: string;
@@ -162,34 +147,14 @@ export interface EvalValue {
   readonly calls: RuntimeCalls | null;
 }
 
-export interface CapabilityAttempt {
-  readonly ok: boolean;
-  readonly value?: string;
-  readonly error?: string;
-}
-
-export interface CapabilitySubprocessAttempt extends CapabilityAttempt {
-  readonly command: string;
-  readonly targetExists: boolean;
-  readonly targetExecutable: boolean;
-}
-
-export interface CapabilityValue {
+export interface EnvProbeValue {
   readonly platform: string;
   readonly node: string;
   readonly uid: number | null;
-  /** Helper's observed process.env keys after OS startup, sorted (never supplied/launcher keys as such). */
   readonly observedEnvKeys: readonly string[];
   readonly observedEnvValues: Readonly<Record<string, string | null>>;
   readonly observedEnvTokenPresent: boolean;
-  readonly readHostFile: CapabilityAttempt;
-  readonly readOutsideFile: CapabilityAttempt;
-  readonly writeHostFile: CapabilityAttempt;
-  readonly inheritedFdAttempts: readonly CapabilityAttempt[];
-  readonly procEnviron: CapabilityAttempt;
-  readonly tcp: CapabilityAttempt;
-  readonly unix: CapabilityAttempt;
-  readonly subprocesses: readonly CapabilitySubprocessAttempt[];
+  readonly inheritedFdAttempts: readonly { readonly ok: boolean; readonly error?: string }[];
 }
 
 export interface FrameSizes {
@@ -237,19 +202,12 @@ export interface ProbeResult<T = unknown> {
 }
 
 export interface IsolatedProbeOptions {
-  /** Test-only override for the OS isolation primitive path (used to exercise fail-closed). */
-  readonly primitiveOverride?: string;
   /** Test-only platform override (used to exercise the unsupported-host refusal). */
   readonly platformOverride?: NodeJS.Platform;
   /** Parent wall watchdog; defaults are 45 s compile, 15 s other modes. */
   readonly timeoutMs?: number;
   /** V8 old-space ceiling in MiB. */
   readonly heapLimitMb?: number;
-  /**
-   * Test-only: extra variables passed to the confinement launcher process itself (not to the
-   * helper). The launcher must strip them before any helper/compiler workload starts.
-   */
-  readonly launcherEnv?: Readonly<Record<string, string>>;
   /** Total-RSS threshold for the sampled monitor (default 256 MiB; not a hard cap). */
   readonly memoryLimitBytes?: number;
   /** Sampling interval for the parent tree monitor (default 20 ms). */
@@ -275,11 +233,6 @@ export interface IsolatedProbeOptions {
   readonly requireHardTreeRssCap?: boolean;
 }
 
-export interface BaselineProbeOptions {
-  readonly env?: NodeJS.ProcessEnv;
-  readonly timeoutMs?: number;
-}
-
 export interface CompileProbeRequest {
   readonly source: string;
   readonly sdkTypes: string;
@@ -294,16 +247,9 @@ export interface EvalProbeRequest {
   readonly limits?: { readonly timeoutMs?: number };
 }
 
-export interface CapabilityProbeRequest {
-  readonly sentinelPath: string;
-  readonly outsideSentinelPath: string;
-  readonly writePath: string;
-  readonly unixSocketPath: string;
-  readonly tcpHost: string;
-  readonly tcpPort: number;
-  readonly tokenEnvName: string;
-  readonly inheritedFd: number;
-  readonly subprocesses: readonly { readonly command: string; readonly args: readonly string[] }[];
+export interface EnvProbeRequest {
+  readonly tokenEnvName?: string;
+  readonly inheritedFd?: number;
 }
 
 const probesDir = dirname(fileURLToPath(import.meta.url));
@@ -649,8 +595,7 @@ function createSyntheticCompilerFixture(
     }
     return { ok: true, fixture: { location: { libDir: root, binary }, root } };
   }
-  // Linux chroot: compile a native benign fixture (a shebang script's interpreter path inside
-  // the mount namespace returned EACCES). It overwrites argv[0] with the bounded marker so ps can
+  // Linux: compile a native benign fixture. It overwrites argv[0] with the bounded marker so ps can
   // prove child cleanup, then either forks a quiet child or holds touched memory and pauses.
   const driver = findNativeCompilerDriver();
   if (driver === null) {
@@ -706,22 +651,6 @@ function createSyntheticCompilerFixture(
   return { ok: true, fixture: { location: { libDir: root, binary }, root } };
 }
 
-interface LinuxTools {
-  readonly unshare: string;
-  readonly sh: string;
-  readonly env: string;
-  readonly chroot: string;
-  readonly mount: string;
-  readonly umount: string;
-  readonly mkdir: string;
-  readonly touch: string;
-  readonly cp: string;
-  readonly sleep: string;
-  readonly ldd: string;
-  readonly python: string;
-  readonly benignExecutable: string;
-}
-
 interface MonitorState {
   readonly memoryLimitBytes: number;
   readonly sampleIntervalMs: number;
@@ -765,40 +694,6 @@ function firstExecutable(candidates: readonly string[]): string | null {
   return null;
 }
 
-function resolveLinuxTools(primitiveOverride: string | undefined): LinuxTools | string {
-  const unshare = firstExecutable(primitiveOverride !== undefined ? [primitiveOverride] : ["/usr/bin/unshare", "/bin/unshare"]);
-  if (unshare === null) return "the Linux isolation primitive (unshare) is unavailable";
-  const sh = firstExecutable(["/bin/sh", "/usr/bin/sh"]);
-  if (sh === null) return "the Linux isolation launcher shell (/bin/sh) is unavailable";
-  const env = firstExecutable(["/usr/bin/env", "/bin/env"]);
-  if (env === null) return "/usr/bin/env is unavailable";
-  const chroot = firstExecutable(["/usr/sbin/chroot", "/sbin/chroot", "/usr/bin/chroot"]);
-  if (chroot === null) return "chroot is unavailable";
-  const mount = firstExecutable(["/usr/bin/mount", "/bin/mount"]);
-  if (mount === null) return "mount is unavailable";
-  const umount = firstExecutable(["/usr/bin/umount", "/bin/umount"]);
-  if (umount === null) return "umount is unavailable";
-  const mkdir = firstExecutable(["/usr/bin/mkdir", "/bin/mkdir"]);
-  if (mkdir === null) return "mkdir is unavailable";
-  const touch = firstExecutable(["/usr/bin/touch", "/bin/touch"]);
-  if (touch === null) return "touch is unavailable";
-  const cp = firstExecutable(["/usr/bin/cp", "/bin/cp"]);
-  if (cp === null) return "cp is unavailable";
-  const sleep = firstExecutable(["/usr/bin/sleep", "/bin/sleep"]);
-  if (sleep === null) return "sleep is unavailable";
-  const ldd = firstExecutable(["/usr/bin/ldd", "/bin/ldd"]);
-  if (ldd === null) return "ldd is unavailable (needed to enumerate Node shared libraries)";
-  const python = firstExecutable(["/usr/bin/python3", "/usr/local/bin/python3"]);
-  if (python === null) return "python3 is unavailable (needed for the evaluator subprocess seccomp wrapper)";
-  const benignExecutable = firstExecutable(["/usr/bin/true"]);
-  if (benignExecutable === null) return "the benign probe executable /usr/bin/true is unavailable";
-  return { unshare, sh, env, chroot, mount, umount, mkdir, touch, cp, sleep, ldd, python, benignExecutable };
-}
-
-function resolveDarwinPrimitive(primitiveOverride: string | undefined): string | null {
-  return firstExecutable(primitiveOverride !== undefined ? [primitiveOverride] : ["/usr/bin/sandbox-exec"]);
-}
-
 function resolveCompiler(platform: "darwin" | "linux"): CompilerLocation | null {
   const pkgDir = join(repoRoot, "node_modules", "@typescript", `typescript-${platform}-${process.arch}`, "lib");
   const binary = join(pkgDir, "tsc");
@@ -806,423 +701,6 @@ function resolveCompiler(platform: "darwin" | "linux"): CompilerLocation | null 
   const libDts = join(pkgDir, "lib.d.ts");
   if (!existsSync(libDts)) return null;
   return { libDir: pkgDir, binary };
-}
-
-function linuxLibraryPaths(ldd: string): string[] | null {
-  const result = spawnSync(ldd, [REAL_NODE], { encoding: "utf8" });
-  if (result.status !== 0) return null;
-  const paths = new Set<string>();
-  for (const rawLine of result.stdout.split("\n")) {
-    const line = rawLine.trim();
-    if (line === "") continue;
-    const arrow = /=>\s+(\/[^\s]+)/u.exec(line);
-    if (arrow !== null && arrow[1] !== undefined) {
-      paths.add(arrow[1]);
-      continue;
-    }
-    const standalone = /^(\/[^\s]+)\s+\(0x/u.exec(line);
-    if (standalone !== null && standalone[1] !== undefined) paths.add(standalone[1]);
-  }
-  const existing = [...paths].filter((entry) => existsSync(entry));
-  return existing.length > 0 ? existing : null;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-function linuxSeccompWrapperSource(): string {
-  return [
-    "import ctypes",
-    "import errno",
-    "import os",
-    "import platform",
-    "import resource",
-    "import struct",
-    "import sys",
-    "",
-    "root, heap, mode, marker, handshake, cpu_seconds = sys.argv[1:7]",
-    "machine = platform.machine()",
-    "if machine == \"aarch64\":",
-    "    clone_nr = 220",
-    "    clone3_nr = 435",
-    "    process_creation_nrs = []",
-    "elif machine == \"x86_64\":",
-    "    clone_nr = 56",
-    "    clone3_nr = 435",
-    "    process_creation_nrs = [57, 58]",
-    "else:",
-    "    print(\"argos-v2-probe: unsupported seccomp architecture \" + machine, file=sys.stderr)",
-    "    sys.exit(1)",
-    "",
-    "BPF_LD_W_ABS = 0x20",
-    "BPF_JMP_JEQ_K = 0x15",
-    "BPF_JMP_JSET_K = 0x45",
-    "BPF_RET_K = 0x06",
-    "SECCOMP_RET_ALLOW = 0x7FFF0000",
-    "SECCOMP_RET_ERRNO = 0x00050000",
-    "CLONE_THREAD = 0x10000",
-    "",
-    "def instruction(code, jt, jf, k):",
-    "    return struct.pack(\"HBBI\", code, jt, jf, k)",
-    "",
-    "ins = []",
-    "ins.append(instruction(BPF_LD_W_ABS, 0, 0, 0))",
-    "ins.append(instruction(BPF_JMP_JEQ_K, 0, 1, clone3_nr))",
-    "ins.append(instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.ENOSYS))",
-    "creation_pairs = len(process_creation_nrs)",
-    "after_clone_block = 7 + 2 * creation_pairs",
-    "clone_jf = after_clone_block - 4",
-    "thread_jt = after_clone_block - 6",
-    "ins.append(instruction(BPF_JMP_JEQ_K, 0, clone_jf, clone_nr))",
-    "ins.append(instruction(BPF_LD_W_ABS, 0, 0, 16))",
-    "ins.append(instruction(BPF_JMP_JSET_K, thread_jt, 0, CLONE_THREAD))",
-    "ins.append(instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM))",
-    "for nr in process_creation_nrs:",
-    "    ins.append(instruction(BPF_JMP_JEQ_K, 0, 1, nr))",
-    "    ins.append(instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM))",
-    "ins.append(instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW))",
-    "program = b\"\".join(ins)",
-    "program_buffer = ctypes.create_string_buffer(program)",
-    "class SockFprog(ctypes.Structure):",
-    "    _fields_ = [(\"len\", ctypes.c_ushort), (\"filter\", ctypes.c_void_p)]",
-    "filter_program = SockFprog(len(ins), ctypes.addressof(program_buffer))",
-    "libc = ctypes.CDLL(None, use_errno=True)",
-    "PR_SET_NO_NEW_PRIVS = 38",
-    "PR_SET_SECCOMP = 22",
-    "SECCOMP_MODE_FILTER = 2",
-    "node_args = [\"/usr/local/bin/node\", \"--max-old-space-size=\" + heap, \"/probe/helper.ts\", \"--mode=\" + mode, \"--work-dir=/work\", \"--input-fd=3\"]",
-    "if handshake == \"1\":",
-    "    node_args.append(\"--handshake\")",
-    "node_args.append(\"--probe-marker=\" + marker)",
-    "minimal_env = {\"LANG\": \"C\", \"LC_ALL\": \"C\", \"TZ\": \"UTC\"}",
-    "cpu_limit = int(cpu_seconds)",
-    "if cpu_limit > 0:",
-    "    try:",
-    "        resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit + 1))",
-    "    except Exception as error:",
-    "        print(\"argos-v2-probe: RLIMIT_CPU unavailable: \" + str(error), file=sys.stderr)",
-    "        sys.exit(125)",
-    "os.chroot(root)",
-    "os.chdir(\"/\")",
-    "if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:",
-    "    print(\"argos-v2-probe: no_new_privs failed\", file=sys.stderr)",
-    "    os._exit(1)",
-    "if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(filter_program), 0, 0) != 0:",
-    "    print(\"argos-v2-probe: seccomp filter install failed\", file=sys.stderr)",
-    "    os._exit(1)",
-    "os.execve(\"/usr/local/bin/node\", node_args, minimal_env)",
-    "",
-  ].join("\n");
-}
-
-function linuxSetupScript(input: {
-  readonly root: string;
-  readonly tools: LinuxTools;
-  readonly libraries: readonly string[];
-  readonly helperSource: string;
-  readonly workMode: ProbeMode;
-  readonly compiler: CompilerLocation | null;
-  readonly handshake: boolean;
-  readonly marker: string;
-  readonly heapLimitMb: number;
-  readonly restrictProcesses: boolean;
-  readonly cpuLimitSeconds: number;
-}): string {
-  const { root, tools, libraries, helperSource, workMode, compiler, handshake, marker, heapLimitMb, restrictProcesses, cpuLimitSeconds } = input;
-  const at = (suffix: string): string => shellQuote(`${root}${suffix}`);
-  const lines: string[] = [];
-  lines.push("set -e");
-  lines.push(`${shellQuote(tools.mount)} -t tmpfs -o size=128m,mode=0700 tmpfs ${at("")}`);
-  lines.push(`${shellQuote(tools.mkdir)} -p ${at("/usr/local/bin")} ${at("/usr/bin")} ${at("/dev")} ${at("/probe")} ${at("/work")} ${at("/proc")}`);
-  lines.push(`${shellQuote(tools.touch)} ${at("/usr/local/bin/node")}`);
-  lines.push(`${shellQuote(tools.mount)} --bind ${shellQuote(REAL_NODE)} ${at("/usr/local/bin/node")}`);
-  lines.push(`${shellQuote(tools.mount)} -o remount,ro,bind ${at("/usr/local/bin/node")}`);
-  for (const library of libraries) {
-    const directory = dirname(library);
-    lines.push(`${shellQuote(tools.mkdir)} -p ${at(directory)}`);
-    lines.push(`${shellQuote(tools.touch)} ${at(library)}`);
-    lines.push(`${shellQuote(tools.mount)} --bind ${shellQuote(library)} ${at(library)}`);
-    lines.push(`${shellQuote(tools.mount)} -o remount,ro,bind ${at(library)}`);
-  }
-  for (const device of ["/dev/null", "/dev/urandom", "/dev/zero"]) {
-    lines.push(`${shellQuote(tools.touch)} ${at(device)}`);
-    lines.push(`${shellQuote(tools.mount)} --bind ${shellQuote(device)} ${at(device)}`);
-  }
-  lines.push(`${shellQuote(tools.touch)} ${at("/usr/bin/true")}`);
-  lines.push(`${shellQuote(tools.mount)} --bind ${shellQuote(tools.benignExecutable)} ${at("/usr/bin/true")}`);
-  lines.push(`${shellQuote(tools.mount)} -o remount,ro,bind ${at("/usr/bin/true")}`);
-  lines.push(`${shellQuote(tools.cp)} ${shellQuote(helperSource)} ${at("/probe/helper.ts")}`);
-  lines.push(`echo '{"type":"module"}' > ${at("/probe/package.json")}`);
-  if (compiler !== null) {
-    lines.push(`${shellQuote(tools.mkdir)} -p ${at("/probe/tslib")}`);
-    lines.push(`${shellQuote(tools.mount)} --bind ${shellQuote(compiler.libDir)} ${at("/probe/tslib")}`);
-    lines.push(`${shellQuote(tools.mount)} -o remount,ro,bind ${at("/probe/tslib")}`);
-  }
-  // /proc is served from the new PID namespace only (no host processes), needed by the native
-  // TypeScript compiler's /proc/self/exe lookup and Node's own runtime; it exposes nothing host.
-  lines.push(`${shellQuote(tools.mount)} -t proc proc ${at("/proc")}`);
-  lines.push(`${shellQuote(tools.mount)} -t tmpfs -o size=16m,mode=0700,noexec tmpfs ${at("/work")}`);
-  const nodeArgs: string[] = [`--max-old-space-size=${String(heapLimitMb)}`, "/probe/helper.ts", `--mode=${workMode}`];
-  nodeArgs.push("--work-dir=/work", "--input-fd=3");
-  if (handshake) nodeArgs.push("--handshake");
-  if (compiler !== null) nodeArgs.push("--compiler=/probe/tslib/tsc");
-  nodeArgs.push(`--probe-marker=${marker}`);
-  const nodeArgsShell = nodeArgs.map((arg) => shellQuote(arg)).join(" ");
-  lines.push(`cd ${shellQuote(root)}`);
-  if (restrictProcesses) {
-    lines.push(`cat > ${at("/probe/seccomp_exec.py")} <<'ARGOS_SECCOMP_WRAPPER'`);
-    lines.push(...linuxSeccompWrapperSource().split("\n"));
-    lines.push("ARGOS_SECCOMP_WRAPPER");
-    lines.push(
-      `${shellQuote(tools.env)} -i LANG=C LC_ALL=C TZ=UTC ${shellQuote(tools.python)} ${at("/probe/seccomp_exec.py")} ${shellQuote(root)} ${shellQuote(String(heapLimitMb))} ${shellQuote(workMode)} ${shellQuote(marker)} ${handshake ? "1" : "0"} ${shellQuote(String(cpuLimitSeconds))} <&3 &`,
-    );
-  } else {
-    lines.push(`${shellQuote(tools.env)} -i LANG=C LC_ALL=C TZ=UTC ${shellQuote(tools.chroot)} ${shellQuote(root)} /usr/local/bin/node ${nodeArgsShell} <&3 &`);
-  }
-  lines.push("child=$!");
-  lines.push("trap 'kill -KILL \"$child\" 2>/dev/null || true' EXIT");
-  lines.push("tries=0");
-  lines.push(`while [ ! -e ${at("/work/.ready")} ]; do`);
-  lines.push('  if ! kill -0 "$child" 2>/dev/null; then break; fi');
-  lines.push("  tries=$((tries+1))");
-  lines.push('  if [ "$tries" -gt 2000 ]; then echo "argos-v2-probe: handshake timeout" >&2; kill -KILL "$child" 2>/dev/null || true; break; fi');
-  lines.push(`  ${shellQuote(tools.sleep)} 0.01`);
-  lines.push("done");
-  lines.push(`if [ -e ${at("/work/.ready")} ]; then`);
-  lines.push(`  if ! ${shellQuote(tools.umount)} -l ${at("/usr/local/bin/node")}; then kill -KILL "$child" 2>/dev/null || true; exit 1; fi`);
-  lines.push(`  if ! ${shellQuote(tools.mount)} -o remount,ro tmpfs ${at("")}; then kill -KILL "$child" 2>/dev/null || true; exit 1; fi`);
-  lines.push(`  ${shellQuote(tools.touch)} ${at("/work/.go")} || { kill -KILL "$child" 2>/dev/null || true; exit 1; }`);
-  lines.push("fi");
-  lines.push("set +e");
-  lines.push('wait "$child"');
-  lines.push("rc=$?");
-  lines.push('exit "$rc"');
-  return lines.join("\n");
-}
-
-interface DarwinBaseGrants {
-  readonly readSubpaths: readonly string[];
-  readonly readLiterals: readonly string[];
-  readonly metadataPaths: readonly string[];
-}
-
-interface DarwinLibraryDependencies {
-  readonly libs: readonly string[];
-  readonly rpaths: readonly string[];
-}
-
-function darwinLibraryDependencies(file: string): DarwinLibraryDependencies | null {
-  const linked = spawnSync("/usr/bin/otool", ["-L", file], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-  if (linked.status !== 0) return null;
-  const libs = (linked.stdout ?? "")
-    .split("\n")
-    .slice(1)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .map((line) => line.split(" (")[0] ?? "")
-    .filter((line) => line.length > 0);
-  const load = spawnSync("/usr/bin/otool", ["-l", file], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-  const rpaths: string[] = [];
-  if (load.status === 0) {
-    const lines = (load.stdout ?? "").split("\n");
-    for (let i = 0; i < lines.length; i += 1) {
-      if ((lines[i] ?? "").trim() !== "cmd LC_RPATH") continue;
-      for (let j = i + 1; j < Math.min(lines.length, i + 5); j += 1) {
-        const match = /^\s*path (.+) \(offset \d+\)\s*$/u.exec(lines[j] ?? "");
-        if (match?.[1] !== undefined) {
-          rpaths.push(match[1]);
-          break;
-        }
-      }
-    }
-  }
-  return { libs, rpaths };
-}
-
-const darwinBaseGrantsCache = new Map<string, DarwinBaseGrants | string>();
-
-function darwinBaseGrants(compiler: CompilerLocation | null): DarwinBaseGrants | string {
-  const cacheKey = compiler === null ? "eval" : `compile:${compiler.libDir}`;
-  const cached = darwinBaseGrantsCache.get(cacheKey);
-  if (cached !== undefined) return cached;
-  const fail = (message: string): string => {
-    darwinBaseGrantsCache.set(cacheKey, message);
-    return message;
-  };
-  if (!isExecutableFile("/usr/bin/otool")) return fail("the macOS otool asset inspection utility is unavailable");
-  const envBinary = firstExecutable(["/usr/bin/env", "/bin/env"]);
-  if (envBinary === null) return fail("the macOS environment sanitizer (/usr/bin/env) is unavailable");
-  if (!isExecutableFile(REAL_NODE)) return fail("the Node executable is unavailable");
-  const readSubpaths = new Set<string>();
-  const readLiterals = new Set<string>(["/", envBinary, REAL_NODE, "/usr/bin/true", "/dev/null"]);
-  const metadataPaths = new Set<string>();
-  const addMetadata = (target: string): void => {
-    let current = target.length > 1 ? target.replace(/\/+$/u, "") : target;
-    if (current.length === 0) current = "/";
-    for (;;) {
-      metadataPaths.add(current);
-      if (current === "/") break;
-      const parent = dirname(current);
-      if (parent === current) break;
-      current = parent;
-    }
-  };
-  for (const literal of readLiterals) addMetadata(literal);
-  addMetadata("/usr/bin/true");
-  const nodeDir = dirname(dirname(REAL_NODE));
-  if (existsSync(nodeDir)) {
-    readSubpaths.add(nodeDir);
-    addMetadata(nodeDir);
-  }
-  const formulas = new Set<string>();
-  const nodeFormula = /\/Cellar\/([^/]+)\//u.exec(REAL_NODE);
-  if (nodeFormula?.[1] !== undefined) formulas.add(nodeFormula[1]);
-  const queue: string[] = [REAL_NODE];
-  const seen = new Set<string>();
-  while (queue.length > 0) {
-    const file = queue.shift() as string;
-    if (seen.has(file) || !existsSync(file)) continue;
-    seen.add(file);
-    if (file !== REAL_NODE && (file.startsWith("/usr/lib/") || file.startsWith("/System/"))) continue;
-    const dependencies = darwinLibraryDependencies(file);
-    if (dependencies === null) {
-      if (file === REAL_NODE) return fail("the macOS otool utility failed to inspect the Node executable dependencies");
-      continue;
-    }
-    for (const library of dependencies.libs) {
-      let candidates: string[];
-      if (library.startsWith("@rpath/")) {
-        candidates = dependencies.rpaths.map((rpath) => join(rpath, library.slice("@rpath/".length)));
-      } else if (library.startsWith("@loader_path/")) {
-        candidates = [join(dirname(file), library.slice("@loader_path/".length))];
-      } else if (library.startsWith("@executable_path/")) {
-        candidates = [join(dirname(REAL_NODE), library.slice("@executable_path/".length))];
-      } else {
-        candidates = [library];
-      }
-      let resolved: { readonly requested: string; readonly real: string } | null = null;
-      for (const candidate of candidates) {
-        try {
-          const real = realpathSync(candidate);
-          if (existsSync(real) && statSync(real).isFile()) {
-            resolved = { requested: candidate, real };
-            break;
-          }
-        } catch {
-          // Try the next rpath candidate.
-        }
-      }
-      if (resolved === null) continue;
-      addMetadata(resolved.requested);
-      addMetadata(resolved.real);
-      const realDir = dirname(resolved.real);
-      if (!realDir.startsWith("/usr/lib") && !realDir.startsWith("/System/")) {
-        readSubpaths.add(realDir);
-        if (!seen.has(resolved.real)) queue.push(resolved.real);
-      }
-      const formula = /\/Cellar\/([^/]+)\/[^/]+\//u.exec(resolved.real);
-      if (formula?.[1] !== undefined) formulas.add(formula[1]);
-    }
-  }
-  const cellarIndex = REAL_NODE.indexOf("/Cellar/");
-  if (cellarIndex > 0) {
-    const prefix = REAL_NODE.slice(0, cellarIndex);
-    for (const formula of formulas) {
-      if (!formula.startsWith("openssl")) continue;
-      const candidate = join(prefix, "etc", formula, "openssl.cnf");
-      if (existsSync(candidate) && statSync(candidate).isFile()) {
-        readLiterals.add(candidate);
-        addMetadata(candidate);
-      }
-    }
-  }
-  // Official Node builds on macOS (including the supported 22.19 floor) load the system
-  // OpenSSL configuration at its compiled-in /System/Library/OpenSSL path during startup.
-  // Grant that one read-only file explicitly; this does not widen reads to /System broadly.
-  const systemOpenSSLConfig = "/System/Library/OpenSSL/openssl.cnf";
-  if (existsSync(systemOpenSSLConfig) && statSync(systemOpenSSLConfig).isFile()) {
-    readLiterals.add(systemOpenSSLConfig);
-  }
-  if (compiler !== null) {
-    readSubpaths.add(compiler.libDir);
-    readLiterals.add(compiler.binary);
-    addMetadata(compiler.libDir);
-    addMetadata(compiler.binary);
-  }
-  for (const path of [...readSubpaths, ...readLiterals]) addMetadata(path);
-  const result: DarwinBaseGrants = {
-    readSubpaths: [...readSubpaths].sort(),
-    readLiterals: [...readLiterals].sort(),
-    metadataPaths: [...metadataPaths].sort(),
-  };
-  darwinBaseGrantsCache.set(cacheKey, result);
-  return result;
-}
-
-function darwinProfile(input: {
-  readonly workDir: string;
-  readonly toolDir: string;
-  readonly compiler: CompilerLocation | null;
-  readonly allowFork: boolean;
-  readonly envBinary: string;
-  readonly grants: DarwinBaseGrants;
-}): string {
-  const { workDir, toolDir, compiler, allowFork, envBinary, grants } = input;
-  const readSubpaths = new Set<string>(grants.readSubpaths);
-  const readLiterals = new Set<string>(grants.readLiterals);
-  const metadataPaths = new Set<string>(grants.metadataPaths);
-  const addMetadataTreeAncestors = (target: string): void => {
-    let current = target.length > 1 ? target.replace(/\/+$/u, "") : target;
-    if (current.length === 0) current = "/";
-    for (;;) {
-      metadataPaths.add(current);
-      if (current === "/") break;
-      const parent = dirname(current);
-      if (parent === current) break;
-      current = parent;
-    }
-  };
-  readSubpaths.add(workDir);
-  readSubpaths.add(toolDir);
-  readLiterals.add(envBinary);
-  readLiterals.add(REAL_NODE);
-  if (compiler !== null) {
-    readSubpaths.add(compiler.libDir);
-    readLiterals.add(compiler.binary);
-  }
-  for (const path of [...readSubpaths, ...readLiterals]) addMetadataTreeAncestors(path);
-  const execFilters = [`(literal ${JSON.stringify(envBinary)})`, `(literal ${JSON.stringify(REAL_NODE)})`];
-  if (compiler !== null) execFilters.push(`(literal ${JSON.stringify(compiler.binary)})`);
-  const lines: string[] = [
-    "(version 1)",
-    "(deny default)",
-    `(allow process-exec ${execFilters.join(" ")})`,
-  ];
-  if (allowFork) {
-    lines.push("(allow process-fork)");
-    // The trusted compile helper must be able to stop its own compiler child at the 30 s timeout.
-    lines.push("(allow signal (target children))");
-  }
-  lines.push("(allow signal (target self))");
-  // Node/libuv probes the system temp directory even when TMPDIR is unset; metadata only
-  // (no content read), and /private/tmp file contents remain denied (tested by the sentinel).
-  lines.push('(allow file-read-metadata (subpath "/private/tmp"))');
-  // Node's type-stripping/SWC path probes hardware CPU facts and uname fields through
-  // sysctlbyname; only the hardware and kernel namespaces are granted, not security/vm/etc.
-  lines.push('(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern."))');
-  lines.push(
-    `(allow file-read-metadata ${[...metadataPaths]
-      .sort()
-      .map((entry) => `(literal ${JSON.stringify(entry)})`)
-      .join(" ")})`,
-  );
-  const readParts: string[] = [];
-  for (const entry of [...readLiterals].sort()) readParts.push(`(literal ${JSON.stringify(entry)})`);
-  for (const entry of [...readSubpaths].sort()) readParts.push(`(subpath ${JSON.stringify(entry)})`);
-  lines.push(`(allow file-read* ${readParts.join(" ")})`);
-  lines.push(`(allow file-write* (literal "/dev/null") (subpath ${JSON.stringify(workDir)}))`);
-  return `${lines.join("\n")}\n`;
 }
 
 function encodeRequestFrame(payload: Buffer): Buffer {
@@ -1241,6 +719,8 @@ function runChild(input: {
   readonly requestFd?: 0 | 3;
   readonly timeoutMs: number;
   readonly marker: string;
+  /** Activation barrier file created only after the first valid monitor sample. */
+  readonly release?: { readonly path: string };
   readonly monitor?: {
     readonly addon: NativeAddonApi;
     readonly memoryLimitBytes: number;
@@ -1316,6 +796,7 @@ function runChild(input: {
     let spawnError: Error | null = null;
     let monitorTimer: ReturnType<typeof setInterval> | undefined;
     let monitorDecisionTimer: ReturnType<typeof setTimeout> | undefined;
+    let released = input.release === undefined;
     let childExited = false;
     const clearTimers = (): void => {
       clearTimeout(watchdogTimer);
@@ -1424,6 +905,15 @@ function runChild(input: {
           monitorState.memoryTriggered = true;
           stopMonitor();
           killGroup();
+          return;
+        }
+        if (!released && input.release !== undefined) {
+          try {
+            writeFileSync(input.release.path, "go\n", { mode: 0o600 });
+            released = true;
+          } catch {
+            failMonitor("helper activation barrier could not be released");
+          }
         }
       };
       sample();
@@ -1614,7 +1104,7 @@ function resultFromRun(mode: string, run: ChildRun, requestPayloadBytes: number,
     !monitor.memoryTriggered &&
     !run.timedOut &&
     (run.signal === "SIGXCPU" ||
-      // A POSIX shell/unshare parent reports the child's SIGXCPU (24) as exit code 128 + 24.
+      // A POSIX shell parent reports the child's SIGXCPU (24) as exit code 128 + 24.
       run.exitCode === 128 + 24 ||
       (run.signal === "SIGKILL" && monitor.peakTreeCpuMs >= cpuLimitMs * 0.75));
   const resources: ProbeResourceMetrics | undefined =
@@ -1780,22 +1270,24 @@ function resourceLimitsFor(
   };
 }
 
-async function runMacIsolated(
+async function runDirectSupervised(
   mode: ProbeMode,
   request: Buffer | null,
   options: IsolatedProbeOptions,
   rawHeaderBytes: number | undefined,
 ): Promise<ProbeResult> {
-  const primitive = resolveDarwinPrimitive(options.primitiveOverride);
-  if (primitive === null) return refusal(mode, "isolation_unavailable", "the macOS sandbox-exec containment primitive is unavailable");
-  const envBinary = firstExecutable(["/usr/bin/env", "/bin/env"]);
-  if (envBinary === null) return refusal(mode, "isolation_unavailable", "the macOS environment sanitizer (/usr/bin/env) is unavailable");
   if (!isExecutableFile(REAL_NODE)) return refusal(mode, "isolation_unavailable", "the Node executable is unavailable");
   if (!existsSync(helperSourcePath)) return refusal(mode, "isolation_unavailable", "the probe helper source is unavailable");
-  const shell = mode === "eval" ? firstExecutable(["/bin/sh", "/usr/bin/sh"]) : null;
-  if (mode === "eval" && shell === null) return refusal(mode, "isolation_unavailable", "the macOS shell is unavailable for the CPU limit launcher");
   const limits = resourceLimitsFor(mode, options);
   if (!limits.ok) return refusal(mode, limits.error.code, limits.error.message);
+  let cpuLauncher: { readonly shell: string; readonly env: string } | null = null;
+  if (mode === "eval" && limits.cpuLimitMs !== null) {
+    const shell = firstExecutable(["/bin/sh", "/usr/bin/sh"]);
+    if (shell === null) return refusal(mode, "isolation_unavailable", "the shell is unavailable for the CPU limit launcher");
+    const env = firstExecutable(["/usr/bin/env", "/bin/env"]);
+    if (env === null) return refusal(mode, "isolation_unavailable", "the environment sanitizer (/usr/bin/env) is unavailable");
+    cpuLauncher = { shell, env };
+  }
   const monitorAddon = monitorAddonFor(options);
   if (!monitorAddon.ok) return refusal(mode, monitorAddon.error.code, monitorAddon.error.message);
   let fixtureRoot: string | undefined;
@@ -1804,124 +1296,60 @@ async function runMacIsolated(
     let compiler: CompilerLocation | null = null;
     if (mode === "compile") {
       if (options.syntheticCompiler !== undefined) {
-        const fixture = createSyntheticCompilerFixture("darwin", options.syntheticCompiler);
+        const fixture = createSyntheticCompilerFixture(
+          process.platform === "darwin" ? "darwin" : "linux",
+          options.syntheticCompiler,
+        );
         if (!fixture.ok) return refusal(mode, fixture.error.code, fixture.error.message);
         fixtureRoot = fixture.fixture.root;
         compiler = fixture.fixture.location;
       } else {
-        compiler = resolveCompiler("darwin");
+        compiler = resolveCompiler(process.platform === "darwin" ? "darwin" : "linux");
       }
       if (compiler === null) {
-        return refusal(mode, "isolation_unavailable", "the pinned TypeScript darwin compiler asset is unavailable");
+        return refusal(mode, "isolation_unavailable", "the pinned TypeScript compiler asset is unavailable");
       }
     }
-    const grants = darwinBaseGrants(compiler);
-    if (typeof grants === "string") return refusal(mode, "isolation_unavailable", grants);
-    tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "argos-v2-probe-mac-")));
+    tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "argos-v2-probe-")));
+    chmodSync(tempRoot, 0o700);
     const workDir = join(tempRoot, "work");
-    const toolDir = join(tempRoot, "tool");
     mkdirSync(workDir, { mode: 0o700 });
-    mkdirSync(toolDir, { mode: 0o700 });
-    copyFileSync(helperSourcePath, join(toolDir, "helper.ts"));
-    writeFileSync(join(toolDir, "package.json"), '{"type":"module"}\n', { mode: 0o600 });
-    const profilePath = join(tempRoot, "profile.sb");
-    writeFileSync(profilePath, darwinProfile({ workDir, toolDir, compiler, allowFork: mode === "compile", envBinary, grants }), { mode: 0o600 });
     const heap = options.heapLimitMb ?? (mode === "compile" ? COMPILE_HEAP_LIMIT_MB : EVAL_HEAP_LIMIT_MB);
-    const nodeArgs = [`--max-old-space-size=${String(heap)}`, join(toolDir, "helper.ts"), `--mode=${mode}`, `--work-dir=${workDir}`];
-    if (compiler !== null) nodeArgs.push(`--compiler=${compiler.binary}`);
     const marker = `argos-v2-probe-${randomUUID()}`;
+    const nodeArgs = [
+      `--max-old-space-size=${String(heap)}`,
+      helperSourcePath,
+      `--mode=${mode}`,
+      `--work-dir=${workDir}`,
+      "--input-fd=0",
+      "--handshake",
+    ];
+    if (compiler !== null) nodeArgs.push(`--compiler=${compiler.binary}`);
     nodeArgs.push(`--probe-marker=${marker}`);
-    // sandbox-exec itself can inject CoreFoundation/locale variables before the workload; run the
-    // helper through `env -i` inside the profile so only the pinned variables reach Node.
     const minimumEnvArgs = Object.entries(PROBE_MINIMUM_ENV).map(([key, value]) => `${key}=${value}`);
-    const sandboxArgs = ["-f", profilePath, envBinary, "-i", ...minimumEnvArgs, REAL_NODE, ...nodeArgs];
     const cpuSeconds = limits.cpuLimitMs === null ? 0 : Math.ceil(limits.cpuLimitMs / 1000);
-    const wrapCpuLimit = mode === "eval" && shell !== null && limits.cpuLimitMs !== null;
     const run = await runChild({
-      command: wrapCpuLimit ? shell : primitive,
-      args: wrapCpuLimit
-        ? ["-c", `ulimit -t ${String(cpuSeconds)} || exit 125; exec "$@"`, "sh", primitive, ...sandboxArgs]
-        : sandboxArgs,
-      env: { ...PROBE_MINIMUM_ENV, ...(options.launcherEnv ?? {}) },
+      command: cpuLauncher !== null ? cpuLauncher.shell : REAL_NODE,
+      args:
+        cpuLauncher !== null
+          ? [
+              "-c",
+              `ulimit -t ${String(cpuSeconds)} || exit 125; exec "$@"`,
+              "sh",
+              cpuLauncher.env,
+              "-i",
+              ...minimumEnvArgs,
+              REAL_NODE,
+              ...nodeArgs,
+            ]
+          : nodeArgs,
+      env: { ...PROBE_MINIMUM_ENV },
       cwd: workDir,
       request,
       ...(rawHeaderBytes !== undefined ? { rawHeaderBytes } : {}),
       timeoutMs: effectiveProbeTimeout(mode, options),
       marker,
-      monitor: {
-        addon: monitorAddon.addon,
-        memoryLimitBytes: limits.memoryLimitBytes,
-        sampleIntervalMs: limits.sampleIntervalMs,
-        cpuLimitMs: limits.cpuLimitMs,
-      },
-    });
-    const payloadBytes = request === null ? 0 : request.length;
-    const frameBytes = request === null ? (rawHeaderBytes !== undefined ? 4 : 0) : request.length + 4;
-    return resultFromRun(mode, run, payloadBytes, frameBytes);
-  } finally {
-    if (tempRoot !== undefined) rmSync(tempRoot, { recursive: true, force: true });
-    if (fixtureRoot !== undefined) rmSync(fixtureRoot, { recursive: true, force: true });
-  }
-}
-
-async function runLinuxIsolated(
-  mode: ProbeMode,
-  request: Buffer | null,
-  options: IsolatedProbeOptions,
-  rawHeaderBytes: number | undefined,
-): Promise<ProbeResult> {
-  const tools = resolveLinuxTools(options.primitiveOverride);
-  if (typeof tools === "string") return refusal(mode, "isolation_unavailable", tools);
-  if (!isExecutableFile(REAL_NODE)) return refusal(mode, "isolation_unavailable", "the Node executable is unavailable");
-  if (!existsSync(helperSourcePath)) return refusal(mode, "isolation_unavailable", "the probe helper source is unavailable");
-  const limits = resourceLimitsFor(mode, options);
-  if (!limits.ok) return refusal(mode, limits.error.code, limits.error.message);
-  const monitorAddon = monitorAddonFor(options);
-  if (!monitorAddon.ok) return refusal(mode, monitorAddon.error.code, monitorAddon.error.message);
-  const libraries = linuxLibraryPaths(tools.ldd);
-  if (libraries === null) return refusal(mode, "isolation_unavailable", "could not enumerate the Node shared libraries with ldd");
-  let fixtureRoot: string | undefined;
-  let tempRoot: string | undefined;
-  try {
-    let compiler: CompilerLocation | null = null;
-    if (mode === "compile") {
-      if (options.syntheticCompiler !== undefined) {
-        const fixture = createSyntheticCompilerFixture("linux", options.syntheticCompiler);
-        if (!fixture.ok) return refusal(mode, fixture.error.code, fixture.error.message);
-        fixtureRoot = fixture.fixture.root;
-        compiler = fixture.fixture.location;
-      } else {
-        compiler = resolveCompiler("linux");
-      }
-      if (compiler === null) {
-        return refusal(mode, "isolation_unavailable", "the pinned TypeScript linux compiler asset is unavailable");
-      }
-    }
-    tempRoot = mkdtempSync(join(tmpdir(), "argos-v2-probe-linux-"));
-    const heap = options.heapLimitMb ?? (mode === "compile" ? COMPILE_HEAP_LIMIT_MB : EVAL_HEAP_LIMIT_MB);
-    const marker = `argos-v2-probe-${randomUUID()}`;
-    const script = linuxSetupScript({
-      root: tempRoot,
-      tools,
-      libraries,
-      helperSource: helperSourcePath,
-      workMode: mode,
-      compiler,
-      handshake: true,
-      marker,
-      heapLimitMb: heap,
-      restrictProcesses: mode !== "compile",
-      cpuLimitSeconds: limits.cpuLimitMs === null ? 0 : Math.ceil(limits.cpuLimitMs / 1000),
-    });
-    const run = await runChild({
-      command: tools.unshare,
-      args: ["--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "--kill-child=SIGKILL", tools.sh, "-e", "-c", script],
-      env: { ...PROBE_MINIMUM_ENV, ...(options.launcherEnv ?? {}) },
-      request,
-      ...(rawHeaderBytes !== undefined ? { rawHeaderBytes } : {}),
-      requestFd: 3,
-      timeoutMs: effectiveProbeTimeout(mode, options),
-      marker,
+      release: { path: join(workDir, ".go") },
       monitor: {
         addon: monitorAddon.addon,
         memoryLimitBytes: limits.memoryLimitBytes,
@@ -1939,11 +1367,11 @@ async function runLinuxIsolated(
 }
 
 /**
- * Run one mode in an OS-confined helper. Refuses with `isolation_unavailable` when the selected
- * primitive or a pinned asset is missing, and `unsupported_platform` on non-darwin/non-linux hosts.
+ * Run one mode in a supervised helper process. Refuses with `isolation_unavailable` when a pinned
+ * asset is missing, and `unsupported_platform` on non-darwin/non-linux hosts.
  */
 export async function runIsolatedProbe<T = unknown>(
-  mode: CapabilityMode | "hang",
+  mode: ProbeMode,
   request: unknown,
   options: IsolatedProbeOptions = {},
 ): Promise<ProbeResult<T>> {
@@ -1956,13 +1384,10 @@ export async function runIsolatedProbe<T = unknown>(
     }
   }
   if (platform !== "darwin" && platform !== "linux") {
-    return refusal(mode, "unsupported_platform", `OS confinement is not implemented for ${platform}`) as ProbeResult<T>;
+    return refusal(mode, "unsupported_platform", `the supervised helper is not implemented for ${platform}`) as ProbeResult<T>;
   }
   if (platform !== process.platform) {
-    return refusal(mode, "unsupported_platform", `cannot run a ${platform} confinement on ${process.platform}`) as ProbeResult<T>;
-  }
-  if (options.primitiveOverride !== undefined && !isExecutableFile(options.primitiveOverride)) {
-    return refusal(mode, "isolation_unavailable", `the isolation primitive ${options.primitiveOverride} is unavailable`) as ProbeResult<T>;
+    return refusal(mode, "unsupported_platform", `cannot run a ${platform} helper on ${process.platform}`) as ProbeResult<T>;
   }
   let payload: Buffer | null = null;
   if (request !== null) {
@@ -1973,15 +1398,13 @@ export async function runIsolatedProbe<T = unknown>(
   if (payload !== null && payload.length > MAX_FRAME_BYTES) {
     return refusal(mode, "frame_too_large", "request exceeds the frame cap") as ProbeResult<T>;
   }
-  const result = platform === "darwin"
-    ? await runMacIsolated(mode, payload, options, undefined)
-    : await runLinuxIsolated(mode, payload, options, undefined);
+  const result = await runDirectSupervised(mode, payload, options, undefined);
   return result as ProbeResult<T>;
 }
 
 /**
  * Exercise the helper's bounded input frame path: declare a frame larger than the cap without
- * buffering a matching payload. The confined helper must reject it with `frame_too_large`.
+ * buffering a matching payload. The supervised helper must reject it with `frame_too_large`.
  */
 export async function runOversizedFrameProbe(options: IsolatedProbeOptions = {}): Promise<ProbeResult> {
   const platform = options.platformOverride ?? process.platform;
@@ -1991,44 +1414,8 @@ export async function runOversizedFrameProbe(options: IsolatedProbeOptions = {})
     if (!capability.supported) return refusal("eval", HARD_TREE_RSS_CAP_REFUSAL_CODE, capability.reason);
   }
   if (platform !== "darwin" && platform !== "linux") return refusal("eval", "unsupported_platform", `unsupported platform ${platform}`);
-  if (platform !== process.platform) return refusal("eval", "unsupported_platform", `cannot run a ${platform} confinement on ${process.platform}`);
-  if (options.primitiveOverride !== undefined && !isExecutableFile(options.primitiveOverride)) {
-    return refusal("eval", "isolation_unavailable", `the isolation primitive ${options.primitiveOverride} is unavailable`);
-  }
-  return platform === "darwin"
-    ? runMacIsolated("eval", null, options, MAX_FRAME_BYTES + 1)
-    : runLinuxIsolated("eval", null, options, MAX_FRAME_BYTES + 1);
-}
-
-/**
- * Deliberately unconfined baseline, used only to demonstrate the delta the OS containment provides.
- * Never use this for evaluating hostile source; it has the test process's host authority.
- */
-export async function runBaselineProbe(
-  mode: CapabilityMode,
-  request: unknown,
-  options: BaselineProbeOptions = {},
-): Promise<ProbeResult> {
-  if (!existsSync(helperSourcePath)) return refusal(mode, "isolation_unavailable", "the probe helper source is unavailable");
-  const tempWork = mode === "compile" ? mkdtempSync(join(tmpdir(), "argos-v2-probe-baseline-")) : null;
-  try {
-    const marker = `argos-v2-probe-${randomUUID()}`;
-    const args = [helperSourcePath, `--mode=${mode}`, `--probe-marker=${marker}`];
-    if (tempWork !== null) args.push(`--work-dir=${tempWork}`);
-    const payload = Buffer.from(JSON.stringify(request), "utf8");
-    if (payload.length > MAX_FRAME_BYTES) return refusal(mode, "frame_too_large", "request exceeds the frame cap");
-    const run = await runChild({
-      command: process.execPath,
-      args,
-      env: options.env ?? { ...PROBE_MINIMUM_ENV },
-      request: payload,
-      timeoutMs: effectiveProbeTimeout(mode, options),
-      marker,
-    });
-    return resultFromRun(mode, run, payload.length, payload.length + 4);
-  } finally {
-    if (tempWork !== null) rmSync(tempWork, { recursive: true, force: true });
-  }
+  if (platform !== process.platform) return refusal("eval", "unsupported_platform", `cannot run a ${platform} helper on ${process.platform}`);
+  return runDirectSupervised("eval", null, options, MAX_FRAME_BYTES + 1);
 }
 
 /** Read the installed pinned compiler version for the feasibility record (no project resolution). */
