@@ -11,6 +11,7 @@ import type { RunStateEnvelope, RunStatus } from "../contracts.js";
 import { ArgosV2Error } from "../errors.js";
 import { validatePolicyLimits } from "../limits.js";
 import type { GateDocumentValue, V2HistoryDocumentValue } from "../durable/documents.js";
+import { deadlineProjection } from "../durable/deadlines.js";
 import {
   checkoutPublicRef,
   type RunCheckoutRequestDiagnostic,
@@ -32,6 +33,8 @@ export interface RunSummarySource {
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly deadlineAt?: number | null;
+  readonly deadlinePausedAt?: number;
+  readonly terminalAt?: number;
   readonly suspensionReason?: string | null;
   readonly policy?: unknown;
   readonly homeIdentity?: unknown;
@@ -120,7 +123,11 @@ function operationTiming(
 }
 
 /** Lean list summary for one run; no operations, replay data or terminal value. */
-export function buildRunSummary(source: RunSummarySource, state?: RunStateEnvelope): RunSummary {
+export function buildRunSummary(
+  source: RunSummarySource,
+  state?: RunStateEnvelope,
+  now: number = Date.now(),
+): RunSummary {
   const status = state?.status ?? normalizeRunStatus(source.status);
   const summary: RunSummary = {
     runId: source.runId,
@@ -136,6 +143,24 @@ export function buildRunSummary(source: RunSummarySource, state?: RunStateEnvelo
   const deadlineAt = source.deadlineAt;
   if (typeof deadlineAt === "number" || deadlineAt === null) {
     summary.deadlineAt = deadlineAt;
+  }
+  if (typeof deadlineAt === "number") {
+    const projectionNow = isTerminalRunStatus(status)
+      ? (source.terminalAt ?? state?.updatedAt ?? source.updatedAt)
+      : now;
+    const projection = deadlineProjection(
+      {
+        deadlineAt,
+        ...(source.deadlinePausedAt === undefined
+          ? {}
+          : { deadlinePausedAt: source.deadlinePausedAt }),
+      },
+      projectionNow,
+    );
+    summary.deadlineAt = projection.deadlineAt;
+    summary.deadlineRemainingMs = projection.remainingMs;
+    summary.deadlinePaused = projection.paused;
+    if (projection.pausedAt !== undefined) summary.deadlinePausedAt = projection.pausedAt;
   }
   return summary;
 }
@@ -170,8 +195,9 @@ export function buildRunDetail(
   history: V2HistoryDocumentValue | undefined,
   gates?: readonly GateDocumentValue[],
   checkout?: V2RunCheckoutDiagnostic,
+  now: number = Date.now(),
 ): RunDetail {
-  const summary = buildRunSummary(source, state);
+  const summary = buildRunSummary(source, state, now);
   const detail: RunDetail = {
     runId: summary.runId,
     status: summary.status,
@@ -182,6 +208,36 @@ export function buildRunDetail(
   };
   const deadlineAt = source.deadlineAt ?? (history === undefined ? undefined : history.deadlineAt);
   if (typeof deadlineAt === "number" || deadlineAt === null) detail.deadlineAt = deadlineAt;
+  const deadlineSource =
+    history !== undefined && typeof history.deadlineAt === "number"
+      ? {
+          deadlineAt: history.deadlineAt,
+          ...(history.deadlinePausedAt === undefined
+            ? {}
+            : { deadlinePausedAt: history.deadlinePausedAt }),
+        }
+      : typeof source.deadlineAt === "number"
+        ? {
+            deadlineAt: source.deadlineAt,
+            ...(source.deadlinePausedAt === undefined
+              ? {}
+              : { deadlinePausedAt: source.deadlinePausedAt }),
+          }
+        : undefined;
+  if (deadlineSource !== undefined) {
+    const projectionNow = isTerminalRunStatus(detail.status)
+      ? (history?.terminalAt ??
+        source.terminalAt ??
+        history?.updatedAt ??
+        state?.updatedAt ??
+        source.updatedAt)
+      : now;
+    const projection = deadlineProjection(deadlineSource, projectionNow);
+    detail.deadlineAt = projection.deadlineAt;
+    detail.deadlineRemainingMs = projection.remainingMs;
+    detail.deadlinePaused = projection.paused;
+    if (projection.pausedAt !== undefined) detail.deadlinePausedAt = projection.pausedAt;
+  }
 
   const failure = state?.failure ?? (history?.status === "failed" ? history.failure : null);
   if (failure !== null && failure !== undefined) detail.failure = failure;

@@ -56,6 +56,8 @@ import type {
 } from "../../src/v2/durable/documents.js";
 import { validateEventEnvelope, EventEnvelopeSchema } from "../../src/v2/contracts.js";
 import { ArgosV2Error } from "../../src/v2/errors.js";
+import { handleRunsRpc } from "../../src/v2/rpc/runs.js";
+import type { RunDetail, RunSummary } from "../../src/v2/rpc/protocol.js";
 import {
   handleDecisionsRpc,
   type V2GateRpcHost,
@@ -447,6 +449,20 @@ async function historyOf(host: V2Host, runId: string): Promise<V2HistoryDocument
   return history;
 }
 
+async function statusDetail(host: V2Host, runId: string): Promise<RunDetail> {
+  const result = (await handleRunsRpc("run.status", { runId }, host)) as {
+    readonly run: RunDetail;
+  };
+  return result.run;
+}
+
+async function listSummary(host: V2Host, runId: string): Promise<RunSummary | undefined> {
+  const result = (await handleRunsRpc("run.list", {}, host)) as {
+    readonly runs: readonly RunSummary[];
+  };
+  return result.runs.find((run) => run.runId === runId);
+}
+
 async function expectErrorCode(fn: () => Promise<unknown>, code: string): Promise<ArgosV2Error> {
   let caught: unknown;
   try {
@@ -692,6 +708,62 @@ describe("Phase 6 checkout acknowledgement and visibility", () => {
         expect(ledger.launchCalls).toHaveLength(1);
       } finally {
         await closeFixtureHost(reopened);
+      }
+    } finally {
+      await closeFixtureHost(host);
+    }
+  });
+
+  it("freezes terminal deadline status across a delayed checkout acknowledgement", async () => {
+    const fixture = makeFixture("shared-checkout", {
+      maxWorkersPerHome: 2,
+      maxAttemptsPerCall: 2,
+      runDeadlineMs: 60_000,
+    });
+    const resolver = resolverFor(new Map());
+    const ledger = createLedgerAdapter();
+    const { host, runId, launchId, generation } = await createHeldInvalidOutputWriter(
+      fixture,
+      ledger,
+      resolver,
+    );
+    try {
+      const historyBefore = await historyOf(host, runId);
+      expect(historyBefore.status).toBe("completed");
+      expect(historyBefore.terminalAt).toEqual(expect.any(Number));
+      const inspection = await host.inspectRun(runId);
+      const held = inspection.checkout?.requests.find((request) => request.state === "held");
+      const checkoutRef = held?.checkout as string;
+      expect(checkoutRef).toMatch(/^[0-9a-f]{64}$/u);
+      const statusBefore = await statusDetail(host, runId);
+      const listBefore = await listSummary(host, runId);
+      expect(statusBefore).toMatchObject({ status: "completed", deadlinePaused: false });
+      expect(statusBefore.deadlineRemainingMs).toBeGreaterThan(0);
+      expect(listBefore).toMatchObject({
+        status: "completed",
+        deadlineAt: statusBefore.deadlineAt,
+        deadlinePaused: false,
+        deadlineRemainingMs: statusBefore.deadlineRemainingMs,
+      });
+
+      // Delay the acknowledgement so updatedAt advances well past the terminal transition.
+      await sleep(30);
+      await host.acknowledgeCheckout(runId, launchId, generation, checkoutRef);
+      const historyAfter = await historyOf(host, runId);
+      expect(historyAfter.updatedAt).toBeGreaterThan(historyBefore.updatedAt);
+      expect(historyAfter.terminalAt).toBe(historyBefore.terminalAt);
+      expect(historyAfter.updatedAt).toBeGreaterThan(historyAfter.terminalAt as number);
+
+      const statusAfter = await statusDetail(host, runId);
+      const listAfter = await listSummary(host, runId);
+      expect(statusAfter.updatedAt).toBeGreaterThan(statusBefore.updatedAt);
+      for (const after of [statusAfter, listAfter]) {
+        expect(after).toMatchObject({
+          status: "completed",
+          deadlineAt: statusBefore.deadlineAt,
+          deadlinePaused: false,
+          deadlineRemainingMs: statusBefore.deadlineRemainingMs,
+        });
       }
     } finally {
       await closeFixtureHost(host);

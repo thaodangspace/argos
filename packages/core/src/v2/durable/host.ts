@@ -174,6 +174,12 @@ import {
   validateHistoryDocument,
 } from "./history.js";
 import {
+  deadlineElapsed,
+  deadlineRemainingMs,
+  effectiveDeadlineAt,
+  reconcileDeadlinePause,
+} from "./deadlines.js";
+import {
   V2_GATE_DECISION_SIGNAL,
   gateDecisionDigest,
   gateDocumentKey,
@@ -187,6 +193,7 @@ import {
 import {
   V2_OPERATION_RESUME_SIGNAL,
   V2_ROOT_RESUME_SIGNAL,
+  signalPendingWaitStop,
   createIsolatedWorkflowEvaluator,
   createWorkflowOperationTaskDefinition,
   createWorkflowRootTaskDefinition,
@@ -2966,7 +2973,7 @@ export class V2Host {
       workerWriteMode,
       exclusiveCheckout: entry.exclusiveCheckout === true || access.exclusiveCheckout,
       limits: callLimits,
-      deadlineAt: history.deadlineAt,
+      deadlineAt: effectiveDeadlineAt(history, this.#clock.now()),
       requireCostCap: requireCostCapOf(run),
     };
     let result: unknown;
@@ -3322,7 +3329,7 @@ export class V2Host {
       const status = await this.#checkRunStatus(params.history.runId);
       if (status !== "active") return { kind: "aborted" };
       const now = this.#clock.now();
-      if (now >= params.history.deadlineAt) {
+      if (deadlineElapsed(params.history, now)) {
         return {
           kind: "fatal",
           failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
@@ -3386,7 +3393,10 @@ export class V2Host {
       if (outcome.kind === "aborted") return { kind: "aborted" };
       const waitMs = Math.max(
         1,
-        Math.min(this.#workerPollMs, Math.max(1, params.history.deadlineAt - this.#clock.now())),
+        Math.min(
+          this.#workerPollMs,
+          Math.max(1, deadlineRemainingMs(params.history, this.#clock.now())),
+        ),
       );
       try {
         await this.#sleep(waitMs, params.signal);
@@ -3594,7 +3604,7 @@ export class V2Host {
         workerWriteMode: command.workerWriteMode,
         exclusiveCheckout: entry.exclusiveCheckout === true || command.exclusiveCheckout,
         limits: commandLimits,
-        deadlineAt: history.deadlineAt,
+        deadlineAt: effectiveDeadlineAt(history, this.#clock.now()),
         requireCostCap: false,
         command: { argv: command.argv, timeoutMs: command.command.timeoutMs },
       };
@@ -3914,7 +3924,7 @@ export class V2Host {
         return;
       }
       const now = this.#clock.now();
-      if (now >= historyDraft.deadlineAt) {
+      if (deadlineElapsed(historyDraft, now)) {
         outcome = {
           kind: "fatal",
           failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
@@ -3978,7 +3988,7 @@ export class V2Host {
         maxActive: limits.maxConcurrentWorkersPerRun,
         limits,
         now,
-        deadlineAt: historyDraft.deadlineAt,
+        deadlineAt: effectiveDeadlineAt(historyDraft, now),
         name,
         labels,
         route,
@@ -4091,7 +4101,7 @@ export class V2Host {
       const status = await this.#checkRunStatus(params.history.runId);
       if (status !== "active") return { kind: "aborted" };
       const now = this.#clock.now();
-      if (now >= params.history.deadlineAt) {
+      if (deadlineElapsed(params.history, now)) {
         return {
           kind: "fatal",
           failure: { code: "run_deadline_exceeded", message: "the run deadline elapsed" },
@@ -4186,7 +4196,10 @@ export class V2Host {
       if (outcome.kind === "aborted") return { kind: "aborted" };
       const waitMs = Math.max(
         1,
-        Math.min(this.#workerPollMs, Math.max(1, params.history.deadlineAt - this.#clock.now())),
+        Math.min(
+          this.#workerPollMs,
+          Math.max(1, deadlineRemainingMs(params.history, this.#clock.now())),
+        ),
       );
       try {
         await this.#sleep(waitMs, params.signal);
@@ -4596,7 +4609,7 @@ export class V2Host {
     }
     const now = this.#clock.now();
     const frozenLimits = validatePolicyLimits((run.policy as PolicySnapshotValue).limits);
-    if (now >= history.deadlineAt) {
+    if (deadlineElapsed(history, now)) {
       await this.#harness.commit(async (tx: Tx) => {
         const runDraft = (await tx.doc(RunDocumentFamily, runId, emptyRunDocSeed())) as unknown as RunDocumentValue;
         const historyDraft = (await tx.doc(
@@ -4619,6 +4632,7 @@ export class V2Host {
           now,
           frozenLimits,
         );
+        await signalPendingWaitStop(tx, historyDraft);
         await releaseTerminalActiveWorkers(tx, historyDraft);
       }, this.#context);
       this.notifyWorkChanged();
@@ -4717,7 +4731,7 @@ export class V2Host {
         throw new ArgosV2Error("invalid_request", "the run is not suspended");
       }
       const commitNow = this.#clock.now();
-      if (commitNow >= historyDraft.deadlineAt) {
+      if (deadlineElapsed(historyDraft, commitNow)) {
         const limits = validatePolicyLimits((runDraft.policy as PolicySnapshotValue).limits);
         markRunFailed(
           historyDraft,
@@ -4727,6 +4741,7 @@ export class V2Host {
           commitNow,
           limits,
         );
+        await signalPendingWaitStop(tx, historyDraft);
         await releaseTerminalActiveWorkers(tx, historyDraft);
         expiredInsideCommit = true;
         return;
@@ -4846,6 +4861,7 @@ export class V2Host {
           checkoutRef: (checkoutKey, checkoutRootId) =>
             checkoutPublicRef(this.#home.identity, checkoutKey, checkoutRootId),
         });
+        await signalPendingWaitStop(tx, historyDraft);
         await releaseTerminalActiveWorkers(tx, historyDraft, now);
         const numeric = Number(runDraft.rootTaskId);
         if (Number.isInteger(numeric)) rootTaskId = numeric;
@@ -4865,6 +4881,11 @@ export class V2Host {
     if (this.#writerBarrierActive) await this.#refreshWriterBarrier();
     this.notifyWorkChanged();
     return { runId, status: "cancelled" };
+  }
+
+  /** Current host clock instant used by RPC projections and tests. */
+  now(): number {
+    return this.#clock.now();
   }
 
   async getRun(runId: string): Promise<RunDocumentValue | undefined> {
@@ -5219,7 +5240,7 @@ export class V2Host {
         throw new ArgosV2Error("invalid_run_state", "the stored policy snapshot limits are invalid");
       }
       const commitNow = this.#clock.now();
-      if (commitNow >= historyDraft.deadlineAt) {
+      if (deadlineElapsed(historyDraft, commitNow)) {
         throw new ArgosV2Error("run_deadline_exceeded", "the run deadline elapsed", {
           runId: checkedRunId,
         });
@@ -5261,6 +5282,7 @@ export class V2Host {
         limits,
       );
       historyDraft.updatedAt = commitNow;
+      reconcileDeadlinePause(historyDraft, runDraft, commitNow);
       if (historyDraft.status !== "suspended") {
         historyDraft.status = deriveActiveRunStatus(historyDraft);
       }
@@ -5519,6 +5541,12 @@ export class V2Host {
           runDraft.updatedAt = Math.max(runDraft.updatedAt, now);
           runDraft.cursor = historyDraft.cursor;
         } else {
+          // Legacy terminal runs may predate immutable terminal accounting; preserve the
+          // terminal instant before late bookkeeping advances updatedAt.
+          if (historyDraft.terminalAt === undefined) {
+            historyDraft.terminalAt = historyDraft.updatedAt;
+          }
+          runDraft.terminalAt = historyDraft.terminalAt;
           historyDraft.updatedAt = Math.max(historyDraft.updatedAt, now);
           runDraft.updatedAt = Math.max(runDraft.updatedAt, now);
           runDraft.cursor = historyDraft.cursor;

@@ -146,7 +146,9 @@ enforce that the CLI reaches only those core subpaths, imports no `node:sqlite`/
    index-ordered aggregate. Gates commit stable ID/question/choices/pending state with the
    transition; first authorized decision wins atomically and identical replay is idempotent
    (`gate_already_decided` on a conflicting winner). Sleep records one absolute wake instant;
-   overdue waits settle on recovery; the run's 24 h deadline includes waits. States are `queued`,
+   overdue waits settle on recovery; the 24 h run deadline clock stops only while every pending
+   operation is a gate (workers, commands and sleeps keep it running) and resumes with the same
+   remaining budget after the decision, durably across restart. States are `queued`,
    `running`, `waiting`, `suspended`, `completed`, `failed`, `cancelled`; terminal is immutable.
    Suspension requires explicit `resume`, which revalidates original artifact/versions/current
    grants without recompiling edited source or resetting budgets.

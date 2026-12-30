@@ -124,6 +124,24 @@ export async function runStatusCommand(
         `run ${run.runId} ${run.status} cursor=${String(run.cursor)} ` +
           `created=${String(run.createdAt)} updated=${String(run.updatedAt)}\n`,
       );
+      if (run.deadlineAt !== undefined && run.deadlineAt !== null) {
+        const parts = [`at=${String(run.deadlineAt)}`];
+        if (run.deadlineRemainingMs !== undefined) {
+          parts.push(`remainingMs=${String(run.deadlineRemainingMs)}`);
+        }
+        const terminal =
+          run.status === "completed" ||
+          run.status === "failed" ||
+          run.status === "cancelled";
+        parts.push(
+          run.deadlinePaused === true
+            ? `clock=stopped${run.deadlinePausedAt === undefined ? "" : ` pausedAt=${String(run.deadlinePausedAt)}`}`
+            : terminal
+              ? "clock=stopped"
+              : "clock=running",
+        );
+        io.stdout(`  deadline ${parts.join(" ")}\n`);
+      }
       if (run.suspensionReason !== undefined && run.suspensionReason !== null) {
         io.stdout(`  suspended: ${run.suspensionReason}\n`);
       }

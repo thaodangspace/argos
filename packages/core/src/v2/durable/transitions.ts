@@ -21,6 +21,7 @@ import type { JsonValue } from "../json.js";
 import type { V2PolicyLimits } from "../limits.js";
 import { retainEvent } from "./events.js";
 import { attemptHasPossibleWorker } from "./attempts.js";
+import { clearDeadlinePause, projectDeadlineOntoRun } from "./deadlines.js";
 import type {
   EventsDocumentValue,
   RunDocumentValue,
@@ -93,7 +94,9 @@ export function projectHistoryOntoRun(
   run.status = history.status;
   run.cursor = history.cursor;
   run.updatedAt = history.updatedAt;
-  run.deadlineAt = history.deadlineAt;
+  projectDeadlineOntoRun(history, run);
+  if (history.terminalAt === undefined) delete run.terminalAt;
+  else run.terminalAt = history.terminalAt;
   run.suspensionReason = history.suspension === null ? null : history.suspension.reason;
   run.result = history.result;
   run.failure = history.failure;
@@ -154,6 +157,8 @@ export function markRunCompleted(
   history.failure = null;
   history.suspension = null;
   history.updatedAt = at;
+  history.terminalAt = at;
+  clearDeadlinePause(history, run, at);
   markPendingCleanupObligations(history, at);
   projectHistoryOntoRun(history, run);
   appendRunEvent(history, events, { kind: "run_completed" }, at, limits, { terminalFailure: true });
@@ -174,6 +179,8 @@ export function markRunFailed(
   history.failure = failure;
   history.suspension = null;
   history.updatedAt = at;
+  history.terminalAt = at;
+  clearDeadlinePause(history, run, at);
   projectHistoryOntoRun(history, run);
   appendRunEvent(history, events, { kind: "run_failed", code: failure.code }, at, limits, {
     terminalFailure: true,
@@ -198,6 +205,8 @@ export function markRunCancelled(
   history.suspension = null;
   history.fence = { cancelled: true, at };
   history.updatedAt = at;
+  history.terminalAt = at;
+  clearDeadlinePause(history, run, at);
   const newlyHeld = markPendingCleanupObligations(history, at, { writerHold: true });
   for (const attempt of newlyHeld) {
     const key = attempt.checkout?.key;

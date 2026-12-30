@@ -40,6 +40,7 @@ import {
   type CheckoutConflictScope,
 } from "./checkout.js";
 import { attemptHasPossibleWorker, attemptInspectionHeld, attemptStopVerified } from "./attempts.js";
+import { deadlineElapsed } from "./deadlines.js";
 
 const QUEUE_LIMIT = 512;
 const LEASE_LIMIT = 512;
@@ -669,7 +670,7 @@ export async function reconcileHomeCheckoutQueue(
       history.status === "completed" ||
       history.status === "failed" ||
       history.fence.cancelled ||
-      history.deadlineAt <= now
+      deadlineElapsed(history, now)
     ) {
       continue;
     }

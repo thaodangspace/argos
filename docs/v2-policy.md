@@ -347,8 +347,21 @@ const review = await ctx.agent({
   (`options.requireCostCap: true`) is refused with `resource_limit_unavailable` before any artifact
   document, task, receipt or external call rather than estimated. Usage/cost is absent for `hc`
   steps (and would be absent for the deferred adapters).
-- `runDeadlineMs` is an absolute run deadline including gates and waits; waits never reset or extend
-  it. `attemptMs` bounds each attempt (ceiling 8 hours; the 30-minute example above is a valid
+- `runDeadlineMs` bounds active run work. The deadline clock stops only while the run is waiting
+  exclusively for voluntary gates (no pending agent, exec or sleep operation): it stops when the
+  last non-gate operation settles and starts again at the decision that leaves no other pending
+  gate or when work is otherwise admitted. The paused interval is durably recorded in history and
+  added back to the absolute deadline when the clock restarts, so a stop/start of the daemon during
+  the wait leaves the remaining work budget unchanged and a decision after any length of gate wait
+  continues with the same remaining time. The clock keeps running while a worker, command or sleep
+  is active, including when a gate is open in a different parallel branch; a pending sleep or
+  worker therefore still expires at the original deadline. Sleeps and non-gate waits never reset
+  the deadline. `argos status` reports the current `deadlineRemainingMs`, the effective
+  `deadlineAt`, whether the clock is stopped (`deadlinePaused`) and the durable `deadlinePausedAt`
+  timestamp when stopped. Terminal runs keep the projection frozen at their immutable terminal
+  transition instant across any later cleanup or checkout acknowledgement. Optional per-gate
+  timeouts are not part of this issue.
+  `attemptMs` bounds each attempt (ceiling 8 hours; the 30-minute example above is a valid
   narrower value) and may be narrowed per call by `timeoutMs`; `compileMs`, `evalCpuMs`,
   `evalWallMs`, `helperMemoryBytes` bound the supervised helper. `maxWorkersPerHome` is shared by
   every run on the daemon.

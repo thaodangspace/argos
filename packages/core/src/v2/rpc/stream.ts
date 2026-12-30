@@ -254,9 +254,10 @@ function snapshotFrame(
   state: RunStateEnvelope,
   history: V2HistoryDocumentValue | undefined,
   gates: readonly GateDocumentValue[],
-  checkout?: V2RunCheckoutDiagnostic,
+  checkout: V2RunCheckoutDiagnostic | undefined,
+  now: number,
 ): WatchFrame {
-  const detail: RunDetail = buildRunDetail(source, state, history, gates, checkout);
+  const detail: RunDetail = buildRunDetail(source, state, history, gates, checkout, now);
   return parseStrictResult(
     WatchSnapshotResultSchema,
     {
@@ -326,7 +327,14 @@ export async function streamRunWatch(
 
     if (parsed.snapshot === true) {
       const ok = await emit(
-        snapshotFrame(source, state, initial.history, initial.gates, initial.checkout),
+        snapshotFrame(
+          source,
+          state,
+          initial.history,
+          initial.gates,
+          initial.checkout,
+          host.now?.() ?? Date.now(),
+        ),
       );
       if (!ok) return;
     } else {

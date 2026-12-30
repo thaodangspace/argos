@@ -35,6 +35,15 @@ comes earlier. The durable attempt keeps its original start time and effective l
 daemon restart, and pre-#53 artifacts lacking `features.agentOptionsTimeoutMs` ignore an extra
 agent `timeoutMs` option property for legacy replay.
 
+**Gate-only deadline pause (issue #54).** The run deadline clock stops only while the run waits
+exclusively for gates and resumes at the decision with the same remaining work budget; the pause
+marker is durable across daemon restart. Workers, commands and sleeps keep the clock running even
+while a gate is open in another branch. `argos status` reports `deadlineRemainingMs`, the
+effective `deadlineAt`, and the stopped-clock state (`deadlinePaused`/`deadlinePausedAt`).
+Terminal runs freeze their deadline projection at the immutable terminal transition instant;
+later cleanup or checkout acknowledgement does not move it. Optional per-gate timeouts are out of
+scope for this change.
+
 **Operator-approved commands (`ctx.exec`, issue #51).** The operator may declare
 `commands` in `policy.json` (`argv`, `timeoutMs`, `write`, optional `allowArgs` default false).
 The daemon spawns the frozen `argv` directly without a shell from the run's project root (or the

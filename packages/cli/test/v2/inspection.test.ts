@@ -607,6 +607,72 @@ describe("v2 Phase 14 CLI wait until and failed status", () => {
     expect(invalid.calls).toHaveLength(0);
   });
 
+  it("shows remaining deadline time and a stopped gate-only clock in status output", async () => {
+    const pausedRun = {
+      run: {
+        runId: "run-paused",
+        status: "waiting",
+        createdAt: 100,
+        updatedAt: 200,
+        cursor: 3,
+        deadlineAt: 1100,
+        deadlineRemainingMs: 900,
+        deadlinePaused: true,
+        deadlinePausedAt: 200,
+        suspensionReason: null,
+        operations: [],
+        attempts: [],
+        unresolvedWorkers: [],
+        gates: [],
+      },
+    };
+    const daemon = fakeDaemon(() => pausedRun);
+    const jsonIo = captureIo();
+    expect(
+      await runStatusCommand(["run-paused", "--json"], jsonIo.io, {
+        callDaemon: daemon.callDaemon as never,
+      }),
+    ).toBe(0);
+    expect(JSON.parse(jsonIo.stdout)).toEqual(pausedRun);
+    const humanIo = captureIo();
+    expect(
+      await runStatusCommand(["run-paused"], humanIo.io, {
+        callDaemon: fakeDaemon(() => pausedRun).callDaemon as never,
+      }),
+    ).toBe(0);
+    expect(humanIo.stdout).toContain("run run-paused waiting");
+    expect(humanIo.stdout).toContain("deadline at=1100 remainingMs=900 clock=stopped pausedAt=200");
+  });
+
+  it("shows a stopped deadline clock with frozen remaining time for terminal status", async () => {
+    const terminalRun = {
+      run: {
+        runId: "run-completed",
+        status: "completed",
+        createdAt: 100,
+        updatedAt: 200,
+        cursor: 4,
+        deadlineAt: 1100,
+        deadlineRemainingMs: 900,
+        deadlinePaused: false,
+        suspensionReason: null,
+        operations: [],
+        attempts: [],
+        unresolvedWorkers: [],
+        gates: [],
+      },
+    };
+    const humanIo = captureIo();
+    expect(
+      await runStatusCommand(["run-completed"], humanIo.io, {
+        callDaemon: fakeDaemon(() => terminalRun).callDaemon as never,
+      }),
+    ).toBe(0);
+    expect(humanIo.stdout).toContain("run run-completed completed");
+    expect(humanIo.stdout).toContain("deadline at=1100 remainingMs=900 clock=stopped");
+    expect(humanIo.stdout).not.toContain("clock=running");
+  });
+
   it("keeps a failed status readable with exit 0 in JSON and human output without replay data", async () => {
     const failedRun = {
       run: {

@@ -243,7 +243,10 @@ usage/validation, `3` daemon/auth, `4` wait timeout. `status` exits 0 for a read
   a conflicting second decision returns `gate_already_decided`. A decision is workflow logic, not a
   security approval; an author or worker with the same token can decide.
 - `ctx.sleep(ms)` records one absolute wake instant; restart settles overdue waits at the original
-  instant. The run's absolute deadline includes sleeps and gates; waits never extend it.
+  instant. The run deadline clock stops only while the run waits exclusively for gates and
+  restarts with the same remaining time after the decision; sleeps, workers and commands keep the
+  clock running (also beside an open gate in another branch), and sleeps never reset it. `argos
+  status` shows `deadlineRemainingMs` and the stopped-clock state (`deadlinePaused`/`deadlinePausedAt`).
 - `argos wait <runId> --until gate-or-terminal --timeout 5m --json` returns on a pending gate,
   suspension or terminal state; `--timeout` exits 4 without changing the run.
 - `argos watch <runId> --jsonl` emits bounded committed events with monotonic per-run cursors.

@@ -291,6 +291,10 @@ async function statusOf(fixture: Fixture, runId: string) {
       readonly runId: string;
       readonly status: string;
       readonly updatedAt: number;
+      readonly deadlineAt?: number | null;
+      readonly deadlineRemainingMs?: number;
+      readonly deadlinePaused?: boolean;
+      readonly deadlinePausedAt?: number;
       readonly failure: { readonly code: string } | null;
       readonly result?: { readonly value: unknown };
       readonly gates?: readonly Record<string, unknown>[];
@@ -660,6 +664,11 @@ describe("v2 Phase 13 E2E waits", () => {
         status: "pending",
         gateId: gate.gateId,
       });
+      expect(waiting.deadlinePaused).toBe(true);
+      expect(typeof waiting.deadlinePausedAt).toBe("number");
+      expect(waiting.deadlineRemainingMs).toBeGreaterThan(0);
+      const pausedRemaining = waiting.deadlineRemainingMs;
+      const pausedAt = waiting.deadlinePausedAt;
       const pid = await daemonPid(fixture);
       await stopDaemon(fixture);
       expect(pidAlive(pid)).toBe(false);
@@ -668,7 +677,11 @@ describe("v2 Phase 13 E2E waits", () => {
       const restoredGates = await gateList(fixture);
       expect(restoredGates).toHaveLength(1);
       expect(restoredGates[0]?.gateId).toBe(gate.gateId);
-      expect((await statusOf(fixture, admitted.runId)).status).toBe("waiting");
+      const restoredStatus = await statusOf(fixture, admitted.runId);
+      expect(restoredStatus.status).toBe("waiting");
+      expect(restoredStatus.deadlinePaused).toBe(true);
+      expect(restoredStatus.deadlinePausedAt).toBe(pausedAt);
+      expect(restoredStatus.deadlineRemainingMs).toBe(pausedRemaining);
       const restartedPid = await daemonPid(fixture);
       expect(restartedPid).not.toBe(pid);
 

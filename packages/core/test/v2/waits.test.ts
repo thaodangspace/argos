@@ -39,8 +39,9 @@ import {
   receiptKey,
   validateReceiptDocument,
 } from "../../src/v2/durable/receipts.js";
+import { validateHistoryDocument } from "../../src/v2/durable/history.js";
 import { handleRunsRpc } from "../../src/v2/rpc/runs.js";
-import type { RunDetail } from "../../src/v2/rpc/protocol.js";
+import type { RunDetail, RunSummary } from "../../src/v2/rpc/protocol.js";
 import type {
   V2EvaluateRequest,
   V2EvaluateResult,
@@ -300,6 +301,192 @@ function sleepEvaluator(ms: number): V2WorkflowEvaluator {
   };
 }
 
+function gateThenSleepEvaluator(sleepMs: number): V2WorkflowEvaluator {
+  return async (request) => {
+    const gate = request.history.find((entry) => entry.branchPath === "" && entry.ordinal === 0);
+    if (gate === undefined) {
+      return resultFor(request, {
+        kind: "blocked",
+        consumed: [],
+        pendingKeys: [],
+        commands: [
+          {
+            kind: "gate",
+            branchPath: "",
+            ordinal: 0,
+            args: { question: "Wait three days?", choices: ["yes", "no"] },
+            schema: null,
+          },
+        ],
+      });
+    }
+    const gateTrace = traceOf(gate);
+    if (gate.status === "pending") {
+      return resultFor(request, {
+        kind: "blocked",
+        consumed: [gateTrace],
+        pendingKeys: [gate.key],
+        commands: [],
+      });
+    }
+    if (gate.status === "failed") {
+      return resultFor(request, {
+        kind: "operation_failure",
+        consumed: [gateTrace],
+        failure: gate.failure ?? { code: "operation_failed", message: "gate failed" },
+      });
+    }
+    const sleep = request.history.find((entry) => entry.branchPath === "" && entry.ordinal === 1);
+    if (sleep === undefined) {
+      return resultFor(request, {
+        kind: "blocked",
+        consumed: [gateTrace],
+        pendingKeys: [],
+        commands: [
+          {
+            kind: "sleep",
+            branchPath: "",
+            ordinal: 1,
+            args: { ms: sleepMs },
+            schema: null,
+          },
+        ],
+      });
+    }
+    const sleepTrace = traceOf(sleep);
+    if (sleep.status === "pending") {
+      return resultFor(request, {
+        kind: "blocked",
+        consumed: [gateTrace, sleepTrace],
+        pendingKeys: [sleep.key],
+        commands: [],
+      });
+    }
+    if (sleep.status === "failed") {
+      return resultFor(request, {
+        kind: "operation_failure",
+        consumed: [gateTrace, sleepTrace],
+        failure: sleep.failure ?? { code: "operation_failed", message: "sleep failed" },
+      });
+    }
+    return resultFor(request, {
+      kind: "complete",
+      consumed: [gateTrace, sleepTrace],
+      result: { decision: gate.result, slept: true },
+    });
+  };
+}
+
+function parallelGateSleepEvaluator(sleepMs: number): V2WorkflowEvaluator {
+  return async (request) => {
+    const container = request.history.find((entry) => entry.branchPath === "" && entry.ordinal === 0);
+    if (container === undefined) {
+      return resultFor(request, {
+        kind: "blocked",
+        consumed: [],
+        pendingKeys: [],
+        commands: [
+          {
+            kind: "parallel",
+            branchPath: "",
+            ordinal: 0,
+            args: { items: ["gate", "sleep"], concurrency: 2 } as never,
+            schema: null,
+          },
+        ],
+      });
+    }
+    const gate = request.history.find((entry) => entry.branchPath === "0.0" && entry.ordinal === 0);
+    const sleep = request.history.find((entry) => entry.branchPath === "0.1" && entry.ordinal === 0);
+    const consumed = request.history.map(traceOf);
+    const commands: Extract<ReplayOutcome, { kind: "blocked" }>["commands"] = [];
+    if (gate === undefined) {
+      commands.push({
+        kind: "gate",
+        branchPath: "0.0",
+        ordinal: 0,
+        args: { question: "Proceed?", choices: ["yes", "no"] },
+        schema: null,
+      });
+    }
+    if (sleep === undefined) {
+      commands.push({
+        kind: "sleep",
+        branchPath: "0.1",
+        ordinal: 0,
+        args: { ms: sleepMs },
+        schema: null,
+      });
+    }
+    const pendingKeys = request.history
+      .filter((entry) => entry.kind !== "parallel" && entry.status === "pending")
+      .map((entry) => entry.key);
+    if (commands.length > 0 || pendingKeys.length > 0) {
+      return resultFor(request, { kind: "blocked", consumed, pendingKeys, commands });
+    }
+    return resultFor(request, { kind: "complete", consumed, result: { done: true } });
+  };
+}
+
+function parallelGatesEvaluator(): V2WorkflowEvaluator {
+  return async (request) => {
+    const container = request.history.find((entry) => entry.branchPath === "" && entry.ordinal === 0);
+    if (container === undefined) {
+      return resultFor(request, {
+        kind: "blocked",
+        consumed: [],
+        pendingKeys: [],
+        commands: [
+          {
+            kind: "parallel",
+            branchPath: "",
+            ordinal: 0,
+            args: { items: ["gate", "gate"], concurrency: 2 } as never,
+            schema: null,
+          },
+        ],
+      });
+    }
+    const firstGate = request.history.find(
+      (entry) => entry.branchPath === "0.0" && entry.ordinal === 0,
+    );
+    const secondGate = request.history.find(
+      (entry) => entry.branchPath === "0.1" && entry.ordinal === 0,
+    );
+    const commands: Extract<ReplayOutcome, { kind: "blocked" }>["commands"] = [];
+    if (firstGate === undefined) {
+      commands.push({
+        kind: "gate",
+        branchPath: "0.0",
+        ordinal: 0,
+        args: { question: "First parallel gate?", choices: ["yes", "no"] },
+        schema: null,
+      });
+    }
+    if (secondGate === undefined) {
+      commands.push({
+        kind: "gate",
+        branchPath: "0.1",
+        ordinal: 0,
+        args: { question: "Second parallel gate?", choices: ["yes", "no"] },
+        schema: null,
+      });
+    }
+    const consumed = request.history.map(traceOf);
+    const pendingKeys = request.history
+      .filter((entry) => entry.kind !== "parallel" && entry.status === "pending")
+      .map((entry) => entry.key);
+    if (commands.length > 0 || pendingKeys.length > 0) {
+      return resultFor(request, { kind: "blocked", consumed, pendingKeys, commands });
+    }
+    return resultFor(request, {
+      kind: "complete",
+      consumed,
+      result: { results: [firstGate?.result, secondGate?.result] },
+    });
+  };
+}
+
 function parallelWaitEvaluator(waitKind: "gate" | "sleep", sleepMs = 1000): V2WorkflowEvaluator {
   return async (request) => {
     const container = request.history.find((entry) => entry.branchPath === "" && entry.ordinal === 0);
@@ -473,6 +660,16 @@ async function waitForStatus(
     return false;
   }, `status ${statuses.join("|")}`);
   return found as NonNullable<Awaited<ReturnType<V2Host["getRunState"]>>>;
+}
+
+async function statusDetail(
+  host: V2Host,
+  runId: string,
+): Promise<RunDetail> {
+  const result = (await handleRunsRpc("run.status", { runId }, host)) as {
+    readonly run: RunDetail;
+  };
+  return result.run;
 }
 
 async function waitForHistory(
@@ -1018,8 +1215,486 @@ describe("v2 Phase 13 sleep and simultaneous branches", () => {
     }
   });
 });
+describe("issue #54 durable gate-only deadline pause", () => {
+  const DAY = 86_400_000;
+
+  it("keeps the remaining work budget across a three-day gate wait and shows the stopped clock in status", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 10_000 } });
+    const clock = new ControlledClock(NOW);
+    const host = await openHost(fixture, {
+      evaluator: gateThenSleepEvaluator(60_000),
+      clock,
+    });
+    const admitted = await host.admit(request(fixture, "req-gate-three-days"));
+    const gateHistory = await waitForHistory(
+      host,
+      admitted.runId,
+      (value) => value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "pending gate",
+    );
+    const gateId = gateHistory.entries[0]?.gateId as string;
+    expect(gateHistory.deadlineAt).toBe(NOW + 10_000);
+    expect(gateHistory.deadlinePausedAt).toBe(NOW);
+    const pausedBefore = await statusDetail(host, admitted.runId);
+    expect(pausedBefore.status).toBe("waiting");
+    expect(pausedBefore).toMatchObject({
+      deadlinePaused: true,
+      deadlinePausedAt: NOW,
+      deadlineRemainingMs: 10_000,
+    });
+
+    clock.advance(3 * DAY);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const pausedAfterWait = await statusDetail(host, admitted.runId);
+    expect(pausedAfterWait.status).toBe("waiting");
+    expect(pausedAfterWait).toMatchObject({
+      deadlineAt: NOW + 3 * DAY + 10_000,
+      deadlinePaused: true,
+      deadlinePausedAt: NOW,
+      deadlineRemainingMs: 10_000,
+    });
+
+    // The original absolute deadline has long passed, but the gate-only clock is stopped.
+    const receipt = await host.decideGate(admitted.runId, gateId, "yes", {
+      clientRequestId: "three-day-decide",
+    });
+    expect(receipt.decidedAt).toBe(NOW + 3 * DAY);
+    const sleepHistory = await waitForHistory(
+      host,
+      admitted.runId,
+      (value) => value.entries.some((entry) => entry.kind === "sleep" && entry.status === "pending"),
+      "continuation sleep",
+    );
+    expect(sleepHistory.deadlineAt).toBe(NOW + 3 * DAY + 10_000);
+    expect(sleepHistory.deadlinePausedAt).toBeUndefined();
+    const resumed = await statusDetail(host, admitted.runId);
+    expect(resumed).toMatchObject({
+      status: "waiting",
+      deadlinePaused: false,
+      deadlineRemainingMs: 10_000,
+    });
+
+    clock.advance(9_999);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect((await statusDetail(host, admitted.runId)).deadlineRemainingMs).toBe(1);
+    expect((await host.getRunState(admitted.runId))?.status).toBe("waiting");
+    clock.advance(1);
+    const failed = await waitForStatus(host, admitted.runId, ["failed"]);
+    expect(failed.failure?.code).toBe("run_deadline_exceeded");
+    await closeHost(host);
+  });
+
+  it("preserves the same pause and remaining time across daemon stop and reopen", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 10_000 } });
+    const clock = new ControlledClock(NOW);
+    const first = await openHost(fixture, {
+      evaluator: gateThenSleepEvaluator(60_000),
+      clock,
+    });
+    const admitted = await first.admit(request(fixture, "req-gate-restart"));
+    const gateHistory = await waitForHistory(
+      first,
+      admitted.runId,
+      (value) => value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "pending gate",
+    );
+    const gateId = gateHistory.entries[0]?.gateId as string;
+    expect(gateHistory.deadlinePausedAt).toBe(NOW);
+    clock.advance(2_000);
+    expect((await statusDetail(first, admitted.runId)).deadlineRemainingMs).toBe(10_000);
+    await closeHost(first);
+
+    clock.advance(3 * DAY);
+    const second = await openHost(fixture, {
+      evaluator: gateThenSleepEvaluator(60_000),
+      clock,
+    });
+    await waitForHistory(
+      second,
+      admitted.runId,
+      (value) =>
+        value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "restored pending gate",
+    );
+    const restored = await statusDetail(second, admitted.runId);
+    expect(restored).toMatchObject({
+      status: "waiting",
+      deadlinePaused: true,
+      deadlinePausedAt: NOW,
+      deadlineRemainingMs: 10_000,
+    });
+
+    await second.decideGate(admitted.runId, gateId, "yes", {
+      clientRequestId: "restart-decide",
+    });
+    const sleepHistory = await waitForHistory(
+      second,
+      admitted.runId,
+      (value) => value.entries.some((entry) => entry.kind === "sleep" && entry.status === "pending"),
+      "continuation sleep after reopen",
+    );
+    expect(sleepHistory.deadlineAt).toBe(NOW + 3 * DAY + 2_000 + 10_000);
+    expect(sleepHistory.deadlinePausedAt).toBeUndefined();
+    expect((await statusDetail(second, admitted.runId))).toMatchObject({
+      deadlinePaused: false,
+      deadlineRemainingMs: 10_000,
+    });
+    clock.advance(9_999);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect((await second.getRunState(admitted.runId))?.status).toBe("waiting");
+    clock.advance(1);
+    const failed = await waitForStatus(second, admitted.runId, ["failed"]);
+    expect(failed.failure?.code).toBe("run_deadline_exceeded");
+    await closeHost(second);
+  });
+
+  it("keeps the pause after one parallel gate decision when stopping before the root turn, then resumes after three days", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 10_000 } });
+    const clock = new ControlledClock(NOW);
+    const first = await openHost(fixture, { evaluator: parallelGatesEvaluator(), clock });
+    const admitted = await first.admit(request(fixture, "req-parallel-gates-stop"));
+    const gateHistory = await waitForHistory(
+      first,
+      admitted.runId,
+      (value) =>
+        value.status === "waiting" &&
+        value.deadlinePausedAt === NOW &&
+        value.entries.filter((entry) => entry.kind === "gate" && entry.status === "pending")
+          .length === 2,
+      "two pending parallel gates",
+    );
+    expect(gateHistory.deadlineAt).toBe(NOW + 10_000);
+    const gates = gateHistory.entries.filter((entry) => entry.kind === "gate");
+    const firstGateId = gates[0]?.gateId as string;
+    const secondGateId = gates[1]?.gateId as string;
+    const firstDecision = await first.decideGate(admitted.runId, firstGateId, "yes", {
+      clientRequestId: "parallel-first",
+    });
+    expect(firstDecision.decision).toBe("yes");
+    const afterDecision = await first.getHistory(admitted.runId);
+    expect(afterDecision?.deadlinePausedAt).toBe(NOW);
+    expect(afterDecision?.deadlineAt).toBe(NOW + 10_000);
+    expect(
+      afterDecision?.entries.find((entry) => entry.gateId === firstGateId)?.status,
+    ).toBe("settled");
+    expect(
+      afterDecision?.entries.find((entry) => entry.gateId === secondGateId)?.status,
+    ).toBe("pending");
+    await closeHost(first);
+
+    clock.advance(3 * DAY);
+    const second = await openHost(fixture, { evaluator: parallelGatesEvaluator(), clock });
+    const restored = await waitForHistory(
+      second,
+      admitted.runId,
+      (value) =>
+        value.status === "waiting" &&
+        value.deadlinePausedAt === NOW &&
+        value.entries.some(
+          (entry) => entry.gateId === secondGateId && entry.status === "pending",
+        ),
+      "restored second pending gate",
+    );
+    expect(restored.deadlineAt).toBe(NOW + 10_000);
+    expect(await statusDetail(second, admitted.runId)).toMatchObject({
+      status: "waiting",
+      deadlineAt: NOW + 3 * DAY + 10_000,
+      deadlinePaused: true,
+      deadlinePausedAt: NOW,
+      deadlineRemainingMs: 10_000,
+    });
+
+    const secondDecision = await second.decideGate(admitted.runId, secondGateId, "no", {
+      clientRequestId: "parallel-second",
+    });
+    expect(secondDecision.decision).toBe("no");
+    const completed = await waitForStatus(second, admitted.runId, ["completed"]);
+    expect(completed.result?.value).toEqual({ results: ["yes", "no"] });
+    const finalHistory = await waitForHistory(
+      second,
+      admitted.runId,
+      (value) => value.status === "completed" && value.deadlinePausedAt === undefined,
+      "completed parallel gates",
+    );
+    expect(finalHistory.deadlineAt).toBe(NOW + 3 * DAY + 10_000);
+    await closeHost(second);
+  });
+
+  it("freezes terminal deadline remaining time at the terminal transition in detail and list summaries", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 10_000 } });
+    const clock = new ControlledClock(NOW);
+    const host = await openHost(fixture, { evaluator: gateEvaluator(), clock });
+    const admitted = await host.admit(request(fixture, "req-terminal-deadline-freeze"));
+    const paused = await waitForHistory(
+      host,
+      admitted.runId,
+      (value) =>
+        value.deadlinePausedAt === NOW &&
+        value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "paused gate before terminal transition",
+    );
+    clock.advance(1_000);
+    await host.decideGate(admitted.runId, paused.entries[0]?.gateId as string, "accept", {
+      clientRequestId: "terminal-deadline-freeze",
+    });
+    await waitForStatus(host, admitted.runId, ["completed"]);
+    const history = await waitForHistory(
+      host,
+      admitted.runId,
+      (value) => value.status === "completed",
+      "completed frozen history",
+    );
+    expect(history.deadlinePausedAt).toBeUndefined();
+    expect(history.deadlineAt).toBe(NOW + 11_000);
+    expect(await statusDetail(host, admitted.runId)).toMatchObject({
+      status: "completed",
+      deadlineAt: NOW + 11_000,
+      deadlinePaused: false,
+      deadlineRemainingMs: 10_000,
+    });
+    const summary = async (): Promise<RunSummary | undefined> => {
+      const listed = (await handleRunsRpc("run.list", {}, host)) as {
+        readonly runs: readonly RunSummary[];
+      };
+      return listed.runs.find((run) => run.runId === admitted.runId);
+    };
+    expect(await summary()).toMatchObject({
+      status: "completed",
+      deadlineAt: NOW + 11_000,
+      deadlinePaused: false,
+      deadlineRemainingMs: 10_000,
+    });
+
+    clock.advance(5 * DAY);
+    expect(await statusDetail(host, admitted.runId)).toMatchObject({
+      status: "completed",
+      deadlineAt: NOW + 11_000,
+      deadlinePaused: false,
+      deadlineRemainingMs: 10_000,
+    });
+    expect(await summary()).toMatchObject({
+      status: "completed",
+      deadlineAt: NOW + 11_000,
+      deadlinePaused: false,
+      deadlineRemainingMs: 10_000,
+    });
+    await closeHost(host);
+  });
+
+  it("rejects malformed histories with a pause marker on terminal or non-gate pending states", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 10_000 } });
+    const clock = new ControlledClock(NOW);
+    const host = await openHost(fixture, { evaluator: gateThenSleepEvaluator(60_000), clock });
+    const admitted = await host.admit(request(fixture, "req-malformed-pause"));
+    const paused = await waitForHistory(
+      host,
+      admitted.runId,
+      (value) =>
+        value.deadlinePausedAt === NOW &&
+        value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "valid paused gate history",
+    );
+    expect(validateHistoryDocument(JSON.parse(JSON.stringify(paused)) as unknown, admitted.runId)).toEqual(
+      paused,
+    );
+    const clone = (): Record<string, unknown> =>
+      JSON.parse(JSON.stringify(paused)) as Record<string, unknown>;
+    for (const status of ["completed", "failed", "cancelled"] as const) {
+      const malformed = clone();
+      malformed["status"] = status;
+      if (status === "completed") malformed["result"] = { ok: true };
+      if (status === "failed") {
+        malformed["failure"] = { code: "workflow_error", message: "failed" };
+      }
+      if (status === "cancelled") malformed["fence"] = { cancelled: true, at: NOW };
+      expectInvalidState(() => validateHistoryDocument(malformed, admitted.runId));
+    }
+    const noPending = clone();
+    noPending["entries"] = [];
+    expectInvalidState(() => validateHistoryDocument(noPending, admitted.runId));
+    await closeHost(host);
+
+    const mixedFixture = makeFixture({ limits: { runDeadlineMs: 10_000 } });
+    const mixedClock = new ControlledClock(NOW);
+    const mixedHost = await openHost(mixedFixture, {
+      evaluator: parallelGateSleepEvaluator(60_000),
+      clock: mixedClock,
+    });
+    const mixedRun = await mixedHost.admit(request(mixedFixture, "req-malformed-pause-mixed"));
+    const mixed = await waitForHistory(
+      mixedHost,
+      mixedRun.runId,
+      (value) =>
+        value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending") &&
+        value.entries.some((entry) => entry.kind === "sleep" && entry.status === "pending"),
+      "pending gate and sleep history",
+    );
+    expect(mixed.deadlinePausedAt).toBeUndefined();
+    const malformedMixed = {
+      ...(JSON.parse(JSON.stringify(mixed)) as Record<string, unknown>),
+      deadlinePausedAt: NOW,
+    };
+    expectInvalidState(() => validateHistoryDocument(malformedMixed, mixedRun.runId));
+    await closeHost(mixedHost);
+  });
+
+  it("keeps the clock running while a worker is active beside a pending gate, then pauses when only the gate remains", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 10_000 } });
+    const clock = new ControlledClock(NOW);
+    let releaseWorker: (() => void) | undefined;
+    let workerEntered = false;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    const worker: TestWorkerPort = createTestWorkerPort({
+      executor: "hc",
+      beforeEffect: async () => {
+        workerEntered = true;
+        await workerGate;
+      },
+      respond: async () => ({ status: "settled", value: { ok: true } }),
+    });
+    const host = await openHost(fixture, {
+      evaluator: parallelWaitEvaluator("gate"),
+      clock,
+      adapters: { hc: worker },
+    });
+    const admitted = await host.admit(request(fixture, "req-gate-active-worker"));
+    const history = await waitForHistory(
+      host,
+      admitted.runId,
+      (value) =>
+        value.entries.some((entry) => entry.kind === "gate") &&
+        value.entries.some((entry) => entry.kind === "agent"),
+      "gate and agent history",
+    );
+    await flushUntil(() => workerEntered, "active worker entry");
+    expect(history.deadlinePausedAt).toBeUndefined();
+    clock.advance(600);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const running = await statusDetail(host, admitted.runId);
+    expect(running).toMatchObject({
+      status: "running",
+      deadlinePaused: false,
+      deadlineRemainingMs: 9_400,
+    });
+
+    releaseWorker?.();
+    const waiting = await waitForStatus(host, admitted.runId, ["waiting"]);
+    expect(waiting.status).toBe("waiting");
+    const pausedHistory = await host.getHistory(admitted.runId);
+    expect(pausedHistory?.deadlinePausedAt).toBe(NOW + 600);
+    expect(pausedHistory?.deadlineAt).toBe(NOW + 10_000);
+    const paused = await statusDetail(host, admitted.runId);
+    expect(paused).toMatchObject({
+      status: "waiting",
+      deadlinePaused: true,
+      deadlinePausedAt: NOW + 600,
+      deadlineRemainingMs: 9_400,
+    });
+    clock.advance(3 * DAY);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(await statusDetail(host, admitted.runId)).toMatchObject({
+      deadlinePaused: true,
+      deadlinePausedAt: NOW + 600,
+      deadlineRemainingMs: 9_400,
+    });
+    const gateEntry = pausedHistory?.entries.find((entry) => entry.kind === "gate");
+    await host.decideGate(admitted.runId, gateEntry?.gateId as string, "yes", {
+      clientRequestId: "parallel-decide",
+    });
+    const completed = await waitForStatus(host, admitted.runId, ["completed"]);
+    expect(completed.result?.value).toEqual({ results: ["yes", { ok: true }] });
+    await closeHost(host);
+  });
+
+  it("cancels a paused gate-only wait, wakes the gate child and leaves the deadline valid", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 10_000 } });
+    const clock = new ControlledClock(NOW);
+    const host = await openHost(fixture, {
+      evaluator: gateThenSleepEvaluator(60_000),
+      clock,
+    });
+    const admitted = await host.admit(request(fixture, "req-gate-cancel"));
+    const history = await waitForHistory(
+      host,
+      admitted.runId,
+      (value) => value.entries.some((entry) => entry.kind === "gate" && entry.status === "pending"),
+      "pending gate",
+    );
+    const childId = history.entries[0]?.childTaskId as string;
+    clock.advance(3 * DAY);
+    await host.cancel(admitted.runId);
+    await flushUntil(async () => {
+      const child = await host.getTaskRecord(childId);
+      return child?.state.status === "terminal";
+    }, "cancelled gate child terminal");
+    expect((await host.getRunState(admitted.runId))?.status).toBe("cancelled");
+    await expectReject(
+      host.decideGate(admitted.runId, history.entries[0]?.gateId as string, "yes"),
+      "run_terminal",
+    );
+    await closeHost(host);
+  });
+
+  it("still expires the run deadline when a gate is open beside a non-gate wait or hung worker", async () => {
+    const fixture = makeFixture({ limits: { runDeadlineMs: 1_000 } });
+    const clock = new ControlledClock(NOW);
+    const host = await openHost(fixture, {
+      evaluator: parallelWaitEvaluator("gate"),
+      clock,
+      adapters: {
+        hc: createTestWorkerPort({
+          executor: "hc",
+          beforeEffect: async () => {
+            await new Promise<void>(() => undefined);
+          },
+          respond: async () => ({ status: "settled", value: { ok: true } }),
+        }),
+      },
+    });
+    const admitted = await host.admit(request(fixture, "req-gate-hung-worker"));
+    await waitForHistory(
+      host,
+      admitted.runId,
+      (value) =>
+        value.entries.some((entry) => entry.kind === "gate") &&
+        value.entries.some((entry) => entry.kind === "agent"),
+      "gate and hung agent history",
+    );
+    clock.advance(1_000);
+    const failed = await waitForStatus(host, admitted.runId, ["failed"]);
+    expect(failed.failure?.code).toBe("run_deadline_exceeded");
+    const history = await host.getHistory(admitted.runId);
+    expect(history?.deadlinePausedAt).toBeUndefined();
+    await closeHost(host);
+
+    const sleepFixture = makeFixture({ limits: { runDeadlineMs: 1_000 } });
+    const sleepClock = new ControlledClock(NOW);
+    const sleepHost = await openHost(sleepFixture, {
+      evaluator: parallelGateSleepEvaluator(60_000),
+      clock: sleepClock,
+    });
+    const sleepRun = await sleepHost.admit(request(sleepFixture, "req-gate-sleep-deadline"));
+    await waitForHistory(
+      sleepHost,
+      sleepRun.runId,
+      (value) =>
+        value.status === "waiting" &&
+        value.entries.some((entry) => entry.kind === "gate") &&
+        value.entries.some((entry) => entry.kind === "sleep"),
+      "gate and sleep history",
+    );
+    sleepClock.advance(1_000);
+    const sleepFailed = await waitForStatus(sleepHost, sleepRun.runId, ["failed"]);
+    expect(sleepFailed.failure?.code).toBe("run_deadline_exceeded");
+    expect((await sleepHost.getHistory(sleepRun.runId))?.deadlinePausedAt).toBeUndefined();
+    await closeHost(sleepHost);
+  });
+});
+
 describe("v2 Phase 13 decisive gate windows, inspection consistency and persisted validation", () => {
-  it("rejects decisions at the run deadline and after a fatal fence without signals, history, events or receipts, and keeps prior replay", async () => {
+  it("allows gate-only decisions past the original deadline, rejects decisions while another wait keeps the clock running, and guards a fatal fence without writes", async () => {
     const fixture = makeFixture({ limits: { runDeadlineMs: 5_000 } });
     let now = NOW;
     const clock: V2Clock = { now: () => now, setTimer: () => () => undefined };
@@ -1033,20 +1708,63 @@ describe("v2 Phase 13 decisive gate windows, inspection consistency and persiste
     );
     const entry = history.entries[0];
     const gateId = entry?.gateId as string;
-    const childBefore = JSON.stringify(await host.getTaskRecord(entry?.childTaskId as string));
-    const eventsBefore = JSON.stringify(await host.getEvents(admitted.runId));
-    const historyBefore = JSON.stringify(history);
     now = NOW + 5_000;
+    const allowed = await host.decideGate(admitted.runId, gateId, "accept", {
+      clientRequestId: "deadline-allowed",
+    });
+    expect(allowed.decision).toBe("accept");
+    const completed = await waitForStatus(host, admitted.runId, ["completed"]);
+    expect(completed.result?.value).toEqual({ decision: "accept" });
+    const extended = await host.getHistory(admitted.runId);
+    expect(extended?.deadlineAt).toBe(NOW + 10_000);
+    expect(extended?.deadlinePausedAt).toBeUndefined();
+    await closeHost(host);
+
+    // A pending sleep keeps the clock running, so a gate decision at the stale deadline is refused
+    // without mutating history, events, gate state or receipts.
+    const runningFixture = makeFixture({ limits: { runDeadlineMs: 5_000 } });
+    let runningNow = NOW;
+    const runningHost = await openHost(runningFixture, {
+      evaluator: parallelGateSleepEvaluator(60_000),
+      clock: { now: () => runningNow, setTimer: () => () => undefined },
+    });
+    const runningRun = await runningHost.admit(
+      request(runningFixture, "req-gate-running-deadline"),
+    );
+    const runningHistory = await waitForHistory(
+      runningHost,
+      runningRun.runId,
+      (value) =>
+        value.entries.some((candidate) => candidate.kind === "gate" && candidate.status === "pending") &&
+        value.entries.some((candidate) => candidate.kind === "sleep" && candidate.status === "pending"),
+      "gate and sleep entry",
+    );
+    const runningGate = runningHistory.entries.find((candidate) => candidate.kind === "gate");
+    const runningGateId = runningGate?.gateId as string;
+    const runningChildBefore = JSON.stringify(
+      await runningHost.getTaskRecord(runningGate?.childTaskId as string),
+    );
+    const runningEventsBefore = JSON.stringify(await runningHost.getEvents(runningRun.runId));
+    const runningHistoryBefore = JSON.stringify(runningHistory);
+    runningNow = NOW + 5_000;
     await expectReject(
-      host.decideGate(admitted.runId, gateId, "accept", { clientRequestId: "deadline-denied" }),
+      runningHost.decideGate(runningRun.runId, runningGateId, "yes", {
+        clientRequestId: "running-deadline-denied",
+      }),
       "run_deadline_exceeded",
     );
-    expect((await host.getGate(admitted.runId, gateId))?.status).toBe("pending");
-    expect(await host.getGateReceipt("deadline-denied")).toBeUndefined();
-    expect(JSON.stringify(await host.getHistory(admitted.runId))).toBe(historyBefore);
-    expect(JSON.stringify(await host.getEvents(admitted.runId))).toBe(eventsBefore);
-    expect(JSON.stringify(await host.getTaskRecord(entry?.childTaskId as string))).toBe(childBefore);
-    await closeHost(host);
+    expect((await runningHost.getGate(runningRun.runId, runningGateId))?.status).toBe("pending");
+    expect(await runningHost.getGateReceipt("running-deadline-denied")).toBeUndefined();
+    expect(JSON.stringify(await runningHost.getHistory(runningRun.runId))).toBe(
+      runningHistoryBefore,
+    );
+    expect(JSON.stringify(await runningHost.getEvents(runningRun.runId))).toBe(
+      runningEventsBefore,
+    );
+    expect(
+      JSON.stringify(await runningHost.getTaskRecord(runningGate?.childTaskId as string)),
+    ).toBe(runningChildBefore);
+    await closeHost(runningHost);
 
     const replayFixture = makeFixture({ limits: { runDeadlineMs: 5_000 } });
     let replayNow = NOW;
@@ -1521,7 +2239,7 @@ describe("v2 Phase 14 deadline notifications", () => {
               kind: "parallel",
               branchPath: "",
               ordinal: 0,
-              args: { items: ["agent", "gate"], concurrency: 2 } as never,
+              args: { items: ["agent", "sleep"], concurrency: 2 } as never,
               schema: null,
             },
           ],
@@ -1530,10 +2248,10 @@ describe("v2 Phase 14 deadline notifications", () => {
       const agent = request.history.find(
         (entry) => entry.branchPath === "0.0" && entry.ordinal === 0,
       );
-      const gate = request.history.find(
+      const sleep = request.history.find(
         (entry) => entry.branchPath === "0.1" && entry.ordinal === 0,
       );
-      if (agent === undefined || gate === undefined) {
+      if (agent === undefined || sleep === undefined) {
         const commands: Extract<ReplayOutcome, { kind: "blocked" }>["commands"] = [];
         if (agent === undefined) {
           commands.push({
@@ -1544,12 +2262,12 @@ describe("v2 Phase 14 deadline notifications", () => {
             schema: AGENT_SCHEMA as never,
           });
         }
-        if (gate === undefined) {
+        if (sleep === undefined) {
           commands.push({
-            kind: "gate",
+            kind: "sleep",
             branchPath: "0.1",
             ordinal: 0,
-            args: { question: "Wait?", choices: ["ok"] },
+            args: { ms: 60_000 },
             schema: null,
           });
         }
@@ -1560,13 +2278,13 @@ describe("v2 Phase 14 deadline notifications", () => {
           commands,
         });
       }
-      enteredHistorySignature = `${agent.status}:${gate.status}`;
+      enteredHistorySignature = `${agent.status}:${sleep.status}`;
       markEntered?.();
       await evaluatorRelease;
       return resultFor(request, {
         kind: "blocked",
         consumed: request.history.map(traceOf),
-        pendingKeys: [gate.key],
+        pendingKeys: [sleep.key],
         commands: [],
       });
     };

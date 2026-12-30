@@ -877,6 +877,27 @@ export function validateHistoryDocument(
   const deadlineAt = requireNumber(doc["deadlineAt"], "deadlineAt", 0);
   if (updatedAt < createdAt) invalid("updatedAt precedes createdAt");
   if (deadlineAt <= createdAt) invalid("deadlineAt must be after createdAt");
+  const deadlinePausedAtRaw = doc["deadlinePausedAt"];
+  let deadlinePausedAt: number | undefined;
+  if (deadlinePausedAtRaw !== undefined) {
+    deadlinePausedAt = requireNumber(deadlinePausedAtRaw, "deadlinePausedAt", 0);
+    if (deadlinePausedAt >= deadlineAt) {
+      invalid("deadlinePausedAt must be before deadlineAt");
+    }
+    if (deadlinePausedAt > updatedAt) {
+      invalid("deadlinePausedAt must not be after updatedAt");
+    }
+  }
+  const terminalAtRaw = doc["terminalAt"];
+  let terminalAt: number | undefined;
+  if (terminalAtRaw !== undefined) {
+    terminalAt = requireNumber(terminalAtRaw, "terminalAt", 0);
+    if (terminalAt < createdAt) invalid("terminalAt must not precede createdAt");
+    if (terminalAt > updatedAt) invalid("terminalAt must not be after updatedAt");
+    if (runStatus !== "completed" && runStatus !== "failed" && runStatus !== "cancelled") {
+      invalid("non-terminal run must not carry terminalAt");
+    }
+  }
   const artifactDigest = requireString(doc["artifactDigest"], "artifactDigest", 64);
   if (!/^[0-9a-f]{64}$/u.test(artifactDigest)) invalid("artifactDigest is invalid");
   const versionsRaw = doc["versions"];
@@ -891,6 +912,15 @@ export function validateHistoryDocument(
   const entriesRaw = doc["entries"];
   if (!Array.isArray(entriesRaw) || entriesRaw.length > 1_000) invalid("entries must be a bounded array");
   const entries = entriesRaw.map((entry, index) => validateHistoryEntry(entry, runId, index));
+  if (deadlinePausedAt !== undefined) {
+    if (runStatus === "completed" || runStatus === "failed" || runStatus === "cancelled") {
+      invalid("terminal run must not carry a deadline pause");
+    }
+    const pending = entries.filter((entry) => entry.status === "pending");
+    if (pending.length === 0 || pending.some((entry) => entry.kind !== "gate")) {
+      invalid("a deadline pause requires pending gate operations only");
+    }
+  }
   const keys = new Set<string>();
   for (const entry of entries) {
     if (keys.has(entry.key)) invalid(`duplicate operation key ${entry.key}`);
@@ -1024,6 +1054,8 @@ export function validateHistoryDocument(
     createdAt,
     updatedAt,
     deadlineAt,
+    ...(deadlinePausedAt === undefined ? {} : { deadlinePausedAt }),
+    ...(terminalAt === undefined ? {} : { terminalAt }),
     artifactDigest,
     versions,
     started,

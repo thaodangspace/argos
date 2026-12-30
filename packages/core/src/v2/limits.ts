@@ -4,7 +4,8 @@
  * All limits are finite positive integers bounded by the approved/proposed ceilings in
  * `contracts.ts`. Program options may narrow the effective limits only. The approved defaults
  * (100 operations, 12 fan-out, 3 concurrent workers per run, 2 attempts per call and a 24-hour
- * run deadline including waits) are the ceiling form of those keys.
+ * active-work run deadline whose clock pauses only during a gate-only wait) are the ceiling form
+ * of those keys.
  */
 
 import {

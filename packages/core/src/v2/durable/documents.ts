@@ -53,6 +53,10 @@ export type RunDocumentValue = {
   policy: PolicySnapshotValue;
   versions: { sdk: string; compiler: string; runtime: string };
   deadlineAt?: number | null;
+  /** Wall instant when the clock stopped for a gate-only wait; absent while the clock runs. */
+  deadlinePausedAt?: number;
+  /** Immutable wall instant the run became terminal; absent while active or on legacy runs. */
+  terminalAt?: number;
   suspensionReason?: string | null;
   result?: JsonValue | null;
   failure?: Failure | null;
@@ -153,6 +157,10 @@ export const RunDocumentFamily = defineDocFamily<RunDocumentValue, RunDocumentVa
     policy: clonePolicySnapshot(seed.policy),
     versions: { ...seed.versions },
     ...(seed.deadlineAt === undefined ? {} : { deadlineAt: seed.deadlineAt }),
+    ...(seed.deadlinePausedAt === undefined
+      ? {}
+      : { deadlinePausedAt: seed.deadlinePausedAt }),
+    ...(seed.terminalAt === undefined ? {} : { terminalAt: seed.terminalAt }),
     ...(seed.suspensionReason === undefined ? {} : { suspensionReason: seed.suspensionReason }),
     ...(seed.result === undefined ? {} : { result: seed.result }),
     ...(seed.failure === undefined ? {} : { failure: seed.failure }),
@@ -411,6 +419,10 @@ export type V2HistoryDocumentValue = {
   createdAt: number;
   updatedAt: number;
   deadlineAt: number;
+  /** Wall instant when the clock stopped for a gate-only wait; absent while the clock runs. */
+  deadlinePausedAt?: number;
+  /** Immutable wall instant the run became terminal; absent while active or on legacy runs. */
+  terminalAt?: number;
   artifactDigest: string;
   versions: { sdk: string; compiler: string; runtime: string };
   started: boolean;
@@ -478,6 +490,10 @@ function cloneHistory(seed: V2HistoryDocumentValue): V2HistoryDocumentValue {
     createdAt: seed.createdAt,
     updatedAt: seed.updatedAt,
     deadlineAt: seed.deadlineAt,
+    ...(seed.deadlinePausedAt === undefined
+      ? {}
+      : { deadlinePausedAt: seed.deadlinePausedAt }),
+    ...(seed.terminalAt === undefined ? {} : { terminalAt: seed.terminalAt }),
     artifactDigest: seed.artifactDigest,
     versions: { ...seed.versions },
     started: seed.started,
