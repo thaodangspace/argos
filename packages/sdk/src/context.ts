@@ -58,11 +58,25 @@ export type ExecResult = {
   readonly outputTruncated: boolean;
 };
 
-/** Voluntary gate options: bounded non-empty question and 1..16 unique bounded choices. */
-export interface GateOptions<C extends string> {
+/**
+ * Voluntary gate options: bounded non-empty question and 1..16 unique bounded choices.
+ * `WithComment` defaults to `false` so annotated legacy options stay choice-only; pass `true`
+ * explicitly or `boolean` when the opt-in is widened at runtime.
+ */
+export type GateOptions<C extends string, WithComment extends boolean = false> = {
   readonly question: string;
   readonly choices: readonly C[];
-}
+} & ([WithComment] extends [true]
+  ? { readonly withComment: true }
+  : [WithComment] extends [false]
+    ? { readonly withComment?: false }
+    : { readonly withComment?: boolean });
+
+/** Gate result when the workflow opts in with `withComment: true`. */
+export type GateCommentResult<C extends string> = {
+  readonly choice: C;
+  readonly comment: string | null;
+};
 
 export interface WorkflowContext {
   agent<O>(options: AgentOptions<O>): Promise<O>;
@@ -71,8 +85,15 @@ export interface WorkflowContext {
     run: (item: T, index: number) => Promise<R> | R,
     options?: ParallelOptions,
   ): Promise<R[]>;
-  /** Ask a voluntary human decision; resolves with the first committed choice. */
+  /**
+   * Ask a voluntary human decision; resolves with the first committed choice, or with
+   * `{choice, comment}` when `withComment: true` is requested.
+   */
+  gate<C extends string>(options: GateOptions<C, true>): Promise<GateCommentResult<C>>;
   gate<C extends string>(options: GateOptions<C>): Promise<C>;
+  gate<C extends string>(
+    options: GateOptions<C, boolean>,
+  ): Promise<C | GateCommentResult<C>>;
   /**
    * Pause this branch for `ms` milliseconds. Non-negative safe integer milliseconds only. The
    * duration is resolved once into an absolute wake instant; recovery reuses that instant.

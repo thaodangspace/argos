@@ -79,10 +79,18 @@ export type ExecResult = {
   readonly outputTail: string;
   readonly outputTruncated: boolean;
 };
-export interface GateOptions<C extends string> {
+export type GateOptions<C extends string, WithComment extends boolean = false> = {
   readonly question: string;
   readonly choices: readonly C[];
-}
+} & ([WithComment] extends [true]
+  ? { readonly withComment: true }
+  : [WithComment] extends [false]
+    ? { readonly withComment?: false }
+    : { readonly withComment?: boolean });
+export type GateCommentResult<C extends string> = {
+  readonly choice: C;
+  readonly comment: string | null;
+};
 export interface WorkflowContext {
   agent<O>(options: AgentOptions<O>): Promise<O>;
   parallel<T, R>(
@@ -90,7 +98,11 @@ export interface WorkflowContext {
     run: (item: T, index: number) => Promise<R> | R,
     options?: ParallelOptions,
   ): Promise<R[]>;
+  gate<C extends string>(options: GateOptions<C, true>): Promise<GateCommentResult<C>>;
   gate<C extends string>(options: GateOptions<C>): Promise<C>;
+  gate<C extends string>(
+    options: GateOptions<C, boolean>,
+  ): Promise<C | GateCommentResult<C>>;
   sleep(ms: SleepMilliseconds): Promise<void>;
   exec(options: ExecOptions): Promise<ExecResult>;
 }

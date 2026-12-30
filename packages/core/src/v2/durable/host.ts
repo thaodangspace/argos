@@ -31,10 +31,12 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 
 import {
   GATE_CHOICE_LIMIT,
+  GATE_COMMENT_LIMIT,
   GATE_ID_LIMIT,
   TERMINAL_FAILURE_RESERVE_BYTES,
   EXEC_RESULT_SCHEMA,
   agentWriteModeOfArgs,
+  gateDecisionResultValue,
   isAgentWriteMode,
   normalizeAgentCommandArgs,
   normalizeExecCommandArgs,
@@ -131,6 +133,7 @@ import {
   recordWorkerAttemptIntent,
   workerAttemptRequestFromHistory,
 } from "./attempts.js";
+import { checkReplayCapacity } from "./budgets.js";
 import { reconcileCancelledRun, RunLaunchFence } from "./cancel.js";
 import {
   admitCheckoutRequest,
@@ -5061,7 +5064,7 @@ export class V2Host {
     const checkedRunId = requireText(runId, "runId", 128);
     const checkedGateId = requireText(gateId, "gateId", GATE_ID_LIMIT);
     const checkedDecision = requireText(decision, "decision", GATE_CHOICE_LIMIT);
-    if (options.comment !== undefined) requireText(options.comment, "comment", 500);
+    if (options.comment !== undefined) requireText(options.comment, "comment", GATE_COMMENT_LIMIT);
     if (options.decidedBy !== undefined) requireText(options.decidedBy, "decidedBy", 128);
     if (options.decidedVia !== undefined) requireText(options.decidedVia, "decidedVia", 128);
     if (options.clientRequestId !== undefined) {
@@ -5245,6 +5248,50 @@ export class V2Host {
           runId: checkedRunId,
         });
       }
+      const decisionResult = gateDecisionResultValue(
+        entry.args,
+        checkedDecision,
+        options.comment ?? null,
+      );
+      // Project the canonical history bytes that this decision and its event cursor will store
+      // before mutating durable documents, signalling the child or writing an idempotency receipt.
+      const projectedHistory = JSON.parse(JSON.stringify(historyDraft)) as V2HistoryDocumentValue;
+      const projectedEntry = projectedHistory.entries.find(
+        (candidate) => candidate.key === entry.key,
+      );
+      if (projectedEntry === undefined) {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "stored gate history entry is missing or inconsistent",
+          { runId: checkedRunId },
+        );
+      }
+      projectedEntry.status = "settled";
+      projectedEntry.result = decisionResult;
+      projectedEntry.failure = null;
+      projectedEntry.reservationReleased = true;
+      projectedHistory.cursor = historyDraft.cursor + 1;
+      projectedHistory.updatedAt = commitNow;
+      reconcileDeadlinePause(projectedHistory, undefined, commitNow);
+      if (projectedHistory.status !== "suspended") {
+        projectedHistory.status = deriveActiveRunStatus(projectedHistory);
+      }
+      let projectedBytes: number;
+      try {
+        projectedBytes = historyDocumentBytes(projectedHistory);
+      } catch {
+        throw new ArgosV2Error(
+          "invalid_run_state",
+          "projected gate history is not finite JSON",
+          { runId: checkedRunId },
+        );
+      }
+      const replayFailure = checkReplayCapacity(projectedBytes, limits, false);
+      if (replayFailure !== null) {
+        throw new ArgosV2Error(replayFailure.code, replayFailure.message, {
+          runId: checkedRunId,
+        });
+      }
       const signalResult = await tx.signal(
         childNumeric as TaskId,
         V2_GATE_DECISION_SIGNAL,
@@ -5266,7 +5313,7 @@ export class V2Host {
       gateDraft.decidedBy = options.decidedBy ?? null;
       gateDraft.decidedVia = options.decidedVia ?? null;
       entry.status = "settled";
-      entry.result = checkedDecision;
+      entry.result = decisionResult;
       entry.failure = null;
       entry.reservationReleased = true;
       appendRunEvent(

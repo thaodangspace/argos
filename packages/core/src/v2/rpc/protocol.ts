@@ -18,6 +18,7 @@ import {
   FailureSchema,
   GATE_CHOICE_LIMIT,
   GATE_CHOICES_LIMIT,
+  GATE_COMMENT_LIMIT,
   GATE_ID_LIMIT,
   GATE_QUESTION_LIMIT,
   OPERATION_KEY_LIMIT,
@@ -369,7 +370,6 @@ export const GateSummarySchema = z.strictObject({
     .max(GATE_CHOICE_LIMIT)
     .refine(noNul, { message: "must not contain NUL" })
     .optional(),
-  comment: z.string().min(1).max(FAILURE_MESSAGE_LIMIT).refine(noNul, { message: "must not contain NUL" }).optional(),
   decidedBy: z.string().min(1).max(128).refine(noNul, { message: "must not contain NUL" }).optional(),
   decidedVia: z.string().min(1).max(128).refine(noNul, { message: "must not contain NUL" }).optional(),
   decidedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
@@ -758,7 +758,7 @@ export const GateDecideParamsSchema = z.strictObject({
   comment: z
     .string()
     .min(1)
-    .max(FAILURE_MESSAGE_LIMIT)
+    .max(GATE_COMMENT_LIMIT)
     .refine(noNul, { message: "must not contain NUL" })
     .optional(),
   decidedBy: z
@@ -794,7 +794,7 @@ export const GateDecideResultSchema = z.strictObject({
   comment: z
     .string()
     .min(1)
-    .max(FAILURE_MESSAGE_LIMIT)
+    .max(GATE_COMMENT_LIMIT)
     .refine(noNul, { message: "must not contain NUL" })
     .optional(),
   decidedBy: z

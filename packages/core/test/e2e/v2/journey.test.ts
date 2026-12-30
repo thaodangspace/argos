@@ -1286,7 +1286,8 @@ describe("v2 Phase 14 E2E journey", () => {
           readonly run: Record<string, unknown>;
         };
         const snapshotBytes = Buffer.byteLength(JSON.stringify(statusParsed.run), "utf8");
-        expect(snapshotBytes).toBeGreaterThan(210_000);
+        expect(snapshotBytes).toBeGreaterThan(190_000);
+        expect(JSON.stringify(statusParsed.run)).not.toContain(comment);
         expect(statusParsed.run["operations"]).toHaveLength(80);
         expect(statusParsed.run["gates"]).toHaveLength(80);
 

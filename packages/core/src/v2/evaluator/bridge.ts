@@ -19,6 +19,7 @@ import {
   GATE_CHOICE_LIMIT,
   GATE_CHOICES_LIMIT,
   GATE_QUESTION_LIMIT,
+  parseGateResultValue,
   OPERATION_KEY_LIMIT,
   EXEC_ARG_LENGTH_LIMIT,
   EXEC_ARGS_LIMIT,
@@ -181,6 +182,7 @@ const ReplayGateArgsSchema = z.strictObject({
     .refine((choices) => new Set(choices).size === choices.length, {
       message: "choices must be unique",
     }),
+  withComment: z.literal(true).optional(),
 });
 const ReplaySleepArgsSchema = z.strictObject({
   ms: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
@@ -386,6 +388,7 @@ export const HelperReplayRequestSchema = z.strictObject({
   maxConcurrentWorkersPerRun: z.number().int().min(1).max(V2_LIMITS.maxConcurrentWorkersPerRun),
   agentOptionsCwd: z.boolean().optional(),
   agentOptionsTimeoutMs: z.boolean().optional(),
+  gateOptionsWithComment: z.boolean().optional(),
 });
 
 export interface HelperReplayRequest {
@@ -405,6 +408,7 @@ export interface HelperReplayRequest {
   readonly maxConcurrentWorkersPerRun: number;
   readonly agentOptionsCwd?: boolean;
   readonly agentOptionsTimeoutMs?: boolean;
+  readonly gateOptionsWithComment?: boolean;
 }
 
 export const HelperRequestSchema = z.union([
@@ -585,11 +589,12 @@ function validateReplayHistoryEntry(entry: ReplayHistoryEntryInput): void {
       if (!parsed.success) {
         throw new ArgosV2Error("invalid_result", "gate replay history arguments are invalid");
       }
-      if (
-        entry.status === "settled" &&
-        (typeof entry.result !== "string" || !parsed.data.choices.includes(entry.result))
-      ) {
-        throw new ArgosV2Error("invalid_result", "settled gate replay history needs a valid decision");
+      if (entry.status === "settled") {
+        try {
+          parseGateResultValue(entry.result, parsed.data);
+        } catch {
+          throw new ArgosV2Error("invalid_result", "settled gate replay history needs a valid decision result");
+        }
       }
     } else if (entry.kind === "sleep") {
       let rawArgs: unknown;

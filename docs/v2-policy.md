@@ -316,6 +316,15 @@ const review = await ctx.agent({
   the same token can decide a gate. A voluntary SDK gate is workflow logic, not a security control;
   mandatory human approval requires separately controlled approval credentials (future work) or is
   refused. Policy never grants the author or worker an approval capability.
+- **Gate comments (issue #55):** `ctx.gate` accepts optional `withComment: true` and then resolves
+  with `{choice, comment}` (`comment: null` when the operator gave none); without it it returns the
+  choice string. The comment is committed with the decision result and replayed identically,
+  bounded to 4,000 UTF-16 code units (`GATE_COMMENT_LIMIT`); values above the limit are refused
+  (`invalid_request`/`invalid_params`) before commit, never truncated. Comment text is private and
+  is not projected by `status`, `watch`, events or `gates` (only the explicit `decide` receipt and
+  the workflow's own result can carry it). Artifacts admitted before #55 lack
+  `features.gateOptionsWithComment` and keep legacy gate option/result parsing; legacy histories
+  replay unchanged.
 
 ### `limits`: finite limits and narrowing
 

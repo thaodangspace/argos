@@ -12,6 +12,7 @@ import {
   workflow,
   z,
   type AgentOptions,
+  type GateCommentResult,
   type GateOptions,
   type JsonValue,
   type Schema,
@@ -71,6 +72,28 @@ const review = workflow({
     const choice: "accept" | "reject" = decision;
     // @ts-expect-error gate choice is the literal union accept | reject
     const badChoice: "maybe" = decision;
+    const answer = await ctx.gate({
+      question: "Is this plan correct?",
+      choices: ["accept", "revise"],
+      withComment: true,
+    });
+    const answerChoice: "accept" | "revise" = answer.choice;
+    const answerComment: string | null = answer.comment;
+    // @ts-expect-error gate choice is the literal union accept | revise
+    const badAnswerChoice: "maybe" = answer.choice;
+    // @ts-expect-error gate comment is nullable, not always a string
+    const badAnswerComment: string = answer.comment;
+    const explicitChoice = await ctx.gate({
+      question: "Proceed?",
+      choices: ["yes", "no"],
+      withComment: false,
+    });
+    const shortChoice: "yes" | "no" = explicitChoice;
+    void answerChoice;
+    void answerComment;
+    void badAnswerChoice;
+    void badAnswerComment;
+    void shortChoice;
     // @ts-expect-error sleep takes integer milliseconds, not a duration string
     await ctx.sleep("5m");
     await ctx.sleep(5);
@@ -107,10 +130,27 @@ const options: AgentOptions<{ ok: boolean }> = {
   output: z.object({ ok: z.boolean() }),
 };
 const gateOptions: GateOptions<"yes" | "no"> = { question: "q", choices: ["yes", "no"] };
+const gateCommentOptions: GateOptions<"yes" | "no", true> = {
+  question: "q",
+  choices: ["yes", "no"],
+  withComment: true,
+};
+const widenedGateOptions: GateOptions<"yes" | "no", boolean> = {
+  question: "q",
+  choices: ["yes", "no"],
+  withComment: true,
+};
+const gateCommentResult: GateCommentResult<"yes" | "no"> = {
+  choice: "yes",
+  comment: null,
+};
 const sleepUnit: typeof SLEEP_UNIT = "ms";
 const jsonValue: JsonValue = { nested: [1, true, null, "x"] };
 void options;
 void gateOptions;
+void gateCommentOptions;
+void widenedGateOptions;
+void gateCommentResult;
 void sleepUnit;
 void jsonValue;
 
@@ -138,5 +178,44 @@ async function failureTypes(ctx: WorkflowContext) {
   }
 }
 void failureTypes;
+
+// Gate overloads: omitted/false and annotated legacy GateOptions stay choice-only; explicit
+// true returns {choice, comment}; widened boolean returns the union of both results.
+async function gateResultTypes(ctx: WorkflowContext, withComment: boolean) {
+  const legacyDecision = await ctx.gate(gateOptions);
+  const legacyChoice: "yes" | "no" = legacyDecision;
+  const commentDecision = await ctx.gate(gateCommentOptions);
+  const commentChoice: "yes" | "no" = commentDecision.choice;
+  const commentText: string | null = commentDecision.comment;
+  const widenedDecision = await ctx.gate({
+    question: "q",
+    choices: ["yes", "no"],
+    withComment,
+  });
+  type _WidenedUnion = Expect<
+    Equal<typeof widenedDecision, "yes" | "no" | GateCommentResult<"yes" | "no">>
+  >;
+  // @ts-expect-error widened boolean may return {choice, comment}, not only the choice string
+  const badWidenedChoice: "yes" | "no" = widenedDecision;
+  const annotatedWidened = await ctx.gate(widenedGateOptions);
+  type _AnnotatedWidenedUnion = Expect<
+    Equal<typeof annotatedWidened, "yes" | "no" | GateCommentResult<"yes" | "no">>
+  >;
+  // @ts-expect-error annotated widened boolean may return {choice, comment}
+  const badAnnotatedWidened: "yes" | "no" = annotatedWidened;
+  const explicitFalseDecision = await ctx.gate({
+    question: "q",
+    choices: ["yes", "no"],
+    withComment: false,
+  });
+  const explicitFalseChoice: "yes" | "no" = explicitFalseDecision;
+  void legacyChoice;
+  void commentChoice;
+  void commentText;
+  void badWidenedChoice;
+  void badAnnotatedWidened;
+  void explicitFalseChoice;
+}
+void gateResultTypes;
 
 export { review };

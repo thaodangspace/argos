@@ -43,6 +43,7 @@ import {
   normalizeAgentCommandArgs,
   normalizeExecCommandArgs,
   operationKey,
+  parseGateResultValue,
   schemaDigest,
   validateCommandEnvelope,
   validateEventSequence,
@@ -248,6 +249,8 @@ export interface V2EvaluateRequest {
   readonly agentOptionsCwd?: boolean;
   /** Whether the frozen artifact admits per-call agent options `timeoutMs` (post-#53). */
   readonly agentOptionsTimeoutMs?: boolean;
+  /** Whether the frozen artifact admits `ctx.gate({withComment:true})` (post-#55). */
+  readonly gateOptionsWithComment?: boolean;
   /** Cancellation signal; the isolated helper process group is killed when aborted. */
   readonly signal?: AbortSignal;
 }
@@ -1492,10 +1495,14 @@ function parseResultEnvelopeFromOutcome(
       return { kind: "fatal", failure: failure("invalid_result", "operation result provenance does not match its intent") };
     }
     if (entry.kind === "gate") {
-      if (typeof envelope.value !== "string" || envelope.value.length === 0) {
-        return { kind: "fatal", failure: failure("invalid_result", "gate result is not a decision string") };
+      try {
+        return {
+          kind: "settled",
+          value: parseGateResultValue(envelope.value, entry.args) as unknown as JsonValue,
+        };
+      } catch {
+        return { kind: "fatal", failure: failure("invalid_result", "gate result is invalid") };
       }
-      return { kind: "settled", value: envelope.value };
     }
     if (entry.kind === "sleep") {
       if (envelope.value !== null) {
@@ -1711,6 +1718,7 @@ export function createWorkflowRootTaskDefinition(
           maxConcurrentWorkersPerRun: limits.maxConcurrentWorkersPerRun,
           agentOptionsCwd: artifact.features?.agentOptionsCwd === 1,
           agentOptionsTimeoutMs: artifact.features?.agentOptionsTimeoutMs === 1,
+          gateOptionsWithComment: artifact.features?.gateOptionsWithComment === 1,
           signal: runtime.signal,
         };
         let evalResult: V2EvaluateResult;
@@ -3843,12 +3851,15 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
           }
           if (committedEntry.status === "settled") {
             if (committedEntry.kind === "gate") {
-              if (typeof committedEntry.result !== "string") {
-                await commitFatal(failure("invalid_result", "settled gate entry has no decision"));
+              let gateResult: JsonValue;
+              try {
+                gateResult = parseGateResultValue(committedEntry.result, committedEntry.args) as unknown as JsonValue;
+              } catch {
+                await commitFatal(failure("invalid_result", "settled gate entry has no valid decision result"));
                 return;
               }
               await commitEnvelope(
-                settledResultEnvelope(docs.history.runId, committedEntry, committedEntry.result),
+                settledResultEnvelope(docs.history.runId, committedEntry, gateResult),
               );
               return;
             }
@@ -3921,10 +3932,13 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                   };
                 }
                 if (latest.status === "settled") {
-                  if (typeof latest.result !== "string") {
+                  let gateResult: JsonValue;
+                  try {
+                    gateResult = parseGateResultValue(latest.result, latest.args) as unknown as JsonValue;
+                  } catch {
                     const fail: Failure = {
                       code: "invalid_result",
-                      message: "settled gate entry has no decision",
+                      message: "settled gate entry has no valid decision result",
                     };
                     return {
                       status: "terminal" as const,
@@ -3937,7 +3951,7 @@ export function createWorkflowOperationTaskDefinition(services: V2RootTaskServic
                       },
                     };
                   }
-                  const envelope = settledResultEnvelope(drafts.history.runId, latest, latest.result);
+                  const envelope = settledResultEnvelope(drafts.history.runId, latest, gateResult);
                   return {
                     status: "terminal" as const,
                     outcome: {
@@ -4283,6 +4297,9 @@ export function createIsolatedWorkflowEvaluator(options: {
       ...(request.agentOptionsTimeoutMs === undefined
         ? {}
         : { agentOptionsTimeoutMs: request.agentOptionsTimeoutMs }),
+      ...(request.gateOptionsWithComment === undefined
+        ? {}
+        : { gateOptionsWithComment: request.gateOptionsWithComment }),
       history: request.history.map((entry) => ({
         key: entry.key,
         branchPath: entry.branchPath,

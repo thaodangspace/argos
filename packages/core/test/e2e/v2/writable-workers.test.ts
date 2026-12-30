@@ -1127,7 +1127,11 @@ describe("writable-workers Phase 1 compatibility and fail-closed gates", () => {
         "",
       ].join("\n");
       const current = await validateWorkflowSource(source);
-      expect(current.features).toEqual({ agentOptionsCwd: 1, agentOptionsTimeoutMs: 1 });
+      expect(current.features).toEqual({
+        agentOptionsCwd: 1,
+        agentOptionsTimeoutMs: 1,
+        gateOptionsWithComment: 1,
+      });
       const legacyArtifact = createArtifactEnvelope({
         source: current.source.content,
         compiled: current.compiled.content,

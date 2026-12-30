@@ -10,6 +10,7 @@ import { randomBytes } from "node:crypto";
 import { ArgosV2Error } from "@thaodangspace/argos-core/v2/errors";
 import {
   GATE_CHOICE_LIMIT,
+  GATE_COMMENT_LIMIT,
   GATE_ID_LIMIT,
 } from "@thaodangspace/argos-core/v2/contracts";
 import {
@@ -139,6 +140,15 @@ export async function runDecideCommand(
         ? `decide-${randomBytes(12).toString("hex")}`
         : validateRequestIdText(explicitRequestId);
     const comment = parseCliString(parsed, "--comment");
+    if (
+      comment !== undefined &&
+      (comment.length === 0 || comment.length > GATE_COMMENT_LIMIT || comment.includes("\0"))
+    ) {
+      throw new ArgosV2Error(
+        "invalid_request",
+        `--comment must be 1..${String(GATE_COMMENT_LIMIT)} NUL-free characters`,
+      );
+    }
     const decidedBy = parseCliString(parsed, "--decided-by");
     const decidedVia = parseCliString(parsed, "--decided-via");
     const raw = await (options.callDaemon ?? defaultCallDaemon)(

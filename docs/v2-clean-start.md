@@ -240,7 +240,10 @@ usage/validation, `3` daemon/auth, `4` wait timeout. `status` exits 0 for a read
 - A workflow `ctx.gate(...)` opens a voluntary decision. List pending gates with `argos gates --json`;
   decide exactly once with `argos decide <runId> <gateId> <choice> [--comment ...] [--request-id ...]
   --json`. The first valid decision wins atomically; an identical replay returns the same receipt;
-  a conflicting second decision returns `gate_already_decided`. A decision is workflow logic, not a
+  a conflicting second decision returns `gate_already_decided`. `ctx.gate` can opt in with
+  `withComment: true` to receive `{choice, comment}` (`comment: null` when omitted); comments are
+  bounded at 4,000 characters (oversized refused, never truncated) and never appear in
+  `status`/`watch`/events/`gates`. A decision is workflow logic, not a
   security approval; an author or worker with the same token can decide.
 - `ctx.sleep(ms)` records one absolute wake instant; restart settles overdue waits at the original
   instant. The run deadline clock stops only while the run waits exclusively for gates and

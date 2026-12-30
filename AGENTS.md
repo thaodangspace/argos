@@ -81,6 +81,12 @@ This file replaces the obsolete v1 AGENTS notes. Authoritative contracts:
   phase lease; other homes/external terminals/shared refs/detached children are outside it.
 - **Voluntary gates only:** mandatory human approval is refused (shared local account/token cannot
   prove human identity). A voluntary SDK gate is not a security control.
+- **Gate comments:** `ctx.gate` accepts optional `withComment: true` and then resolves with the
+  committed `{choice, comment}` (`comment: null` when omitted); without it `ctx.gate` returns the
+  choice string. Comments are bounded at 4,000 characters and refused over the limit, never
+  truncated. Comments remain private and are never projected by `status`/`watch`, events or
+  `gates`. Legacy artifacts lacking `features.gateOptionsWithComment` keep pre-#55 gate option and
+  result parsing.
 - **Frozen run:** admission freezes source/artifact/versions/input/project/policy snapshot/limits.
   Restart/resume never re-compiles edited source or resets budgets; current policy/revocations are
   rechecked at every dispatch boundary. Logic changes require a new run.
@@ -213,11 +219,14 @@ fail if a required prerequisite is missing; no silent skip for required real evi
   16 pending gates, sampled 256 MiB workload-tree RSS (decision B; not hard cap; unavailable/incomplete
   accounting fails closed; explicit hard cap refused `hard_tree_rss_cap_unsupported`). Reserve
   `TERMINAL_FAILURE_RESERVE_BYTES` 4096 and `TERMINAL_FAILURE_RESERVE_EVENTS` 1 before dispatch.
+  Gate comments are capped at 4,000 characters (oversized refused `invalid_request`/`invalid_params`,
+  never truncated).
   Program options and per-call `timeoutMs` (`ctx.agent`/`ctx.exec`) may only narrow
   (`limit_broadening` above policy before launch); the run deadline still wins and durable attempts
   keep original `startedAt`/frozen `attemptMs` across restart. Artifacts carry
   `features.agentOptionsTimeoutMs` so pre-#53 histories ignore extra agent `timeoutMs` (legacy
-  replay). Required cost cap refused `resource_limit_unavailable`; `hc` reports no usage/cost.
+  replay) and `features.gateOptionsWithComment` so pre-#55 gates keep legacy option/result parsing.
+  Required cost cap refused `resource_limit_unavailable`; `hc` reports no usage/cost.
 - Stable codes live in `src/v2/errors.ts` and `docs/v2-policy.md`/`docs/v2-security.md`; callers
   match `code`, never message. Exit mapping in `packages/cli/src/v2/output.ts` (0 success, 1 runtime/
   terminal, 2 usage/validation, 3 daemon/auth, 4 wait timeout; `daemon.ts` maps home_invalid/home_
